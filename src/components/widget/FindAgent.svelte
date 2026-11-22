@@ -590,7 +590,9 @@ $effect(() => {
 		color: rgba(128, 128, 128, 1);
 	}
 
-	.find-spin {
+	/* class 传进 Icon 组件后不归本组件的样式表管：不用 :global 包裹，
+	   Svelte 会把这条规则当成「没用到」直接删掉，图标就一直是静止的 */
+	:global(.find-spin) {
 		animation: find-spin 1.2s linear infinite;
 	}
 	@keyframes find-spin {

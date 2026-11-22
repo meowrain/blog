@@ -990,6 +990,48 @@ const bannerOffset =
     margin-inline: auto;
   }
 
+  /* ---------------- 聊天页：整屏对话，收起左栏 ----------------
+     /chat/ 是个独立应用页，左侧的个人信息 + 分类栏纯属占地方：它每多占一列，
+     对话区就少一列。这里把 #main-grid 收成单列、页面宽度放开，让对话吃满屏幕。
+
+     为什么用 :has() 而不是给 body 加 class：#sidebar 和 #main-grid 在 Swup 容器
+     （main / #toc）之外，客户端跳页时不会被替换，class 会一路带错；而 #chat-page
+     就在容器里，跳页一换 :has() 自动跟着变，不用额外挂钩子。
+
+     --page-width 在这里必须 !important：body 上那份来自 Layout 末尾带
+     define:vars 的 <style>，Astro 把它写成了 body 的行内 style，样式表里
+     不带 !important 根本盖不过去（阅读模式的宽屏 / 沉浸也是同样的写法）。
+     宽度上限 96rem、窄屏退化成 100%（相对 body，自动扣掉滚动条那点宽度），
+     所以小屏上就是「铺满可用宽度」；写在 body 上导航栏和正文列才会一起放宽。 */
+  body:has(#chat-page) {
+    --page-width: min(96rem, 100%) !important;
+  }
+
+  body:has(#chat-page) #main-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+
+  body:has(#chat-page) #sidebar {
+    display: none;
+  }
+
+  body:has(#chat-page) #swup-container {
+    grid-column: 1 / -1;
+  }
+
+  /* 窄屏下页脚是 #main-grid 的直接子元素、还带着 col-span-2；
+     列只剩一条时它会把隐式列撑出来，这里让它老实占满这一列。 */
+  body:has(#chat-page) #main-grid > .footer {
+    grid-column: 1 / -1;
+  }
+
+  /* 面板高度按「一屏 - 顶栏 - 一点呼吸」算，底板顶边在 5.5rem（见 mainPanelTop）。
+     页脚不删：备案号这类信息得留着，它自然落在面板下面，往下滚一点就能看到。 */
+  body:has(#chat-page) .chat-shell {
+    height: calc(100dvh - 5.5rem - 1rem);
+  }
+
   /* ---------------- 阅读布局：标准 / 宽屏 / 沉浸 ----------------
      模式写在 <html data-reading-layout> 上（setting-utils.applyReadingLayout），
      这里只做纯 CSS 的收纳，切换不需要重渲染组件。 */

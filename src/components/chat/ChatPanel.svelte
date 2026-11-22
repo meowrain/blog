@@ -12,12 +12,13 @@ import {
 } from "@utils/chat-core";
 import MarkdownIt from "markdown-it";
 import { tick } from "svelte";
+import { slide } from "svelte/transition";
 import ChatHistory from "./ChatHistory.svelte";
 import ChatOrb from "./ChatOrb.svelte";
 import ChatPostCards from "./ChatPostCards.svelte";
 import RadioCard from "./RadioCard.svelte";
 import { toolCategories, toolPostHits } from "./post-hits";
-import { toolRadioCard } from "./radio-card";
+import { strayRadioCard, toolRadioCard } from "./radio-card";
 
 /**
  * /chat/ 聊天页的主体 —— 一个通用 AI 助手：什么都聊，需要时自己联网查、自己翻站内文章。
@@ -1225,7 +1226,12 @@ $effect(() => {
 							</div>
 						{:else}
 							<div class="chat-msg-in mb-6 flex gap-3">
-								<ChatOrb size="md" class="mt-0.5" />
+								<!-- 只有正在生成的那一轮头像在动，翻历史的时候不会满屏都在跳 -->
+								<ChatOrb
+									size="md"
+									busy={streaming && mi === msgs.length - 1}
+									class="mt-0.5"
+								/>
 								<div class="min-w-0 flex-1 space-y-3 pt-1">
 									{#each m.parts as part, pi}
 										{#if part.kind === "tool"}
@@ -1235,14 +1241,17 @@ $effect(() => {
 											{@const links = hits.length || categories.length || radio ? [] : toolLinks(part)}
 											{@const key = `${mi}-${pi}`}
 											{@const open = !!expandedTools[key]}
-											<div class="chat-tool">
+											{@const running = part.status === "running"}
+											<div class="chat-tool" class:is-running={running}>
 												<button
-													class="flex w-full items-center gap-2 px-3 py-2 text-left"
+													class="chat-tool-head flex w-full items-center gap-2 px-3 py-2 text-left"
 													aria-expanded={open}
 													onclick={() => toggleTool(key)}
 												>
-													<span class="chat-tool-icon {part.status === 'error' ? 'is-error' : ''}">
-														{#if part.status === "running"}
+													<span
+														class="chat-tool-icon {part.status === 'error' ? 'is-error' : ''} {part.status === 'done' ? 'is-done' : ''}"
+													>
+														{#if running}
 															<Icon icon="material-symbols:progress-activity" class="chat-spin text-[1rem]" />
 														{:else if part.status === "error"}
 															<Icon icon="material-symbols:error-outline-rounded" class="text-[1rem]" />
@@ -1253,8 +1262,8 @@ $effect(() => {
 													<span class="shrink-0 text-[0.78rem] font-medium text-black/70 dark:text-white/70">
 														{TOOL_LABELS[part.name] ?? part.name}
 													</span>
-													<span class="chat-tool-status truncate">
-														{part.status === "running"
+													<span class="chat-tool-status truncate {running ? 'is-running' : ''}">
+														{running
 															? TOOL_RUNNING_TEXT[part.name] ?? "正在调用…"
 															: part.status === "error"
 																? "这次没成功"
@@ -1267,21 +1276,21 @@ $effect(() => {
 												</button>
 
 												{#if radio}
-													<div class="px-2.5 pb-2.5">
+													<div class="px-2.5 pb-2.5" transition:slide={{ duration: 180 }}>
 														<RadioCard card={radio} />
 													</div>
 												{:else if hits.length}
-													<div class="px-2.5 pb-2.5">
+													<div class="px-2.5 pb-2.5" transition:slide={{ duration: 180 }}>
 														<ChatPostCards posts={hits} />
 													</div>
 												{:else if categories.length}
-													<div class="flex flex-wrap gap-1.5 px-3 pb-2.5">
+													<div class="flex flex-wrap gap-1.5 px-3 pb-2.5" transition:slide={{ duration: 180 }}>
 														{#each categories as c}
 															<span class="rounded-full bg-black/[0.045] px-2 py-0.5 text-[0.68rem] text-black/55 dark:bg-white/[0.08] dark:text-white/55">{c}</span>
 														{/each}
 													</div>
 												{:else if links.length}
-													<ul class="space-y-1 px-3 pb-2.5">
+													<ul class="space-y-1 px-3 pb-2.5" transition:slide={{ duration: 180 }}>
 														{#each links as link}
 															<li class="truncate text-[0.72rem]">
 																<a
@@ -1296,13 +1305,19 @@ $effect(() => {
 												{/if}
 
 												{#if part.content && part.status !== "running" && open}
-													<pre class="chat-json mx-2.5 mb-2.5 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-black/[0.03] p-2.5 dark:bg-white/[0.05]">{part.content}</pre>
+													<pre class="chat-json mx-2.5 mb-2.5 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-black/[0.03] p-2.5 dark:bg-white/[0.05]" transition:slide={{ duration: 180 }}>{part.content}</pre>
 												{/if}
 											</div>
 										{:else if part.content}
-											<div class="chat-md custom-md text-[0.92rem] leading-relaxed text-90">
-												{@html md.render(part.content)}
-											</div>
+											{@const stray = strayRadioCard(part.content)}
+											{#if stray}
+												<!-- 旧会话里漏进正文的曲目 JSON：就地还原成播放卡（见 radio-card.ts） -->
+												<RadioCard card={stray} />
+											{:else}
+												<div class="chat-md custom-md text-[0.92rem] leading-relaxed text-90">
+													{@html md.render(part.content)}
+												</div>
+											{/if}
 										{/if}
 									{/each}
 
@@ -1564,10 +1579,17 @@ $effect(() => {
 
 	/* ── 工具调用卡 ─────────────────────────────────────────────── */
 	.chat-tool {
+		position: relative;
 		border-radius: 0.95rem;
 		background: color-mix(in oklch, var(--page-bg) 62%, white);
 		box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.05);
 		overflow: hidden;
+		/* 工具卡是一轮回答里最先冒头的东西，给它自己的入场，
+		   比整块消息一起淡入更能说明「这里开始干活了」 */
+		animation: chat-tool-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+		transition:
+			box-shadow 0.3s ease,
+			background 0.3s ease;
 	}
 
 	:global(:root.dark) .chat-tool {
@@ -1575,7 +1597,66 @@ $effect(() => {
 		box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 	}
 
+	@keyframes chat-tool-in {
+		from {
+			opacity: 0;
+			transform: translateY(6px) scale(0.985);
+		}
+		to {
+			opacity: 1;
+			transform: none;
+		}
+	}
+
+	.chat-tool-head {
+		transition: background 0.2s ease;
+	}
+
+	.chat-tool-head:hover {
+		background: rgba(128, 128, 128, 0.06);
+	}
+
+	/* 运行中：沿卡片上缘跑一条渐隐光带（没有长度的「不确定进度条」）。
+	   只动 transform —— 和尺寸无关，浏览器能在合成层上跑完。 */
+	.chat-tool.is-running {
+		box-shadow: inset 0 0 0 1px
+			color-mix(in oklch, var(--primary) 28%, transparent);
+	}
+
+	:global(:root.dark) .chat-tool.is-running {
+		box-shadow: inset 0 0 0 1px
+			color-mix(in oklch, var(--primary) 38%, transparent);
+	}
+
+	.chat-tool.is-running::before {
+		content: "";
+		position: absolute;
+		top: 0;
+		left: 0;
+		z-index: 1;
+		width: 38%;
+		height: 2px;
+		pointer-events: none;
+		background: linear-gradient(
+			90deg,
+			transparent,
+			color-mix(in oklch, var(--primary) 80%, transparent),
+			transparent
+		);
+		animation: chat-tool-sweep 1.5s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+	}
+
+	@keyframes chat-tool-sweep {
+		from {
+			transform: translateX(-120%);
+		}
+		to {
+			transform: translateX(360%);
+		}
+	}
+
 	.chat-tool-icon {
+		position: relative;
 		display: flex;
 		width: 1.6rem;
 		height: 1.6rem;
@@ -1585,6 +1666,56 @@ $effect(() => {
 		border-radius: 999px;
 		background: color-mix(in oklch, var(--primary) 14%, transparent);
 		color: var(--primary);
+		transition:
+			background 0.25s ease,
+			color 0.25s ease;
+	}
+
+	/* 转圈的是里面的 svg：class 传进 Icon 组件后不归本组件的样式表管，
+	   不用 :global 的话 Svelte 会把这条规则当成「没用到」直接删掉 ——
+	   这正是之前那圈图标一动不动的原因。 */
+	.chat-tool-icon :global(.chat-spin) {
+		animation: chat-spin 1.1s linear infinite;
+	}
+
+	/* 运行中：图标外圈再套一圈向外扩散的呼吸环，节奏比转圈慢，不至于很吵 */
+	.chat-tool.is-running .chat-tool-icon::after {
+		content: "";
+		position: absolute;
+		inset: -3px;
+		border-radius: 999px;
+		border: 1.5px solid color-mix(in oklch, var(--primary) 45%, transparent);
+		pointer-events: none;
+		animation: chat-tool-ring 1.7s ease-out infinite;
+	}
+
+	@keyframes chat-tool-ring {
+		0% {
+			opacity: 0.9;
+			transform: scale(0.82);
+		}
+		70%,
+		100% {
+			opacity: 0;
+			transform: scale(1.38);
+		}
+	}
+
+	/* 完成：底圈弹一下，配合图标从「转圈」换回工具图标，收尾有个交代 */
+	.chat-tool-icon.is-done {
+		animation: chat-tool-pop 0.42s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+	}
+
+	@keyframes chat-tool-pop {
+		0% {
+			transform: scale(0.82);
+		}
+		55% {
+			transform: scale(1.12);
+		}
+		100% {
+			transform: scale(1);
+		}
 	}
 
 	.chat-tool-icon.is-error {
@@ -1598,15 +1729,32 @@ $effect(() => {
 		color: rgba(128, 128, 128, 1);
 	}
 
+	/* 运行中的说明文字做扫光：和「思考中」同一套语言，一眼看出还没结束 */
+	.chat-tool-status.is-running {
+		background: linear-gradient(
+			90deg,
+			rgba(128, 128, 128, 1) 0%,
+			var(--primary) 45%,
+			rgba(128, 128, 128, 1) 90%
+		);
+		background-size: 220% 100%;
+		-webkit-background-clip: text;
+		background-clip: text;
+		color: transparent;
+		animation: chat-shimmer 2.4s linear infinite;
+	}
+
 	.chat-json {
 		font-size: 0.65rem;
 		line-height: 1.5;
 		color: rgba(128, 128, 128, 1);
 	}
 
+	/* 图片上传时那个纯 span 的转圈（本组件的元素，走作用域内规则） */
 	.chat-spin {
-		animation: chat-spin 1.2s linear infinite;
+		animation: chat-spin 1.1s linear infinite;
 	}
+
 	@keyframes chat-spin {
 		to {
 			transform: rotate(360deg);
@@ -1713,13 +1861,29 @@ $effect(() => {
 		.chat-thinking-dots i,
 		.chat-spin,
 		.chat-jump,
-		.chat-suggestion {
+		.chat-suggestion,
+		.chat-tool,
+		.chat-tool-icon.is-done {
 			animation: none !important;
 			transition: none !important;
 			transform: none !important;
 		}
+		/* 装饰性的两处直接不显示：运行中那圈扩张环和上缘光带静态摆着只会显得脏 */
+		.chat-tool.is-running::before,
+		.chat-tool.is-running .chat-tool-icon::after {
+			animation: none !important;
+			opacity: 0;
+		}
 		.chat-msg-in {
 			opacity: 1;
+		}
+		/* 关掉动效后扫光文字会是全透明，退回普通灰字 */
+		.chat-tool-status.is-running {
+			background: none;
+			-webkit-background-clip: border-box;
+			background-clip: border-box;
+			color: rgba(128, 128, 128, 1);
+			animation: none;
 		}
 	}
 </style>
