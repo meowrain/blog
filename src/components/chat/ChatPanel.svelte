@@ -3,20 +3,35 @@ import Icon from "@iconify/svelte";
 import {
 	type ConversationMeta,
 	MAX_CONVERSATIONS,
+	type SessionStatus,
+	canMutate,
+	canSelect,
+	canStartNew,
 	deriveTitle,
+	nextStatus,
 	parseHistoryMessages,
+	pushMirror,
 	removeConversation,
 	renameConversation,
 	touchConversation,
 	upsertConversation,
 } from "@utils/chat-core";
 import MarkdownIt from "markdown-it";
-import { tick } from "svelte";
+import { tick, untrack } from "svelte";
 import { slide } from "svelte/transition";
 import ChatHistory from "./ChatHistory.svelte";
 import ChatOrb from "./ChatOrb.svelte";
 import ChatPostCards from "./ChatPostCards.svelte";
 import RadioCard from "./RadioCard.svelte";
+import * as sessionStore from "./chat-session.svelte";
+import type {
+	AssistantMsg,
+	Msg,
+	Part,
+	QueuedMsg,
+	TextPart,
+	ToolPart,
+} from "./chat-session.svelte";
 import { toolCategories, toolPostHits } from "./post-hits";
 import { strayRadioCard, toolRadioCard } from "./radio-card";
 
@@ -35,24 +50,6 @@ import { strayRadioCard, toolRadioCard } from "./radio-card";
  * 图片：粘贴 / 拖拽 / 选择 → 客户端压到最长边 1024 的 JPEG → POST /api/chat-image/upload
  * 由服务端代理上传图床（token 不下发浏览器）→ 消息里只留 URL，agent 那边再抓回来内联成 base64。
  */
-
-type ToolPart = {
-	kind: "tool";
-	id: string;
-	name: string;
-	args: string;
-	status: "running" | "done" | "error";
-	summary?: string;
-	content?: string;
-};
-type TextPart = { kind: "text"; content: string };
-type Part = TextPart | ToolPart;
-type Notice = { id: string; level: "info" | "warn"; message: string };
-/** 生成中也能继续发：先进队列，等当前这一轮收尾再按顺序发 */
-type QueuedMsg = { id: string; content: string; images: string[] };
-type Msg =
-	| { role: "user"; content: string; images?: string[]; failed?: boolean }
-	| { role: "assistant"; parts: Part[] };
 
 /** 一条待发送 / 已上传的图片 */
 type Attachment = {
@@ -192,18 +189,14 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
 	return defaultLinkOpen(tokens, idx, options, env, self);
 };
 
-let msgs = $state<Msg[]>([]);
+/** 输入框里待发的那条（全局一份：切会话时清空，见 design 决策 7） */
 let input = $state("");
-let streaming = $state(false);
-let error = $state("");
-let restoring = $state(false);
 let listEl = $state<HTMLDivElement | null>(null);
 let inputEl = $state<HTMLTextAreaElement | null>(null);
 let fileEl = $state<HTMLInputElement | null>(null);
-let abortCtl: AbortController | null = null;
 
 let conversations = $state<ConversationMeta[]>([]);
-/** 当前会话 id 的反应式副本（localStorage 本身不触发更新） */
+/** 界面正在看哪条会话 —— 和「哪条在跑」无关，后者在 sessionStore 里按 id 存 */
 let currentId = $state("");
 /**
  * 会话列表：桌面端是常驻侧栏，窄屏是抽屉。
@@ -215,46 +208,46 @@ let historyOpen = $state(
 		window.matchMedia("(min-width: 1280px)").matches,
 );
 let attachments = $state<Attachment[]>([]);
-/** 等上一轮答完再发的消息（生成中按 Enter 就进这里） */
-let queue = $state<QueuedMsg[]>([]);
-let notices = $state<Notice[]>([]);
 let uploading = $state(false);
 let dragging = $state(false);
-/** 当前会话是否已经写过标题（写过就不再被后续消息覆盖） */
-let titledFor = $state("");
-/** 展开查看返回内容的工具片段，key 是「消息下标-片段下标」 */
-let expandedTools = $state<Record<string, boolean>>({});
-/** 用户是不是停在底部；往上翻历史时不要把他硬拽回来 */
-let stickToBottom = $state(true);
 
 /**
- * 回灌 /assistant 的历史必须是「user/assistant 文字」且末尾只有一个 user；工具片段不进行历史。
- * images 只在最后一轮有意义（服务端也只读最新一轮的图）。
+ * 当前会话的运行时（只读视图）。
+ *
+ * 写入一律走 `sessionStore.patch(...)`：`$derived` 拿到的是只读代理，改不动。
+ * **不要**为了少改几行把 msgs / status 再声明成组件级 `$state` 去和 store 对齐 ——
+ * 两套真相，并发下一定会漏。
  */
-const mirror: {
-	role: "user" | "assistant";
-	content: string;
-	images?: string[];
-}[] = [];
+let current = $derived(sessionStore.get(currentId));
+let msgs = $derived(current.msgs);
+let queue = $derived(current.queue);
+let notices = $derived(current.notices);
+let error = $derived(current.error);
+let expandedTools = $derived(current.expandedTools);
+let stickToBottom = $derived(current.stickToBottom);
+/** 当前这条会话自己在跑（别的会话在跑不算） */
+let streaming = $derived(current.status === "streaming");
+let restoring = $derived(current.status === "restoring");
 
-function turnText(parts: Part[]): string {
-	return parts
-		.filter((p): p is TextPart => p.kind === "text")
-		.map((p) => p.content)
-		.join("");
+/** 列表里某条会话的状态（ChatHistory 按条判定用） */
+function statusOf(id: string): SessionStatus {
+	return sessionStore.get(id).status;
 }
 
-function lastAssistant(): Extract<Msg, { role: "assistant" }> | undefined {
-	const last = msgs[msgs.length - 1];
-	return last && last.role === "assistant" ? last : undefined;
+function unreadOf(id: string): boolean {
+	return sessionStore.get(id).unread;
 }
 
-function appendText(piece: string) {
-	const turn = lastAssistant();
-	if (!turn) return;
-	const last = turn.parts[turn.parts.length - 1];
-	if (last?.kind === "text") last.content += piece;
-	else turn.parts.push({ kind: "text", content: piece });
+/** 当前会话没在用 store 里的空壳（还没 ensure）时，写入前先建出来 */
+function patchCurrent(fn: Parameters<typeof sessionStore.patch>[1]) {
+	sessionStore.patch(currentId, fn);
+}
+
+function setStick(value: boolean) {
+	if (current.stickToBottom === value) return;
+	patchCurrent((rt) => {
+		rt.stickToBottom = value;
+	});
 }
 
 /** 站内文章走卡片（见 ChatPostCards），这里只挑外链和单页结果 */
@@ -282,15 +275,34 @@ function toolLinks(part: ToolPart): { text: string; url: string }[] {
 
 // ── 图片：选择 / 粘贴 / 拖拽 → 压缩 → 代理上传 ────────────────────────────
 
-function pushNotice(level: Notice["level"], message: string) {
-	const id = crypto.randomUUID();
-	notices = [...notices, { id, level, message }];
-	// 同时最多挂 3 条，旧的自动退场
-	if (notices.length > 3) notices = notices.slice(notices.length - 3);
+/**
+ * 往**当前**会话挂一条提示。
+ *
+ * 后台会话答完 / 失败时的提示也挂在当前会话上（带 `sessionId`），点一下切过去 ——
+ * 用户此刻看的就是这块屏幕，提示得落在他眼前。
+ */
+function pushNotice(
+	level: "info" | "warn",
+	message: string,
+	sessionId?: string,
+) {
+	patchCurrent((rt) => {
+		rt.notices.push({
+			id: crypto.randomUUID(),
+			level,
+			message,
+			...(sessionId ? { sessionId } : {}),
+		});
+		// 同时最多挂 3 条，旧的自动退场
+		if (rt.notices.length > 3) rt.notices.splice(0, rt.notices.length - 3);
+	});
 }
 
 function dropNotice(id: string) {
-	notices = notices.filter((n) => n.id !== id);
+	patchCurrent((rt) => {
+		const i = rt.notices.findIndex((n) => n.id === id);
+		if (i >= 0) rt.notices.splice(i, 1);
+	});
 }
 
 /** 压缩到最长边 1024 的 JPEG；环境不支持 createImageBitmap 时原样退回（由服务端再校验） */
@@ -450,31 +462,38 @@ function rememberCurrent(title?: string, id = currentId) {
 		updatedAt: Date.now(),
 	});
 	writeIndex(next);
-	if (title) titledFor = id;
+	if (title)
+		sessionStore.patch(id, (rt) => {
+			rt.titled = true;
+		});
 }
 
+/**
+ * 切到另一条会话。
+ *
+ * 与改造前的关键差别：**不再掐断上一条**。平台按 conversation_id 粘性路由，
+ * 两条流本来就各跑各的，切走只是把界面挪个位置（design 决策 1）。
+ */
 function selectConversation(id: string) {
 	// 列表最上面的「新对话」传空串过来
 	if (!id) {
 		newChat();
 		return;
 	}
-	if (streaming || restoring || id === currentId) {
-		return;
+	if (!canSelect({ status: statusOf(id), isCurrent: id === currentId })) return;
+	if (id === currentId) return;
+	// 待发图片不按会话存（输入区只有一份），切走就按现有行为清掉，并说一声
+	if (attachments.length) {
+		pushNotice("info", "已清空未发送的图片。");
+		clearAttachments();
 	}
-	if (abortCtl) void stop();
-	queue = [];
-	mirror.length = 0;
-	msgs = [];
-	notices = [];
-	error = "";
-	expandedTools = {};
-	clearAttachments();
-	stickToBottom = true;
+	sessionStore.clearUnread(id);
 	localStorage.setItem(convKey, id);
 	currentId = id;
 	writeIndex(touchConversation(conversations, id));
-	void restore();
+	// 已经有内容（后台跑着 / 刚才看过）就不覆盖，只有空壳才去拉历史
+	if (!sessionStore.get(id).msgs.length) void restore(id);
+	void scrollToBottom(true);
 	// 窄屏上抽屉收起来，把位置让给正文；桌面端侧栏常驻，不动它
 	if (!window.matchMedia("(min-width: 1280px)").matches) historyOpen = false;
 }
@@ -491,9 +510,10 @@ function renameCurrent(id: string, title: string) {
  * 会话列表那边不依赖返回值 —— 失败时服务端还留着消息，下次 restore 还能拉回来。
  */
 async function clearCurrent(id: string): Promise<boolean> {
-	// 正在流的这一轮还没 append 完，先清服务端再落库就成了「越清越多」，直接拒绝
-	if (streaming || restoring) {
-		pushNotice("info", "正在回答，先点「停止」再清空。");
+	// 正在流的那一轮还没 append 完，先清服务端再落库就成了「越清越多」，直接拒绝。
+	// 判定按**该条**走：别的会话在跑不影响清空这一条。
+	if (!canMutate({ status: statusOf(id), isCurrent: id === currentId })) {
+		pushNotice("info", "这条正在回答，先点「停止」再清空。");
 		return false;
 	}
 	try {
@@ -515,20 +535,21 @@ async function clearCurrent(id: string): Promise<boolean> {
 	// 手工改过的标题同样会丢，但清空本来就是「这段对话从头再来」的意思。
 	// 不动 updatedAt：清空一条旧会话不该把它顶到列表最上面（那是「最近聊过」的排序）。
 	writeIndex(renameConversation(conversations, id, "新对话"));
-	if (id === currentId) {
-		queue = [];
-		msgs = [];
-		mirror.length = 0;
-		notices = [];
-		error = "";
-		expandedTools = {};
-		clearAttachments();
-	}
+	sessionStore.reset(id);
+	sessionStore.patch(id, (rt) => {
+		rt.titled = false;
+	});
+	if (id === currentId) clearAttachments();
 	pushNotice("info", "已清空这条会话的消息。");
 	return true;
 }
 
 async function removeCurrent(id: string) {
+	// 判定按该条走：它自己在跑就不能删（服务端还在往里 append）
+	if (!canMutate({ status: statusOf(id), isCurrent: id === currentId })) {
+		pushNotice("info", "这条正在回答，先点「停止」再删除。");
+		return;
+	}
 	// 先删服务端，成功了才移出本地索引 —— 反过来的话服务端消息会成孤儿
 	try {
 		const resp = await fetch("/history", {
@@ -551,7 +572,16 @@ async function removeCurrent(id: string) {
 		return;
 	}
 	writeIndex(removeConversation(conversations, id));
+	dropSession(id);
 	if (id === currentId) newChat();
+}
+
+/**
+ * 丢掉一条会话的运行时。有流在跑就先断本地读取、再补一枪 `/stop`，
+ * 免得「会话删了，服务端还在往里写」。
+ */
+function dropSession(id: string) {
+	if (sessionStore.drop(id)) void stopServerRun(id);
 }
 
 function prettyArgs(args: string): string {
@@ -581,43 +611,82 @@ async function scrollToBottom(force = false) {
 	if (!listEl) return;
 	if (!force && !stickToBottom) return;
 	listEl.scrollTo({ top: listEl.scrollHeight, behavior: "smooth" });
-	stickToBottom = true;
+	setStick(true);
 }
 
 function onListScroll() {
-	stickToBottom = nearBottom();
+	setStick(nearBottom());
 }
 
-async function post(question: string, images: string[] = []) {
-	const conversationId = getOrCreateConversationId();
-	error = "";
-	streaming = true;
-	stickToBottom = true;
+/**
+ * 跑一轮问答。**按会话**：`sessionId` 决定这一轮的流写进谁的消息里。
+ *
+ * 三条不变式：
+ * 1. 同一会话同时只有一个流（入口处兜底，`status === "streaming"` 就转排队），
+ *    服务端「messages 末尾只有一个 user」的裁切依赖它；
+ * 2. 这一轮的 assistant 消息用**对象引用** `turn` 一路带着走，
+ *    不靠「msgs 最后一条」去猜——并发时那就是串台现场；
+ * 3. 失败 / 中止只影响本条会话，别的会话照跑。
+ */
+async function post(
+	sessionId: string,
+	question: string,
+	images: string[] = [],
+) {
+	if (!sessionId) return;
+	const runtime = sessionStore.ensure(sessionId);
+	// 「同一会话同时只有一个流」的兜底。判 abortCtl 而不是 status：上一轮在 finally 里
+	// 先把 abortCtl 清掉、再把 status 按 nextStatus 置成 streaming（还有排队），
+	// flushQueue 紧接着调进来续跑，这时候 status 已经是 streaming 了。
+	if (runtime.abortCtl) {
+		// 正常路径上 submit 已经转排队，走到这里说明有别的入口绕过来
+		enqueue(sessionId, question, images);
+		return;
+	}
+
 	// 标题在真正开跑时写：排队里的消息也会走到这里，索引不会漏
-	if (!msgs.length) rememberCurrent(deriveTitle(question || "（图片）"));
-	else rememberCurrent();
-	msgs = [
-		...msgs,
-		{ role: "user", content: question, ...(images.length ? { images } : {}) },
-		{ role: "assistant", parts: [] },
-	];
-	mirror.push({
+	if (!runtime.msgs.length)
+		rememberCurrent(deriveTitle(question || "（图片）"), sessionId);
+	else rememberCurrent(undefined, sessionId);
+
+	// 先把这一轮的两条消息推进去，再把 assistant 拿回来当引用（拿到的是代理，
+	// 直接改裸对象不会触发界面更新）
+	runtime.msgs.push({
 		role: "user",
 		content: question,
 		...(images.length ? { images } : {}),
 	});
-	abortCtl = new AbortController();
+	runtime.msgs.push({ role: "assistant", parts: [] });
+	const turn = runtime.msgs[runtime.msgs.length - 1] as AssistantMsg;
+
+	runtime.mirror = pushMirror(runtime.mirror, {
+		role: "user",
+		content: question,
+		...(images.length ? { images } : {}),
+	});
+
+	const controller = new AbortController();
+	sessionStore.patch(sessionId, (rt) => {
+		rt.status = "streaming";
+		rt.error = "";
+		rt.stickToBottom = true;
+		rt.abortCtl = controller;
+	});
+
 	let sawDone = false;
+	let failed = false;
+	let aborted = false;
+	const isCurrent = () => sessionId === currentId;
 
 	try {
 		const resp = await fetch("/assistant", {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
-				"makers-conversation-id": conversationId,
+				"makers-conversation-id": sessionId,
 			},
 			body: JSON.stringify({
-				messages: [...mirror],
+				messages: [...runtime.mirror],
 				query: question || "（图片）",
 				// 电台串词要用当地时间的兜底：位置查不到时按访客自己的时区算几点
 				timezone:
@@ -625,7 +694,7 @@ async function post(question: string, images: string[] = []) {
 						? Intl.DateTimeFormat().resolvedOptions().timeZone
 						: undefined,
 			}),
-			signal: abortCtl.signal,
+			signal: controller.signal,
 		});
 		if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
 
@@ -650,11 +719,9 @@ async function post(question: string, images: string[] = []) {
 				}
 				if (!payload) continue;
 				const ev = JSON.parse(payload);
-				const turn = lastAssistant();
-				if (!turn) continue;
 				if (ev.type === "ai_response") {
-					appendText(ev.content ?? "");
-					void scrollToBottom();
+					sessionStore.appendTextTo(turn, String(ev.content ?? ""));
+					follow(sessionId);
 				} else if (ev.type === "tool_call") {
 					turn.parts.push({
 						kind: "tool",
@@ -663,7 +730,7 @@ async function post(question: string, images: string[] = []) {
 						args: String(ev.arguments ?? ""),
 						status: "running",
 					});
-					void scrollToBottom();
+					follow(sessionId);
 				} else if (ev.type === "tool_result") {
 					const part = [...turn.parts]
 						.reverse()
@@ -681,12 +748,15 @@ async function post(question: string, images: string[] = []) {
 						target.summary = String(ev.summary ?? "");
 						target.content = String(ev.content ?? "");
 					}
-					void scrollToBottom();
+					follow(sessionId);
 				} else if (ev.type === "notice") {
-					pushNotice(
-						ev.level === "warn" ? "warn" : "info",
-						String(ev.message ?? ""),
-					);
+					// 流里带来的提示属于**这条**会话；不是当前这条就先攒着，
+					// 但后台会话也不该悄悄攒一堆——只在当前会话时展示
+					if (isCurrent())
+						pushNotice(
+							ev.level === "warn" ? "warn" : "info",
+							String(ev.message ?? ""),
+						);
 				} else if (ev.type === "error_message") {
 					throw new Error(ev.content ?? "未知错误");
 				}
@@ -694,72 +764,133 @@ async function post(question: string, images: string[] = []) {
 			}
 		}
 
-		if (!sawDone && !abortCtl.signal.aborted)
+		if (!sawDone && !controller.signal.aborted)
 			throw new Error("连接中断，请重试");
 
-		const turn = lastAssistant();
-		const text = turn ? turnText(turn.parts).trim() : "";
-		if (text) mirror.push({ role: "assistant", content: text });
-		else if (turn)
+		const text = sessionStore.turnText(turn.parts).trim();
+		if (text)
+			sessionStore.patch(sessionId, (rt) => {
+				rt.mirror = pushMirror(rt.mirror, { role: "assistant", content: text });
+			});
+		else
 			turn.parts.push({
 				kind: "text",
 				content: "（这次没有回答，换个说法再问问？）",
 			});
 	} catch (e) {
 		const err = e as Error;
-		if (err.name === "AbortError") {
-			const turn = lastAssistant();
-			const text = turn ? turnText(turn.parts).trim() : "";
-			if (text) mirror.push({ role: "assistant", content: text });
-			return;
-		}
-		error = err.message;
-		msgs = msgs.map((m) => (m.role === "user" ? { ...m, failed: true } : m));
-		mirror.length = 0;
-		// 这一轮已经失败，队列里的消息继续发只会连着失败：清掉，让用户看着错误决定。
-		// 服务端报的错（500 / 超时）往往只影响那一轮，这里宁可保守地不自动重试。
-		if (queue.length) {
-			queue = [];
-			error = `${err.message}（排队中的消息已取消）`;
-		}
-		// 失败那轮的图片还挂在本地，放回输入区让用户自己决定重发还是删掉
-		const lastUser = [...msgs].reverse().find((m) => m.role === "user");
-		if (lastUser?.role === "user" && lastUser.images?.length) {
-			attachments = lastUser.images.map((url) => ({
-				id: crypto.randomUUID(),
-				preview: url,
-				url,
-				status: "done" as const,
-			}));
+		if (err.name === "AbortError" || controller.signal.aborted) {
+			aborted = true;
+			const text = sessionStore.turnText(turn.parts).trim();
+			if (text)
+				sessionStore.patch(sessionId, (rt) => {
+					rt.mirror = pushMirror(rt.mirror, {
+						role: "assistant",
+						content: text,
+					});
+				});
+		} else {
+			failed = true;
+			sessionStore.patch(sessionId, (rt) => {
+				rt.error = rt.queue.length
+					? `${err.message}（排队中的消息已取消）`
+					: err.message;
+				rt.msgs = rt.msgs.map((m) =>
+					m.role === "user" ? { ...m, failed: true } : m,
+				);
+				rt.mirror = [];
+				// 这一轮已经失败，队列里的消息继续发只会连着失败：清掉，
+				// 让用户看着错误决定。服务端报的错（500 / 超时）往往只影响那一轮。
+				rt.queue = [];
+			});
+			// 失败那轮的图片还挂在本地，放回输入区让用户自己决定重发还是删掉。
+			// 输入区只有一份，所以只在这条是当前会话时才放回。
+			if (isCurrent()) {
+				const lastUser = [...runtime.msgs]
+					.reverse()
+					.find((m) => m.role === "user");
+				if (lastUser?.role === "user" && lastUser.images?.length) {
+					attachments = lastUser.images.map((url) => ({
+						id: crypto.randomUUID(),
+						preview: url,
+						url,
+						status: "done" as const,
+					}));
+				}
+			}
 		}
 	} finally {
-		streaming = false;
-		abortCtl = null;
-		autoGrow();
-		void scrollToBottom();
+		// 会话可能在中途被删掉（drop → abort），这时别再 patch：会重建一条僵尸运行时
+		if (!sessionStore.has(sessionId)) return;
+		const queued = runtime.queue.length;
+		sessionStore.patch(sessionId, (rt) => {
+			rt.abortCtl = null;
+			rt.status = nextStatus({ aborted, failed, queued });
+		});
+		if (isCurrent()) autoGrow();
+		follow(sessionId, true);
+		// 后台会话答完 / 失败：列表打个点，并在**当前**会话里说一声。
+		// 用户主动停的那条不算「答完」，不报。
+		if (!isCurrent() && !aborted)
+			notifyBackground(sessionId, failed ? "error" : "done");
 		// 生成期间排队的消息，等这一轮收尾后按顺序接着发
-		void flushQueue();
+		void flushQueue(sessionId, true);
 	}
 }
 
-/** 把队首发出去；post 的 finally 会再调回来，形成「一轮接一轮」的链 */
-async function flushQueue() {
-	if (streaming || restoring || !queue.length) return;
-	const next = queue[0];
-	queue = queue.slice(1);
-	await post(next.content, next.images);
+/** 后台会话收尾时的提示：别静默，也别吵 */
+function notifyBackground(sessionId: string, kind: "done" | "error") {
+	sessionStore.markUnread(sessionId);
+	if (!currentId) return;
+	const title =
+		conversations.find((c) => c.id === sessionId)?.title ?? "另一条会话";
+	const detail = sessionStore.get(sessionId).error;
+	pushNotice(
+		kind === "error" ? "warn" : "info",
+		kind === "error"
+			? `《${title}》回答失败${detail ? `：${detail}` : ""}`
+			: `《${title}》已答完，点这里查看`,
+		sessionId,
+	);
 }
 
-function enqueue(q: string, images: string[]) {
-	queue = [...queue, { id: crypto.randomUUID(), content: q, images }];
+/** 流式追加时跟随滚动——只在这条是当前会话、且用户还停在底部时才动 */
+function follow(sessionId: string, force = false) {
+	if (sessionId !== currentId) return;
+	void scrollToBottom(force);
 }
 
-function dequeue(id: string) {
-	queue = queue.filter((m) => m.id !== id);
+/** 把队首发出去。post 的 finally 会再调回来，形成「一轮接一轮」的链 */
+async function flushQueue(sessionId: string, resume = false) {
+	const rt = sessionStore.get(sessionId);
+	if (!rt.queue.length) return;
+	// resume 是「上一轮刚收尾、状态已被 nextStatus 置成 streaming」的续跑通道；
+	// 其它入口只在 idle 时才敢发，避免同一会话里跑出两条流
+	if (!resume && rt.status !== "idle") return;
+	const next = rt.queue[0];
+	sessionStore.patch(sessionId, (r) => {
+		r.queue = r.queue.slice(1);
+	});
+	await post(sessionId, next.content, next.images);
+}
+
+/** 排进这条会话的队列：同会话内串行，跨会话互不影响 */
+function enqueue(sessionId: string, q: string, images: string[]) {
+	if (!sessionId) return;
+	sessionStore.patch(sessionId, (rt) => {
+		rt.queue.push({ id: crypto.randomUUID(), content: q, images });
+	});
+}
+
+function dequeue(sessionId: string, id: string) {
+	sessionStore.patch(sessionId, (rt) => {
+		const i = rt.queue.findIndex((m) => m.id === id);
+		if (i >= 0) rt.queue.splice(i, 1);
+	});
 }
 
 function submit() {
-	if (restoring) return;
+	if (!currentId || restoring) return;
 	// 上传没完成的图先别发（排队时同理，不然排进去的是一张空图）
 	if (uploading || attachments.some((a) => a.status === "uploading")) return;
 	const q = input.trim();
@@ -768,69 +899,107 @@ function submit() {
 		.map((a) => a.url);
 	if (!q && !uploaded.length) return;
 
-	input = "";
-	clearAttachments();
-	autoGrow();
+	const takeInput = () => {
+		input = "";
+		clearAttachments();
+		autoGrow();
+	};
 
-	// 正在生成：不打断当前回答，收进队列等它说完
-	if (streaming) {
-		enqueue(q, uploaded);
+	// 这条会话正在生成：不打断当前回答，收进它的队列等这一轮说完
+	if (current.status === "streaming") {
+		enqueue(currentId, q, uploaded);
+		takeInput();
 		return;
 	}
-	// 生成中也可能被其它入口（队列 / 建议）绕过来，统一在这一层兜底
-	if (queue.length) enqueue(q, uploaded);
-	else void post(q, uploaded);
+	// 队列里有残留（不该有，兜底）：排进去然后接着冲，别抢到队首前面
+	if (queue.length) {
+		enqueue(currentId, q, uploaded);
+		takeInput();
+		void flushQueue(currentId, true);
+		return;
+	}
+	// 要开新的一条并发了 —— 满了就明说，不静默丢弃（输入框内容原样留着）
+	if (!canStartNew(sessionStore.streamingCount())) {
+		pushNotice(
+			"warn",
+			`同时最多 ${MAX_PARALLEL_RUNS} 条在回答，先停一条再问。`,
+		);
+		return;
+	}
+
+	takeInput();
+	void post(currentId, q, uploaded);
 }
 
+/** 「停止」只停当前这条会话；别的会话在后台继续跑 */
 async function stop() {
-	const controller = abortCtl;
+	const controller = current.abortCtl;
 	if (!controller) return;
-	// 「停止」是彻底停：排队里的消息也一并作废，否则刚停就又自己跑起来了
-	if (queue.length) {
-		queue = [];
-		pushNotice("info", "已停止生成，排队中的消息也一并取消了。");
-	}
-	const conversationId = getOrCreateConversationId();
+	// 「停止」是彻底停：这条会话排队里的消息也一并作废，否则刚停就又自己跑起来了
+	const queued = current.queue.length;
+	sessionStore.patch(currentId, (rt) => {
+		rt.queue = [];
+	});
+	if (queued) pushNotice("info", "已停止生成，排队中的消息也一并取消了。");
 	// 先断本地读取再通知服务端：上游被 abort 后会直接关流，
 	// 等到那时才断的话，「没收到 [DONE] 的结束」会被当成连接中断而报错。
 	controller.abort();
+	await stopServerRun(currentId);
+}
+
+/**
+ * 通知服务端停掉某个会话的 runner。
+ *
+ * **不带 `makers-conversation-id`**：平台会按它做 sticky 路由，把 `/stop` 钉回
+ * 卡住的那个实例上，`abortActiveRun` 反而够不到真正的 runner
+ * （见 edgeone-makers-tools 的 platform/conversation-id.md）。目标 id 只走 body，
+ * `agents/stop/index.ts` 本来就只读 `body.conversation_id`。
+ */
+async function stopServerRun(sessionId: string) {
+	if (!sessionId) return;
 	await fetch("/stop", {
 		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			"makers-conversation-id": conversationId,
-		},
-		body: JSON.stringify({ conversation_id: conversationId }),
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ conversation_id: sessionId }),
 	}).catch(() => {});
 }
 
 function newChat() {
-	if (streaming) void stop();
+	// 当前会话在跑也不停：它在后台继续，只是界面挪到一条新的
+	const previous = currentId;
 	// 先把当前会话写回索引，再换 id —— 否则旧消息就成了没人认领的孤儿
-	rememberCurrent();
-	currentId = rotateConversationId();
-	queue = [];
-	msgs = [];
-	mirror.length = 0;
-	notices = [];
-	error = "";
-	expandedTools = {};
+	if (previous) rememberCurrent();
 	clearAttachments();
-	stickToBottom = true;
+	const fresh = rotateConversationId();
+	sessionStore.ensure(fresh);
+	currentId = fresh;
+	if (previous && sessionStore.get(previous).status === "streaming")
+		pushNotice("info", "上一轮在后台继续，答完会提示你。", previous);
 	void tick().then(() => inputEl?.focus());
 }
 
-async function restore() {
-	restoring = true;
-	const conversationId = getOrCreateConversationId();
+/**
+ * 从 `/history` 拉一条会话的正文。**按 id**：并发切会话时，各拉各的。
+ *
+ * 用「目标 id 的 msgs 还是空的」判断要不要覆盖，而不是一个全局 `restoring`：
+ * 拉的过程中用户可能已经在那条会话里开口了，那时候不能把历史拍上去。
+ */
+async function restore(sessionId = currentId) {
+	if (!sessionId) return;
+	const runtime = sessionStore.ensure(sessionId);
+	if (runtime.status === "streaming") return; // 正在跑的不拉，流就是最新
+	const startedEmpty = !runtime.msgs.length;
+	sessionStore.patch(sessionId, (rt) => {
+		rt.status = "restoring";
+	});
 	try {
 		const resp = await fetch("/history", {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
-				"makers-conversation-id": conversationId,
+				"makers-conversation-id": sessionId,
 			},
-			body: JSON.stringify({ conversation_id: conversationId, limit: 50 }),
+			body: JSON.stringify({ conversation_id: sessionId, limit: 50 }),
 		});
 		if (!resp.ok) return;
 		const data = await resp.json();
@@ -863,34 +1032,41 @@ async function restore() {
 					},
 		);
 		if (!restored.length) return;
-		if (msgs.length || streaming) return; // 期间用户已经开口了就不覆盖
-		msgs = restored;
-		mirror.push(
-			...restored.map((m) =>
+		// 期间用户已经开口（或这条已经被回收重建过）就不覆盖
+		if (!startedEmpty || runtime.msgs.length || runtime.status === "streaming")
+			return;
+		sessionStore.patch(sessionId, (rt) => {
+			rt.msgs = restored;
+			rt.mirror = restored.map((m) =>
 				m.role === "user"
 					? { role: "user" as const, content: m.content }
-					: { role: "assistant" as const, content: turnText(m.parts) },
-			),
-		);
+					: {
+							role: "assistant" as const,
+							content: sessionStore.turnText(m.parts),
+						},
+			);
+		});
 		// 旧数据迁移过来的占位标题，回放成功后用首条用户消息回填
-		const entry = conversations.find((c) => c.id === conversationId);
+		const entry = conversations.find((c) => c.id === sessionId);
 		const firstUser = turns.find((t) => t.role === "user");
 		if (entry && entry.title === "之前的对话" && firstUser) {
 			writeIndex(
 				renameConversation(
 					conversations,
-					conversationId,
+					sessionId,
 					deriveTitle(firstUser.content, "之前的对话"),
 				),
 			);
 		} else if (entry) {
-			writeIndex(touchConversation(conversations, conversationId));
+			writeIndex(touchConversation(conversations, sessionId));
 		}
-		void scrollToBottom(true);
+		if (sessionId === currentId) void scrollToBottom(true);
 	} catch {
 		// /history 不可用时静默，不影响新对话
 	} finally {
-		restoring = false;
+		// restoring 只在「还停在 restoring」时才回落，别把期间开跑的流打回 idle
+		if (runtime.status === "restoring")
+			sessionStore.setStatus(sessionId, "idle");
 	}
 }
 
@@ -913,14 +1089,46 @@ let canSend = $derived(
 );
 
 function toggleTool(key: string) {
-	expandedTools = { ...expandedTools, [key]: !expandedTools[key] };
+	patchCurrent((rt) => {
+		rt.expandedTools = { ...rt.expandedTools, [key]: !rt.expandedTools[key] };
+	});
 }
 
 $effect(() => {
-	currentId = getOrCreateConversationId();
-	conversations = migrateLegacy();
-	void restore();
-	void tick().then(() => inputEl?.focus());
+	// 只跑一次：ensure / restore 都会读写 store，包在 untrack 里免得变成依赖
+	untrack(() => {
+		const id = getOrCreateConversationId();
+		sessionStore.ensure(id);
+		currentId = id;
+		conversations = migrateLegacy();
+		void restore(id);
+		void tick().then(() => inputEl?.focus());
+	});
+});
+
+/**
+ * 关页面时给每条还在跑的会话补一枪 `/stop`，别让服务端白跑完再落库。
+ *
+ * `sendBeacon` 带不了自定义头 —— 正好，`/stop` 本来就只认 body 里的
+ * `conversation_id`（去头那条规则见 stopServerRun）。Blob 的 type 保持
+ * application/json，平台解析 `request.body` 时才认得字段。
+ */
+$effect(() => {
+	function onUnload() {
+		for (const id of sessionStore.runningIds()) {
+			const body = JSON.stringify({ conversation_id: id });
+			try {
+				navigator.sendBeacon(
+					"/stop",
+					new Blob([body], { type: "application/json" }),
+				);
+			} catch {
+				// 发不出去就算了：顶多白跑一笔 token，不该在卸载时抛错
+			}
+		}
+	}
+	window.addEventListener("beforeunload", onUnload);
+	return () => window.removeEventListener("beforeunload", onUnload);
 });
 
 // 别的标签页改了列表，这里的列表跟着走（localStorage 的 storage 事件只在其它标签页触发）
@@ -928,17 +1136,13 @@ $effect(() => {
 	function onStorage(e: StorageEvent) {
 		if (e.key === listKey) {
 			conversations = readIndex();
-		} else if (
-			e.key === convKey &&
-			e.newValue &&
-			e.newValue !== currentId &&
-			!streaming
-		) {
-			currentId = e.newValue;
-			queue = [];
-			msgs = [];
-			mirror.length = 0;
-			void restore();
+			return;
+		}
+		// 别的标签页换了当前会话指针：跟着挪，但**不动**正在跑的会话
+		if (e.key === convKey && e.newValue && e.newValue !== currentId) {
+			const id = e.newValue;
+			currentId = id;
+			if (!sessionStore.get(id).msgs.length) void restore(id);
 		}
 	}
 	window.addEventListener("storage", onStorage);
@@ -1053,7 +1257,8 @@ $effect(() => {
 		open={historyOpen}
 		{conversations}
 		{currentId}
-		busy={streaming || restoring}
+		{statusOf}
+		{unreadOf}
 		select={selectConversation}
 		rename={renameCurrent}
 		clear={clearCurrent}
@@ -1096,7 +1301,7 @@ $effect(() => {
 				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-3 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
 				title="清空这条会话的消息，保留会话本身"
 				aria-label="清空会话消息"
-				disabled={streaming || restoring || !msgs.length}
+				disabled={!canMutate({ status: current.status, isCurrent: true }) || !msgs.length}
 				onclick={() => void clearCurrent(currentId)}
 			>
 				<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[1.05rem]" />
@@ -1105,8 +1310,7 @@ $effect(() => {
 
 			<button
 				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-3 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
-				title="开始一段新对话"
-				disabled={streaming}
+				title="开始一段新对话（当前这条会继续在后台跑）"
 				onclick={newChat}
 			>
 				<Icon icon="material-symbols:add-rounded" class="text-[1.05rem]" />
@@ -1149,7 +1353,18 @@ $effect(() => {
 								icon={notice.level === "warn" ? "material-symbols:warning-outline-rounded" : "material-symbols:info-outline-rounded"}
 								class="mt-px shrink-0 text-[0.95rem]"
 							/>
-							<span class="min-w-0 flex-1 leading-relaxed">{notice.message}</span>
+							{#if notice.sessionId}
+								<!-- 后台会话答完 / 失败的提示：点正文就切过去，看的是哪条一目了然 -->
+								<button
+									class="min-w-0 flex-1 text-left leading-relaxed underline decoration-dotted underline-offset-2 transition hover:opacity-75"
+									onclick={() => {
+										selectConversation(notice.sessionId ?? "");
+										dropNotice(notice.id);
+									}}
+								>{notice.message}</button>
+							{:else}
+								<span class="min-w-0 flex-1 leading-relaxed">{notice.message}</span>
+							{/if}
 							<button class="shrink-0 opacity-50 transition hover:opacity-100" aria-label="关闭提示" onclick={() => dropNotice(notice.id)}>
 								<Icon icon="material-symbols:close-rounded" class="text-[0.9rem]" />
 							</button>
@@ -1182,7 +1397,7 @@ $effect(() => {
 										class="chat-suggestion flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-[0.82rem] text-black/60 transition hover:bg-black/[0.04] hover:text-90 dark:text-white/60 dark:hover:bg-white/[0.06]"
 										onclick={() => {
 											// 输入框里已经有字就别覆盖，直接把建议排进队列
-											if (input.trim()) enqueue(s.text, []);
+											if (input.trim()) enqueue(currentId, s.text, []);
 											else {
 												input = s.text;
 												submit();
@@ -1373,7 +1588,7 @@ $effect(() => {
 									<button
 										class="shrink-0 opacity-45 transition hover:opacity-100"
 										aria-label="取消这条"
-										onclick={() => dequeue(q.id)}
+										onclick={() => dequeue(currentId, q.id)}
 									>
 										<Icon icon="material-symbols:close-rounded" class="text-[0.9rem]" />
 									</button>
@@ -1398,7 +1613,8 @@ $effect(() => {
 			open={historyOpen}
 			{conversations}
 			{currentId}
-			busy={streaming || restoring}
+			{statusOf}
+			{unreadOf}
 			select={selectConversation}
 			rename={renameCurrent}
 			clear={clearCurrent}

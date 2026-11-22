@@ -155,6 +155,16 @@ export function patch(id: string, fn: (rt: SessionRuntime) => void): void {
 	rt.lastActivityAt = Date.now();
 }
 
+/**
+ * 这条会话还活着吗（有没有正在被维护的运行时）。
+ *
+ * `post()` 收尾时要用它兜一下：会话可能在中途被删除（`drop`），那时再 `patch`
+ * 会凭空造出一条僵尸运行时，列表里看不到、内存里一直留着。
+ */
+export function has(id: string): boolean {
+	return !!id && !!sessions[id];
+}
+
 export function setStatus(id: string, status: SessionStatus): void {
 	patch(id, (rt) => {
 		rt.status = status;
