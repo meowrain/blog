@@ -138,7 +138,21 @@ describe("isVisionRejection", () => {
 
 	it("别的不相关 400 不当视觉问题", () => {
 		assert.equal(isVisionRejection(400, "temperature must be <= 2"), false);
-		assert.equal(isVisionRejection(400, ""), false);
+		assert.equal(isVisionRejection(400, "context length exceeded"), false);
+		assert.equal(isVisionRejection(402, "insufficient_balance"), false);
+	});
+
+	it("400/422 没给原因时按视觉不支持处理（聚合网关拒图只回通用壳子）", () => {
+		assert.equal(isVisionRejection(400, ""), true);
+		assert.equal(
+			isVisionRejection(
+				400,
+				'{"error":{"message":"[code=upstream_error] The request could not be completed.","type":"upstream_error"}}',
+			),
+			true,
+		);
+		// 404 之类即便 body 是空的，也不是 content array 的锅
+		assert.equal(isVisionRejection(404, ""), false);
 	});
 
 	it("5xx / 429 不触发降级（那是暂时性错误）", () => {

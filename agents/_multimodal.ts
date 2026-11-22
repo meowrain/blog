@@ -121,16 +121,33 @@ export function pickModelForTurn(
 }
 
 /**
- * 上游 400 是不是「这条消息里带了图，我不认识」。
- * 只认这几种关键词，别的 400（参数写错、上下文超长）不该被当成视觉问题静默重试。
+ * 上游 4xx 是不是「这条消息里带了图，我不认识」。
+ *
+ * 2026-11-21 换到 cpa.acetaffy.mom（OpenAI 兼容聚合网关）后实测：模型读不了这张图时
+ * 上游只回一句 `[code=upstream_error] The request could not be completed.`，既没有
+ * `image` 也没有 `content` 字样，状态码还是 400 —— 按旧的关键词表永远判不出来，
+ * 结果是「图片被拒 → 不降级 → 整轮报 error_message」，访客看到的就是一句 400。
+ *
+ * 所以判定拆成两支：
+ * 1. 报错里明确提到图像/多模态 → 一定算（信息最准）；
+ * 2. 400/422 且**完全没给原因**（空 body，或只有 code=upstream_error 这类通用壳子）
+ *    → 也算。这是保守规则：请求体被判不合法却不说为什么，多半就是 content array。
+ *
+ * 反过来，有具体原因的 4xx（上下文超长、参数写错、余额不足）必须排除——那些重试
+ * 一次也还是失败，还会把真实错误吞成「模型不支持读图」。429/5xx 同理（暂时性错误）。
  */
+const GENERIC_UPSTREAM_ERROR_RE = /upstream_error|the request could not be completed|internal_server_error|bad gateway/i;
+
 export function isVisionRejection(status: number, detail: string): boolean {
+	// 只看 400/422：429 限流、401/402 鉴权额度、5xx 都是暂时性/非请求体问题，
+	// 关键词撞上了也不能降级——否则一次限流就会被记成「模型不能读图」。
 	if (status !== 400 && status !== 422) return false;
-	const text = String(detail ?? '').toLowerCase();
-	if (!text) return false;
-	if (/image_url|multimodal|multi-modal|vision|image input/.test(text)) return true;
+	const lower = String(detail ?? '').trim().toLowerCase();
+	if (/image_url|multimodal|multi-modal|vision|image input/.test(lower)) return true;
 	// 有的网关只说 "content must be a string"
-	return /content/.test(text) && /(image|array|string|invalid|unsupported)/.test(text);
+	if (/content/.test(lower) && /(image|array|string|invalid|unsupported)/.test(lower)) return true;
+	// 空 body，或只有「上游挂了」这类没有信息量的壳子
+	return !lower || GENERIC_UPSTREAM_ERROR_RE.test(lower);
 }
 
 export interface FetchImageOptions {
