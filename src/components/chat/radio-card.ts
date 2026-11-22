@@ -107,3 +107,58 @@ export function toRadioQueue(card: RadioCard) {
 		intros: card.tracks.map((track) => track.intro),
 	};
 }
+
+/**
+ * 从**正文**里捞回一张播放卡。
+ *
+ * 出过一次事故：模型把 radio_play 的调用写成了正文里的 DSML 参数体，
+ * 服务端只删了标记、没吞参数值，于是一整段 `[{"id":…,"name":…,"artist":…,"note":…}]`
+ * 落进正文里 —— 歌单变成一坨 JSON，播放卡也不出。服务端已经改成整块吞掉
+ * （见 agents/_shared.ts），但**已经存进会话历史**的旧消息还在。
+ *
+ * 所以正文看起来是「一整段曲目 JSON」时，就地还原成播放卡。判定刻意保守：
+ * 必须是整段只有一个数组、每项都有 id 与歌名，并且至少带上歌手 / 来源 / 串词之一，
+ * 普通的技术回答永远不会撞上。
+ */
+export function strayRadioCard(content?: string): RadioCard | null {
+	const text = (content ?? "").trim();
+	if (!text.startsWith("[") || !text.endsWith("]")) return null;
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return null;
+	}
+	if (!Array.isArray(parsed) || !parsed.length) return null;
+
+	const tracks: RadioTrack[] = [];
+	const seen = new Set<string>();
+	let musical = 0;
+	for (const item of parsed) {
+		if (!item || typeof item !== "object") return null;
+		const record = item as Record<string, unknown>;
+		const id = str(record.id);
+		const name = str(record.name);
+		if (!id || !name) return null;
+		const artists = str(record.artists) || str(record.artist);
+		const intro = str(record.intro) || str(record.note);
+		if (artists || intro || record.source) musical += 1;
+		if (seen.has(id)) continue;
+		seen.add(id);
+		tracks.push({
+			id,
+			name,
+			artists,
+			cover: str(record.cover),
+			duration: Number(record.duration) || 0,
+			source: readSource(record.source, id),
+			trial: Boolean(record.trial),
+			intro,
+		});
+	}
+	// 一首歌的样子都没有：那是别的 JSON 数组（检索结果之类），别硬画成电台
+	if (!tracks.length || musical * 2 < tracks.length) return null;
+
+	return { title: "电台", tracks };
+}

@@ -276,24 +276,67 @@ interface Pick {
 	track: MusicHit;
 }
 
+/** 取第一个是数组的参数名：`picks` 是文档里的正名，其余是模型自作主张的别名 */
+function readPickList(args: Record<string, unknown>): unknown[] {
+	for (const key of ['picks', 'tracks', 'songs', 'items']) {
+		const value = args[key];
+		if (Array.isArray(value)) return value;
+		// 参数被当成字符串塞进来（DSML 的 string="true"，或模型自己 stringify 了一遍）
+		if (typeof value === 'string' && value.trim().startsWith('[')) {
+			try {
+				const parsed = JSON.parse(value);
+				if (Array.isArray(parsed)) return parsed;
+			} catch {
+				// 不是合法 JSON 就当没给
+			}
+		}
+	}
+	return [];
+}
+
+/**
+ * 按 id 之外再按「歌名 + 歌手」兜一层。
+ *
+ * 模型偶尔会把曲目原样抄成对象（带 name / artist），id 抄错一位也是常事 —— 只认 id
+ * 的话整卡就空了。名字匹配只在本轮真的搜到过的曲目里找（state.heard），
+ * 所以不会凭空放出一首没出现过的歌。
+ */
+function resolveTrack(heard: Map<string, MusicHit>, id: string, name: string, artist: string): MusicHit | undefined {
+	const byId = id ? heard.get(id) : undefined;
+	if (byId) return byId;
+	if (!name) return undefined;
+	const wanted = name.trim().toLowerCase();
+	const who = artist.trim().toLowerCase();
+	for (const hit of heard.values()) {
+		if (hit.name.trim().toLowerCase() !== wanted) continue;
+		if (who && !hit.artists.toLowerCase().includes(who)) continue;
+		return hit;
+	}
+	return undefined;
+}
+
 async function radioPlay(args: Record<string, unknown>, ctx: unknown): Promise<ToolResult> {
 	const state = ctx as RadioCtx;
-	const rawPicks = Array.isArray(args.picks) ? args.picks : [];
+	const rawPicks = readPickList(args);
 
 	const picks: Pick[] = [];
 	const rejected: string[] = [];
 	for (const item of rawPicks) {
 		if (picks.length >= MAX_PICKS) break;
 		const record = (item ?? {}) as Record<string, unknown>;
-		const id = String(record.id ?? '').trim();
-		const track = state.heard.get(id);
+		const id = String(record.id ?? record.songId ?? record.songmid ?? '').trim();
+		const name = String(record.name ?? record.title ?? '').trim();
+		// 串词的正名是 intro；模型用正文格式漏过 DSML 时写的是 note，一起收下
+		const intro = cleanIntro(record.intro ?? record.note ?? record.say ?? '');
+		const artist = String(record.artists ?? record.artist ?? '').trim();
+		const track = resolveTrack(state.heard, id, name, artist);
 		if (!track) {
-			rejected.push(id || '(空 id)');
+			rejected.push(id || name || '(空 id)');
 			continue;
 		}
 		// 同一首点两次就只留第一次
-		if (picks.some((pick) => pick.id === id)) continue;
-		picks.push({ id, intro: cleanIntro(record.intro), track });
+		if (picks.some((pick) => pick.track.id === track.id)) continue;
+		picks.push({ id: track.id, intro, track });
 	}
 
 	if (!picks.length) {

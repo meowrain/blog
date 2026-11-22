@@ -275,6 +275,8 @@ QQ 整页要会员（一首拿不到）：周杰伦、许嵩、陈奕迅、林�
 - 播放卡是 `src/components/chat/RadioCard.svelte`，播放本身交给常驻的 `MusicPlayerHost`；`player.svelte.ts` 里的 `playRadio` / `stopRadio` 管队列，队列开着时 `tracks()` 优先读它，`advance()` 不改就跟着走。队列里的曲目可能来自两个曲库，`Track.source` 一路带到取播放地址和歌词为止。
 - 串词默认走云函数 `/api/tts/say` 合成的神经语音（Edge 朗读同款，默认晓晓女声，见 `cloud-functions/_edge-tts.js`），音色 / 语速在 `src/config.ts` 的 `musicConfig.tts` 里调，可选音色见该文件顶部的 `ALLOWED_VOICES`。云函数不可用（没部署、上游超时、限流）时自动回落浏览器自带的 `speechSynthesis`，串词照念，只是音色回到系统合成器。本地 `pnpm dev` 由 `src/plugins/dev-tts-api.mjs` 顶替云函数。
 - 实测边界：搜索接口只在歌手名/歌名上准，题材词是字面匹配。所以系统提示要求模型先用 `web_search` 查到具体歌手，再回来搜歌。
+- 工具调用偶尔会被模型写成**正文里的 DSML 标记**（`<｜｜DSML｜｜ invoke name="radio_play">` 加一串 `<｜｜DSML｜｜ parameter …>`），这时不会有 `tool_calls`，卡片就出不来了。`agents/_shared.ts` 的 `createDsmlFilter` 不只删标记，还整块吞掉 `invoke` 之间的参数体（那段 JSON 不在任何标记里，删了标签就会裸着出现在屏幕上），并把 parameter 解析成真正的调用交回 `_agent-loop` 执行。系统提示也明确禁止模型把调用写进正文。
+- 已经落库的旧会话救不回来那段 JSON 的话，前端 `radio-card.ts` 的 `strayRadioCard` 会认「整段只有一个曲目数组」的正文并就地画成播放卡；`radio_play` 收参数时也兼容 `artist` / `note` 与字符串化的数组，模型抄错字段名时不至于整卡为空。
 
 ## 数据分享卡
 

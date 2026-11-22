@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	formatDuration,
+	strayRadioCard,
 	toRadioQueue,
 	toolRadioCard,
 } from "../src/components/chat/radio-card.ts";
@@ -112,5 +113,60 @@ describe("formatDuration", () => {
 		assert.equal(formatDuration(Number.NaN), "");
 		assert.equal(formatDuration(65), "1:05");
 		assert.equal(formatDuration(600), "10:00");
+	});
+});
+
+/**
+ * 旧会话里的补救：模型把 radio_play 的参数当正文吐出来，服务端当时只删了
+ * DSML 标记、没吞参数体，正文里就留下一整段曲目 JSON。这段要能就地还原成播放卡。
+ */
+describe("strayRadioCard", () => {
+	// 线上截图里的原样形状
+	const stray = JSON.stringify([
+		{
+			id: "1404797306",
+			name: "權御天下",
+			artist: "洛天依Official",
+			source: "netease",
+			note: "开场就来得硬——古风大鼓一响，下午三点的困劲儿直接掀翻。",
+		},
+		{
+			id: "1345872140",
+			name: "勾指起誓",
+			artist: "洛天依Official / ilem",
+			source: "netease",
+			note: "ilem 给天依写的小甜歌。",
+		},
+	]);
+
+	it("把漏进正文的曲目 JSON 还原成播放卡", () => {
+		const card = strayRadioCard(stray);
+		assert.ok(card);
+		assert.equal(card.tracks.length, 2);
+		assert.equal(card.tracks[0].name, "權御天下");
+		// 模型写的是 artist / note，播放卡要的是 artists / intro
+		assert.equal(card.tracks[0].artists, "洛天依Official");
+		assert.equal(card.tracks[1].intro, "ilem 给天依写的小甜歌。");
+		assert.equal(card.tracks[0].source, "netease");
+		// qq 的 songmid 形状能按 id 识别出来
+		assert.equal(
+			strayRadioCard(JSON.stringify([{ id: "003hKob536i6FA", name: "起风了", artist: "x" }]))?.tracks[0]
+				.source,
+			"qq",
+		);
+	});
+
+	it("别的 JSON 数组不会被硬画成电台", () => {
+		// 站内检索 / 一般回答里的数组：没有歌名歌手的形状
+		assert.equal(strayRadioCard(JSON.stringify([{ title: "x", url: "/y" }])), null);
+		assert.equal(strayRadioCard(JSON.stringify([1, 2, 3])), null);
+		assert.equal(strayRadioCard(JSON.stringify(["a", "b"])), null);
+		// 有 id / name 但完全不像歌（没有歌手、来源、串词）
+		assert.equal(strayRadioCard(JSON.stringify([{ id: "1", name: "a" }])), null);
+		// 不是一整段数组的正文不碰
+		assert.equal(strayRadioCard(`说明：\n${stray}`), null);
+		assert.equal(strayRadioCard(""), null);
+		assert.equal(strayRadioCard(undefined), null);
+		assert.equal(strayRadioCard("["), null);
 	});
 });

@@ -333,6 +333,22 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 				yield sseEvent({ type: 'ai_response', content: tail });
 			}
 			if (dsml.hits) logger.log('stripped %d DSML marker(s)', dsml.hits);
+
+			// 模型把调用当正文吐了出来（见 _shared.ts 的 DSML 块处理）。
+			// 文本已经清掉了，这里把解析出来的调用补进待执行列表 ——
+			// 否则访客只会看到回答被清空，而播放卡永远不出。
+			for (const leaked of dsml.calls) {
+				if (!leaked.name) continue;
+				const args = JSON.stringify(leaked.args ?? {});
+				// 同一轮里既走了标准 tool_calls 又漏了一份正文：只留一份，别执行两次
+				if (calls.some((call) => call.name === leaked.name && call.args === args)) continue;
+				calls.push({
+					id: `call_dsml_${round}_${calls.length}`,
+					name: leaked.name,
+					args,
+				});
+				logger.log('recovered DSML tool call: %s', leaked.name);
+			}
 		} catch (e) {
 			const err = e as Error;
 			if (err.name === 'AbortError' || signal?.aborted) {
