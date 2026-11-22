@@ -273,7 +273,7 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 				method: 'POST',
 				headers: {
 					'Content-Type': 'application/json',
-					Authorization: `Bearer ${env.AI_GATEWAY_API_KEY}`,
+					Authorization: `Bearer ${env.apiKey}`,
 				},
 				body: JSON.stringify(body),
 				signal,
@@ -297,7 +297,7 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 						method: 'POST',
 						headers: {
 							'Content-Type': 'application/json',
-							Authorization: `Bearer ${env.AI_GATEWAY_API_KEY}`,
+							Authorization: `Bearer ${env.apiKey}`,
 						},
 						body: JSON.stringify({ ...body, messages }),
 						signal,

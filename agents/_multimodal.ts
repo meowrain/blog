@@ -98,10 +98,22 @@ export interface VisionDecision {
 	visionOk: boolean;
 }
 
+/** 先读自定义 `LLM_*`，没有再回落到平台注入的 `AI_GATEWAY_*`（原因见 _model.ts） */
+const VISION_MODEL_KEYS = ['LLM_VISION_MODEL', 'AI_GATEWAY_VISION_MODEL'] as const;
+const VISION_FLAG_KEYS = ['LLM_VISION', 'AI_GATEWAY_VISION'] as const;
+
+function pickEnvValue(source: Record<string, string | undefined>, keys: readonly string[]): string | undefined {
+	for (const key of keys) {
+		const value = source[key]?.trim();
+		if (value) return value;
+	}
+	return undefined;
+}
+
 /**
  * 视觉能力判定，顺序固定：
- * 1. `AI_GATEWAY_VISION_MODEL` 配了 → 图片轮换到该模型；
- * 2. `AI_GATEWAY_VISION=1/0` → 强制开/关；
+ * 1. `LLM_VISION_MODEL`（或回落 `AI_GATEWAY_VISION_MODEL`）配了 → 图片轮换到该模型；
+ * 2. `LLM_VISION` / `AI_GATEWAY_VISION` = 1/0 → 强制开/关；
  * 3. 都没有 → 乐观发送（visionOk=true），等上游报错再降级。
  */
 export function pickModelForTurn(
@@ -109,8 +121,8 @@ export function pickModelForTurn(
 	state?: { visionOk?: boolean },
 ): VisionDecision {
 	const source = env ?? {};
-	const visionModel = source.AI_GATEWAY_VISION_MODEL?.trim();
-	const flag = source.AI_GATEWAY_VISION?.trim().toLowerCase();
+	const visionModel = pickEnvValue(source, VISION_MODEL_KEYS);
+	const flag = pickEnvValue(source, VISION_FLAG_KEYS)?.toLowerCase();
 	const forced = flag === '1' || flag === 'true' ? true : flag === '0' || flag === 'false' ? false : undefined;
 	const known = state?.visionOk;
 	const visionOk = forced ?? known ?? true;

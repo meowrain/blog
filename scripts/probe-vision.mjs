@@ -5,15 +5,18 @@
  * 不进 CI —— 要真实打一次上游、要花钱，而且结论取决于你配的那个模型。
  * 用法（在仓库根目录）：
  *
- *   AI_GATEWAY_API_KEY=... AI_GATEWAY_BASE_URL=... node scripts/probe-vision.mjs
+ *   LLM_API_KEY=... LLM_BASE_URL=... node scripts/probe-vision.mjs
  *   # 也可以先 export，或者把这三个写进 .env 再用 dotenv 之外的任意方式注入
  *
- * 可选：
- *   AI_GATEWAY_MODEL=xxx          测哪个模型，默认 @makers/deepseek-v4-flash
- *   AI_GATEWAY_VISION_MODEL=xxx   额外顺带测一遍视觉专用模型
+ * 变量名与 agents/_model.ts 一致：先读自定义 LLM_*，没配才回落到平台注入的 AI_GATEWAY_*。
+ * （平台会自动注入 AI_GATEWAY_BASE_URL 指向内置网关，想测自建网关就写 LLM_*。）
  *
- * 退出码：0 = 至少一个模型能读图；1 = 都不行（那就配 AI_GATEWAY_VISION_MODEL 或
- * AI_GATEWAY_VISION=0，代码会按纯文本 + 链接降级，不会白屏）。
+ * 可选：
+ *   LLM_MODEL=xxx          测哪个模型，默认 @makers/deepseek-v4-flash
+ *   LLM_VISION_MODEL=xxx   额外顺带测一遍视觉专用模型
+ *
+ * 退出码：0 = 至少一个模型能读图；1 = 都不行（那就配 LLM_VISION_MODEL 或
+ * LLM_VISION=0，代码会按纯文本 + 链接降级，不会白屏）。
  */
 
 const TIMEOUT_MS = 30_000;
@@ -70,17 +73,26 @@ async function probe(model, env) {
 	}
 }
 
+/** 先读自定义 LLM_*，没配再回落 AI_GATEWAY_*（与 agents/_model.ts 顺序一致） */
+function pickEnv(keys) {
+	for (const key of keys) {
+		const value = process.env[key]?.trim();
+		if (value) return value;
+	}
+	return undefined;
+}
+
 async function main() {
-	const apiKey = process.env.AI_GATEWAY_API_KEY?.trim();
-	const baseUrl = process.env.AI_GATEWAY_BASE_URL?.trim();
+	const apiKey = pickEnv(['LLM_API_KEY', 'AI_GATEWAY_API_KEY']);
+	const baseUrl = pickEnv(['LLM_BASE_URL', 'AI_GATEWAY_BASE_URL']);
 	if (!apiKey || !baseUrl) {
-		console.error('缺少 AI_GATEWAY_API_KEY / AI_GATEWAY_BASE_URL。');
+		console.error('缺少 LLM_API_KEY / LLM_BASE_URL（或回落的 AI_GATEWAY_API_KEY / AI_GATEWAY_BASE_URL）。');
 		process.exit(1);
 	}
 
 	const models = [
-		process.env.AI_GATEWAY_MODEL?.trim() || '@makers/deepseek-v4-flash',
-		process.env.AI_GATEWAY_VISION_MODEL?.trim(),
+		pickEnv(['LLM_MODEL', 'AI_GATEWAY_MODEL']) || '@makers/deepseek-v4-flash',
+		pickEnv(['LLM_VISION_MODEL', 'AI_GATEWAY_VISION_MODEL']),
 	].filter(Boolean);
 
 	let anyOk = false;
@@ -95,7 +107,7 @@ async function main() {
 	if (!anyOk) {
 		console.log(
 			'\n结论：这些模型都没法直接读图。代码仍然可用（纯文本 + 图片链接 + notice 提示），' +
-				'想要真读图就配 AI_GATEWAY_VISION_MODEL，或者确认不需要后配 AI_GATEWAY_VISION=0 省掉一次试探。',
+				'想要真读图就配 LLM_VISION_MODEL，或者确认不需要后配 LLM_VISION=0 省掉一次试探。',
 		);
 	}
 	process.exit(anyOk ? 0 : 1);
