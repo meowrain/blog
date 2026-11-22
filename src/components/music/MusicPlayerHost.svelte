@@ -1,7 +1,9 @@
 <script lang="ts">
 import Icon from "@iconify/svelte";
-import { onDestroy, onMount } from "svelte";
+import { onMount } from "svelte";
 import { registerShortcut } from "../../scripts/shortcuts";
+import LyricPanel from "./LyricPanel.svelte";
+import { findActiveLine } from "./lrc";
 import {
 	type SpeechConfig,
 	advance,
@@ -13,6 +15,7 @@ import {
 	ensureLibrary,
 	formatTime,
 	handleEnded,
+	lyrics,
 	player,
 	progressPercent,
 	progressValue,
@@ -34,15 +37,32 @@ let {
 configure(apiBase, playlists, tts ?? {});
 
 let audioEl: HTMLAudioElement | undefined = $state();
+let miniRoot: HTMLDivElement | undefined = $state();
 let onMusicPage = $state(false);
+let lyricOpen = $state(false);
 let track = $derived(currentTrack());
 let progress = $derived(progressValue());
 let percent = $derived(progressPercent());
 let total = $derived(duration());
 
+// lyrics() 每次都会重新 parseLrc，必须用 $derived 兜住，否则模板里每帧都在解析
+let lines = $derived(lyrics());
+/**
+ * 串词期间 player.currentTime 走的是解锁自动播放用的 30 秒静音 WAV，
+ * 拿它找歌词会在那半分钟里乱跳。pending 从取地址一直覆盖到起歌，正好当门控用。
+ */
+let activeIndex = $derived(
+	player.pending ? -1 : findActiveLine(lines, progressValue()),
+);
+let lyricText = $derived(
+	activeIndex >= 0 ? (lines[activeIndex]?.text ?? "") : "",
+);
+
 function applyRoute(pathname: string): void {
 	const path = pathname.replace(/\/+$/, "") || "/";
 	onMusicPage = path === "/music";
+	// 迷你播放器和 /music/ 页的歌词面板不能同时开着
+	if (onMusicPage) lyricOpen = false;
 	if (onMusicPage) void ensureLibrary();
 }
 
@@ -76,6 +96,15 @@ function bindSwup(): void {
 	}
 }
 
+// 点卡片外面收起大歌词；用 pointerdown 而不是 click，免得先被别的按钮吃掉
+function onDocumentPointerDown(event: PointerEvent): void {
+	if (!lyricOpen) return;
+	const target = event.target;
+	if (!(target instanceof Node)) return;
+	if (miniRoot?.contains(target)) return;
+	lyricOpen = false;
+}
+
 $effect(() => {
 	if (audioEl) attachAudio(audioEl);
 });
@@ -105,6 +134,7 @@ $effect(() => {
 onMount(() => {
 	syncRoute();
 	bindSwup();
+	document.addEventListener("pointerdown", onDocumentPointerDown);
 
 	if (typeof navigator !== "undefined" && "mediaSession" in navigator) {
 		navigator.mediaSession.setActionHandler("play", togglePlay);
@@ -151,9 +181,24 @@ onMount(() => {
 		},
 	});
 
+	// 大歌词卡开着时 Esc 收起；迷你播放器不在 Swup 容器里，得自己管这一下
+	const unregisterCloseLyric = registerShortcut({
+		id: "music-player.close-lyric",
+		key: "Escape",
+		group: "播放",
+		label: "收起迷你播放器的歌词",
+		when: () => lyricOpen,
+		priority: 60,
+		handler: () => {
+			lyricOpen = false;
+		},
+	});
+
 	return () => {
 		unregisterToggle();
 		unregisterSeek();
+		unregisterCloseLyric();
+		document.removeEventListener("pointerdown", onDocumentPointerDown);
 		detachAudio();
 	};
 });
@@ -182,7 +227,22 @@ onMount(() => {
 ></audio>
 
 {#if !onMusicPage && track}
-	<div class="music-mini fixed left-3 bottom-3 z-40 lg:left-8 lg:bottom-8">
+	<div class="music-mini fixed left-3 bottom-3 z-40 lg:left-8 lg:bottom-8" bind:this={miniRoot}>
+		<!-- notice 和大歌词都浮在卡片上方：notice 在上，展开歌词时自然错开一层 -->
+		<div class="music-mini-pop">
+			{#if player.notice}
+				<p class="music-mini-notice" role="status">{player.notice}</p>
+			{/if}
+
+			{#if lyricOpen}
+				<div class="music-mini-lyric-card">
+					<div class="h-64">
+						<LyricPanel lines={lines} currentTime={player.currentTime} onseek={seekTo} />
+					</div>
+				</div>
+			{/if}
+		</div>
+
 		<a href="/music/" class="music-mini-cover" aria-label={`打开音乐页：${track.name}`}>
 			{#if track.cover}
 				<img src={track.cover} alt="" />
@@ -195,12 +255,32 @@ onMount(() => {
 		</a>
 
 		<div class="min-w-0 flex-1">
-			<a href="/music/" class="block min-w-0">
+			<button
+				type="button"
+				class="music-mini-title"
+				class:is-open={lyricOpen}
+				aria-expanded={lyricOpen}
+				title={lyricOpen ? "收起歌词" : "展开歌词"}
+				onclick={() => {
+					lyricOpen = !lyricOpen;
+				}}
+			>
 				<span class="block truncate text-xs font-bold text-90">{track.name}</span>
-				<span class="block truncate text-[0.68rem] text-50">
-					{player.notice || track.artists}
-				</span>
-			</a>
+			</button>
+
+			<span class="block text-[0.68rem] text-50">
+				{#if player.pending}
+					<span class="block truncate">
+						{player.queue ? "电台串词中…" : "正在准备播放…"}
+					</span>
+				{:else if lyricText}
+					{#key activeIndex}
+						<span class="mini-lyric block truncate">{lyricText}</span>
+					{/key}
+				{:else}
+					<span class="block truncate">{track.artists}</span>
+				{/if}
+			</span>
 
 			<div class="mt-1 flex items-center gap-1.5">
 				<span class="w-7 shrink-0 text-right text-[0.6rem] tabular-nums text-50">
@@ -273,6 +353,41 @@ onMount(() => {
 		backdrop-filter: blur(14px);
 	}
 
+	/* 浮在卡片上方的一列：notice 在上，大歌词卡在下 */
+	.music-mini-pop {
+		position: absolute;
+		left: 0;
+		bottom: calc(100% + 0.4rem);
+		display: flex;
+		flex-direction: column;
+		gap: 0.4rem;
+		width: 100%;
+		pointer-events: none;
+	}
+
+	.music-mini-notice {
+		padding: 0.35rem 0.6rem;
+		border: 1px solid var(--line-divider);
+		border-radius: 0.6rem;
+		font-size: 0.7rem;
+		line-height: 1.4;
+		text-align: center;
+		color: var(--btn-content);
+		background-color: var(--float-panel-bg);
+		backdrop-filter: blur(14px);
+		pointer-events: auto;
+	}
+
+	.music-mini-lyric-card {
+		overflow: hidden;
+		border: 1px solid var(--line-divider);
+		border-radius: 0.9rem;
+		background-color: var(--float-panel-bg);
+		box-shadow: 0 16px 40px -18px rgba(0, 0, 0, 0.55);
+		backdrop-filter: blur(14px);
+		pointer-events: auto;
+	}
+
 	.music-mini-cover {
 		position: relative;
 		width: 2.7rem;
@@ -290,6 +405,21 @@ onMount(() => {
 		width: 100%;
 		height: 100%;
 		object-fit: cover;
+	}
+
+	.music-mini-title {
+		display: block;
+		width: 100%;
+		text-align: left;
+		transition: color 0.15s ease;
+	}
+
+	.music-mini-title.is-open span {
+		color: var(--primary);
+	}
+
+	.mini-lyric {
+		animation: mini-lyric-in 0.28s ease-out;
 	}
 
 	.music-mini-eq {
@@ -403,6 +533,17 @@ onMount(() => {
 		box-shadow: 0 0 0 2px var(--primary);
 	}
 
+	@keyframes mini-lyric-in {
+		from {
+			opacity: 0;
+			transform: translateY(0.4em);
+		}
+		to {
+			opacity: 1;
+			transform: none;
+		}
+	}
+
 	@keyframes music-mini-bounce {
 		0%,
 		100% {
@@ -410,6 +551,13 @@ onMount(() => {
 		}
 		50% {
 			transform: scaleY(1);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.mini-lyric,
+		.music-mini-eq i {
+			animation: none;
 		}
 	}
 </style>
