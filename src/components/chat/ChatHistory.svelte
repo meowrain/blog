@@ -245,17 +245,18 @@ function onKeydown(e: KeyboardEvent) {
 									aria-label="正在回答"
 									title="正在回答"
 								></span>
+							{:else if hasError(c.id)}
+								<!-- 失败排在未读前面：红的比「答完了」更需要一眼看到 -->
+								<span
+									class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+									aria-label="上次回答失败"
+									title="上次回答失败"
+								></span>
 							{:else if unreadOf(c.id)}
 								<span
 									class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--primary)]"
 									aria-label="已答完，未查看"
 									title="已答完，未查看"
-								></span>
-							{:else if hasError(c.id)}
-								<span
-									class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
-									aria-label="上次回答失败"
-									title="上次回答失败"
 								></span>
 							{:else if c.id === currentId}
 								<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--primary)]" aria-label="当前会话"></span>

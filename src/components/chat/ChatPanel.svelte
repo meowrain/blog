@@ -24,6 +24,7 @@ import ChatOrb from "./ChatOrb.svelte";
 import ChatPostCards from "./ChatPostCards.svelte";
 import RadioCard from "./RadioCard.svelte";
 import * as sessionStore from "./chat-session.svelte";
+import { MAX_PARALLEL_RUNS } from "./chat-session.svelte";
 import type {
 	AssistantMsg,
 	Msg,
