@@ -109,8 +109,6 @@ export interface ToolLoopOptions {
 	maxToolContextChars?: number;
 	/** 逐字追加所有外发文字 / 记下工具结果，路由用它写会话历史（见 find/index.ts 的 collector） */
 	collector?: ToolLoopCollector;
-	/** 本轮覆盖模型名（比如图片轮换到视觉模型）；不传就走 env 里的默认模型 */
-	model?: string;
 	/** 首轮模型调用前发给前端的运行态提示 */
 	notices?: LoopNotice[];
 	/** 视觉能力被上游否掉时回调一次（路由用它把 visionOk=false 记进进程内） */
@@ -228,7 +226,7 @@ function hasArrayContent(messages: Record<string, unknown>[]): boolean {
 
 export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string> {
 	const { env, system, history, tools, ctx, signal } = opts;
-	const turnModel = opts.model?.trim() || modelName(env);
+	const turnModel = modelName(env);
 	const maxIterations = Math.max(2, opts.maxIterations ?? 4);
 	const logger = opts.logger ?? { log() {}, error() {} };
 	const collector = opts.collector ?? createCollector();

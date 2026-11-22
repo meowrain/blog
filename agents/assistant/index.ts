@@ -9,7 +9,6 @@ import {
 	buildImageNote,
 	buildUserContent,
 	fetchImageAsDataUrl,
-	pickModelForTurn,
 	stripImagesFromText,
 } from '../_multimodal';
 import { loadCorpus, siteOrigin, type PostRecord } from '../find/_corpus';
@@ -200,10 +199,10 @@ export async function onRequest(context: any) {
 		keptBase.unshift(turn);
 	}
 
-	const vision = pickModelForTurn(rawEnv, visionState);
-	const hasImages = keptBase.some((m) => m.images?.length);
-	// 能不能读图：完全没有图片输入时谈不上「不能」，不发提示
-	const visionOk = hasImages ? vision.visionOk : true;
+	// 线上跑的都是多模态模型，不再读 LLM_VISION_* 之类的开关：
+	// 一律乐观带图发送，万一上游否掉（见 _agent-loop 的降级），本次实例记住、
+	// 后续请求直接按纯文本走。
+	const visionOk = visionState.visionOk !== false;
 
 	logger.log(
 		'POST /assistant conv=%s web=%s turns=%d(kept %d) images=%d vision=%s latest=%s',
@@ -315,7 +314,6 @@ export async function onRequest(context: any) {
 				signal,
 				collector,
 				logger,
-				model: dataUrls.length && visionOk ? vision.model : undefined,
 				notices,
 				onVisionUnsupported: () => {
 					visionState.visionOk = false;

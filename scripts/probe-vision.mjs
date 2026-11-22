@@ -12,11 +12,10 @@
  * （平台会自动注入 AI_GATEWAY_BASE_URL 指向内置网关，想测自建网关就写 LLM_*。）
  *
  * 可选：
- *   LLM_MODEL=xxx          测哪个模型，默认 @makers/deepseek-v4-flash
- *   LLM_VISION_MODEL=xxx   额外顺带测一遍视觉专用模型
+ *   LLM_MODEL=xxx   测哪个模型，默认 @makers/deepseek-v4-flash
  *
- * 退出码：0 = 至少一个模型能读图；1 = 都不行（那就配 LLM_VISION_MODEL 或
- * LLM_VISION=0，代码会按纯文本 + 链接降级，不会白屏）。
+ * 退出码：0 = 模型能读图；1 = 不能（代码仍可用：上游说不支持时压回纯文本 + 链接，
+ * 不会白屏）。
  */
 
 const TIMEOUT_MS = 30_000;
@@ -90,10 +89,7 @@ async function main() {
 		process.exit(1);
 	}
 
-	const models = [
-		pickEnv(['LLM_MODEL', 'AI_GATEWAY_MODEL']) || '@makers/deepseek-v4-flash',
-		pickEnv(['LLM_VISION_MODEL', 'AI_GATEWAY_VISION_MODEL']),
-	].filter(Boolean);
+	const models = [pickEnv(['LLM_MODEL', 'AI_GATEWAY_MODEL']) || '@makers/deepseek-v4-flash'];
 
 	let anyOk = false;
 	for (const model of models) {
@@ -106,8 +102,8 @@ async function main() {
 
 	if (!anyOk) {
 		console.log(
-			'\n结论：这些模型都没法直接读图。代码仍然可用（纯文本 + 图片链接 + notice 提示），' +
-				'想要真读图就配 LLM_VISION_MODEL，或者确认不需要后配 LLM_VISION=0 省掉一次试探。',
+			'\n结论：这个模型没法直接读图。代码仍然可用（纯文本 + 图片链接 + notice 提示），' +
+				'换一个支持图片的模型到 LLM_MODEL 即可。',
 		);
 	}
 	process.exit(anyOk ? 0 : 1);

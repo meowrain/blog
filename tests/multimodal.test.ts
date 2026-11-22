@@ -6,7 +6,6 @@ import {
 	buildUserContent,
 	fetchImageAsDataUrl,
 	isVisionRejection,
-	pickModelForTurn,
 	stripImagesFromText,
 } from "../agents/_multimodal.ts";
 
@@ -74,84 +73,6 @@ describe("stripImagesFromText", () => {
 
 	it("无图原文返回", () => {
 		assert.equal(stripImagesFromText("plain"), "plain");
-	});
-});
-
-describe("pickModelForTurn", () => {
-	it("配了 LLM_VISION_MODEL 就换模型", () => {
-		assert.deepEqual(pickModelForTurn({ LLM_VISION_MODEL: "vision-x" }), {
-			model: "vision-x",
-			visionOk: true,
-		});
-	});
-
-	it("自定义 LLM_* 优先于平台注入的 AI_GATEWAY_*", () => {
-		const d = pickModelForTurn({
-			LLM_VISION_MODEL: "vision-new",
-			AI_GATEWAY_VISION_MODEL: "vision-old",
-		});
-		assert.equal(d.model, "vision-new");
-	});
-
-	it("没配 LLM_* 时回落 AI_GATEWAY_*", () => {
-		assert.deepEqual(
-			pickModelForTurn({ AI_GATEWAY_VISION_MODEL: "vision-old" }),
-			{
-				model: "vision-old",
-				visionOk: true,
-			},
-		);
-	});
-
-	it("没配时乐观发送（不假设支持，也不假设不支持）", () => {
-		const d = pickModelForTurn({});
-		assert.equal(d.visionOk, true);
-		assert.equal(d.model, undefined);
-	});
-
-	it("LLM_VISION=0 强制关掉，且不再换模型", () => {
-		assert.deepEqual(
-			pickModelForTurn({
-				LLM_VISION: "0",
-				LLM_VISION_MODEL: "vision-x",
-			}),
-			{
-				visionOk: false,
-			},
-		);
-	});
-
-	it("AI_GATEWAY_VISION=0 强制关掉，且不再换模型", () => {
-		assert.deepEqual(
-			pickModelForTurn({
-				AI_GATEWAY_VISION: "0",
-				AI_GATEWAY_VISION_MODEL: "vision-x",
-			}),
-			{
-				visionOk: false,
-			},
-		);
-	});
-
-	it("进程内记住的 visionOk=false 优先于 model 配置", () => {
-		const d = pickModelForTurn(
-			{ LLM_VISION_MODEL: "vision-x" },
-			{ visionOk: false },
-		);
-		assert.deepEqual(d, { visionOk: false });
-	});
-
-	it("LLM_VISION=1 覆盖进程内记忆", () => {
-		const d = pickModelForTurn({ LLM_VISION: "true" }, { visionOk: false });
-		assert.equal(d.visionOk, true);
-	});
-
-	it("AI_GATEWAY_VISION=1 覆盖进程内记忆", () => {
-		const d = pickModelForTurn(
-			{ AI_GATEWAY_VISION: "true" },
-			{ visionOk: false },
-		);
-		assert.equal(d.visionOk, true);
 	});
 });
 
