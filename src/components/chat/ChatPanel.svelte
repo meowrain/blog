@@ -13,6 +13,7 @@ import {
 import MarkdownIt from "markdown-it";
 import { tick } from "svelte";
 import ChatHistory from "./ChatHistory.svelte";
+import ChatOrb from "./ChatOrb.svelte";
 import ChatPostCards from "./ChatPostCards.svelte";
 import RadioCard from "./RadioCard.svelte";
 import { toolCategories, toolPostHits } from "./post-hits";
@@ -46,6 +47,8 @@ type ToolPart = {
 type TextPart = { kind: "text"; content: string };
 type Part = TextPart | ToolPart;
 type Notice = { id: string; level: "info" | "warn"; message: string };
+/** 生成中也能继续发：先进队列，等当前这一轮收尾再按顺序发 */
+type QueuedMsg = { id: string; content: string; images: string[] };
 type Msg =
 	| { role: "user"; content: string; images?: string[]; failed?: boolean }
 	| { role: "assistant"; parts: Part[] };
@@ -86,11 +89,31 @@ const TOOL_RUNNING_TEXT: Record<string, string> = {
 	radio_play: "正在整理播放卡…",
 };
 
+const TOOL_ICONS: Record<string, string> = {
+	web_search: "material-symbols:travel-explore-rounded",
+	search: "material-symbols:menu-book-outline-rounded",
+	radio_tracks: "material-symbols:library-music-outline-rounded",
+	radio_play: "material-symbols:radio-rounded",
+};
+
+/** 空态的建议：图标 + 一句话，点一下直接发 */
 const SUGGESTIONS = [
-	"最近有什么值得关注的 AI 新闻？",
-	"站内有没有讲 Redis 的文章？",
-	"解释一下 CAP 定理",
-	"帮我把这段正则翻译成人话",
+	{
+		icon: "material-symbols:newspaper-outline-rounded",
+		text: "最近有什么值得关注的 AI 新闻？",
+	},
+	{
+		icon: "material-symbols:menu-book-outline-rounded",
+		text: "站内有没有讲 Redis 的文章？",
+	},
+	{
+		icon: "material-symbols:lightbulb-outline-rounded",
+		text: "用大白话解释一下 CAP 定理",
+	},
+	{
+		icon: "material-symbols:code-rounded",
+		text: "把我丢过来的正则翻译成人话",
+	},
 ];
 
 function getOrCreateConversationId(): string {
@@ -181,13 +204,27 @@ let abortCtl: AbortController | null = null;
 let conversations = $state<ConversationMeta[]>([]);
 /** 当前会话 id 的反应式副本（localStorage 本身不触发更新） */
 let currentId = $state("");
-let historyOpen = $state(false);
+/**
+ * 会话列表：桌面端是常驻侧栏，窄屏是抽屉。
+ * 组件是 client:only 的，初始化时就能问 matchMedia —— 不要先写 true 再在 $effect 里改，
+ * 那样手机端会先闪一下抽屉再收回去。
+ */
+let historyOpen = $state(
+	typeof window !== "undefined" &&
+		window.matchMedia("(min-width: 1280px)").matches,
+);
 let attachments = $state<Attachment[]>([]);
+/** 等上一轮答完再发的消息（生成中按 Enter 就进这里） */
+let queue = $state<QueuedMsg[]>([]);
 let notices = $state<Notice[]>([]);
 let uploading = $state(false);
 let dragging = $state(false);
 /** 当前会话是否已经写过标题（写过就不再被后续消息覆盖） */
-let titledFor = "";
+let titledFor = $state("");
+/** 展开查看返回内容的工具片段，key 是「消息下标-片段下标」 */
+let expandedTools = $state<Record<string, boolean>>({});
+/** 用户是不是停在底部；往上翻历史时不要把他硬拽回来 */
+let stickToBottom = $state(true);
 
 /**
  * 回灌 /assistant 的历史必须是「user/assistant 文字」且末尾只有一个 user；工具片段不进行历史。
@@ -416,25 +453,78 @@ function rememberCurrent(title?: string, id = currentId) {
 }
 
 function selectConversation(id: string) {
+	// 列表最上面的「新对话」传空串过来
+	if (!id) {
+		newChat();
+		return;
+	}
 	if (streaming || restoring || id === currentId) {
-		historyOpen = false;
 		return;
 	}
 	if (abortCtl) void stop();
+	queue = [];
 	mirror.length = 0;
 	msgs = [];
 	notices = [];
 	error = "";
+	expandedTools = {};
 	clearAttachments();
+	stickToBottom = true;
 	localStorage.setItem(convKey, id);
 	currentId = id;
-	historyOpen = false;
 	writeIndex(touchConversation(conversations, id));
 	void restore();
+	// 窄屏上抽屉收起来，把位置让给正文；桌面端侧栏常驻，不动它
+	if (!window.matchMedia("(min-width: 1280px)").matches) historyOpen = false;
 }
 
 function renameCurrent(id: string, title: string) {
 	writeIndex(renameConversation(conversations, id, title));
+}
+
+/**
+ * 清空这条会话的消息，但会话本身留着（和 removeCurrent 的区别：
+ * delete 会把本地列表那条一起抹掉，clear 不会）。
+ *
+ * 返回是否成功：false 时调用方（桌面端顶栏）保持原样，只弹提示；
+ * 会话列表那边不依赖返回值 —— 失败时服务端还留着消息，下次 restore 还能拉回来。
+ */
+async function clearCurrent(id: string): Promise<boolean> {
+	// 正在流的这一轮还没 append 完，先清服务端再落库就成了「越清越多」，直接拒绝
+	if (streaming || restoring) {
+		pushNotice("info", "正在回答，先点「停止」再清空。");
+		return false;
+	}
+	try {
+		const resp = await fetch("/history", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"makers-conversation-id": id,
+			},
+			body: JSON.stringify({ conversation_id: id, action: "clear" }),
+		});
+		if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+	} catch (e) {
+		pushNotice("warn", `清空失败（${(e as Error).message}），消息还在。`);
+		return false;
+	}
+
+	// 标题是从首条用户消息推出来的，消息清掉了它就名不副实了 —— 一并回到「新对话」。
+	// 手工改过的标题同样会丢，但清空本来就是「这段对话从头再来」的意思。
+	// 不动 updatedAt：清空一条旧会话不该把它顶到列表最上面（那是「最近聊过」的排序）。
+	writeIndex(renameConversation(conversations, id, "新对话"));
+	if (id === currentId) {
+		queue = [];
+		msgs = [];
+		mirror.length = 0;
+		notices = [];
+		error = "";
+		expandedTools = {};
+		clearAttachments();
+	}
+	pushNotice("info", "已清空这条会话的消息。");
+	return true;
 }
 
 async function removeCurrent(id: string) {
@@ -472,20 +562,39 @@ function prettyArgs(args: string): string {
 	}
 }
 
+/** 折叠状态下的一行参数提示（联网搜索的查询词之类），太长就截断 */
 function shortArgs(args: string): string {
 	const pretty = prettyArgs(args);
-	return pretty.length > 60 ? `${pretty.slice(0, 60)}…` : pretty;
+	return pretty.length > 48 ? `${pretty.slice(0, 48)}…` : pretty;
 }
 
-async function scrollToBottom() {
+function nearBottom(): boolean {
+	const el = listEl;
+	if (!el) return true;
+	return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+}
+
+/** 新发一轮、切换会话时强制回底；流式追加时只在用户仍停在底部才跟随 */
+async function scrollToBottom(force = false) {
 	await tick();
-	listEl?.scrollTo({ top: listEl.scrollHeight, behavior: "smooth" });
+	if (!listEl) return;
+	if (!force && !stickToBottom) return;
+	listEl.scrollTo({ top: listEl.scrollHeight, behavior: "smooth" });
+	stickToBottom = true;
+}
+
+function onListScroll() {
+	stickToBottom = nearBottom();
 }
 
 async function post(question: string, images: string[] = []) {
 	const conversationId = getOrCreateConversationId();
 	error = "";
 	streaming = true;
+	stickToBottom = true;
+	// 标题在真正开跑时写：排队里的消息也会走到这里，索引不会漏
+	if (!msgs.length) rememberCurrent(deriveTitle(question || "（图片）"));
+	else rememberCurrent();
 	msgs = [
 		...msgs,
 		{ role: "user", content: question, ...(images.length ? { images } : {}) },
@@ -509,6 +618,11 @@ async function post(question: string, images: string[] = []) {
 			body: JSON.stringify({
 				messages: [...mirror],
 				query: question || "（图片）",
+				// 电台串词要用当地时间的兜底：位置查不到时按访客自己的时区算几点
+				timezone:
+					typeof Intl !== "undefined"
+						? Intl.DateTimeFormat().resolvedOptions().timeZone
+						: undefined,
 			}),
 			signal: abortCtl.signal,
 		});
@@ -601,6 +715,12 @@ async function post(question: string, images: string[] = []) {
 		error = err.message;
 		msgs = msgs.map((m) => (m.role === "user" ? { ...m, failed: true } : m));
 		mirror.length = 0;
+		// 这一轮已经失败，队列里的消息继续发只会连着失败：清掉，让用户看着错误决定。
+		// 服务端报的错（500 / 超时）往往只影响那一轮，这里宁可保守地不自动重试。
+		if (queue.length) {
+			queue = [];
+			error = `${err.message}（排队中的消息已取消）`;
+		}
 		// 失败那轮的图片还挂在本地，放回输入区让用户自己决定重发还是删掉
 		const lastUser = [...msgs].reverse().find((m) => m.role === "user");
 		if (lastUser?.role === "user" && lastUser.images?.length) {
@@ -616,12 +736,30 @@ async function post(question: string, images: string[] = []) {
 		abortCtl = null;
 		autoGrow();
 		void scrollToBottom();
+		// 生成期间排队的消息，等这一轮收尾后按顺序接着发
+		void flushQueue();
 	}
 }
 
+/** 把队首发出去；post 的 finally 会再调回来，形成「一轮接一轮」的链 */
+async function flushQueue() {
+	if (streaming || restoring || !queue.length) return;
+	const next = queue[0];
+	queue = queue.slice(1);
+	await post(next.content, next.images);
+}
+
+function enqueue(q: string, images: string[]) {
+	queue = [...queue, { id: crypto.randomUUID(), content: q, images }];
+}
+
+function dequeue(id: string) {
+	queue = queue.filter((m) => m.id !== id);
+}
+
 function submit() {
-	// 文本或图片至少一项；上传没完成的图先别发
-	if (streaming || restoring) return;
+	if (restoring) return;
+	// 上传没完成的图先别发（排队时同理，不然排进去的是一张空图）
 	if (uploading || attachments.some((a) => a.status === "uploading")) return;
 	const q = input.trim();
 	const uploaded = attachments
@@ -629,19 +767,28 @@ function submit() {
 		.map((a) => a.url);
 	if (!q && !uploaded.length) return;
 
-	const firstTurn = !msgs.length;
-	if (firstTurn) rememberCurrent(deriveTitle(q || "（图片）"));
-	else rememberCurrent();
-
 	input = "";
 	clearAttachments();
 	autoGrow();
-	void post(q, uploaded);
+
+	// 正在生成：不打断当前回答，收进队列等它说完
+	if (streaming) {
+		enqueue(q, uploaded);
+		return;
+	}
+	// 生成中也可能被其它入口（队列 / 建议）绕过来，统一在这一层兜底
+	if (queue.length) enqueue(q, uploaded);
+	else void post(q, uploaded);
 }
 
 async function stop() {
 	const controller = abortCtl;
 	if (!controller) return;
+	// 「停止」是彻底停：排队里的消息也一并作废，否则刚停就又自己跑起来了
+	if (queue.length) {
+		queue = [];
+		pushNotice("info", "已停止生成，排队中的消息也一并取消了。");
+	}
 	const conversationId = getOrCreateConversationId();
 	// 先断本地读取再通知服务端：上游被 abort 后会直接关流，
 	// 等到那时才断的话，「没收到 [DONE] 的结束」会被当成连接中断而报错。
@@ -661,12 +808,14 @@ function newChat() {
 	// 先把当前会话写回索引，再换 id —— 否则旧消息就成了没人认领的孤儿
 	rememberCurrent();
 	currentId = rotateConversationId();
+	queue = [];
 	msgs = [];
 	mirror.length = 0;
 	notices = [];
 	error = "";
+	expandedTools = {};
 	clearAttachments();
-	historyOpen = false;
+	stickToBottom = true;
 	void tick().then(() => inputEl?.focus());
 }
 
@@ -736,7 +885,7 @@ async function restore() {
 		} else if (entry) {
 			writeIndex(touchConversation(conversations, conversationId));
 		}
-		void scrollToBottom();
+		void scrollToBottom(true);
 	} catch {
 		// /history 不可用时静默，不影响新对话
 	} finally {
@@ -749,6 +898,21 @@ function autoGrow() {
 	if (!inputEl) return;
 	inputEl.style.height = "auto";
 	inputEl.style.height = `${Math.min(inputEl.scrollHeight, 160)}px`;
+}
+
+/** 当前会话标题（索引里没有就是「新对话」） */
+let currentTitle = $derived(
+	conversations.find((c) => c.id === currentId)?.title ?? "新对话",
+);
+
+let canSend = $derived(
+	!uploading &&
+		!attachments.some((a) => a.status === "uploading") &&
+		!!(input.trim() || attachments.some((a) => a.status === "done")),
+);
+
+function toggleTool(key: string) {
+	expandedTools = { ...expandedTools, [key]: !expandedTools[key] };
 }
 
 $effect(() => {
@@ -770,6 +934,7 @@ $effect(() => {
 			!streaming
 		) {
 			currentId = e.newValue;
+			queue = [];
 			msgs = [];
 			mirror.length = 0;
 			void restore();
@@ -780,208 +945,25 @@ $effect(() => {
 });
 </script>
 
-<div class="card-base flex h-[72vh] min-h-[26rem] flex-col overflow-hidden !p-0">
-	<div class="flex items-center gap-1.5 border-b border-black/5 px-3 py-2.5 dark:border-white/10 sm:gap-2 sm:px-4 sm:py-3">
-		<Icon icon="material-symbols:forum-outline-rounded" class="text-[1.25rem] text-[var(--primary)]" />
-		<div class="min-w-0 flex-1">
-			<div class="truncate text-sm font-bold text-90">
-				{conversations.find((c) => c.id === currentId)?.title ?? "AI 助手"}
-			</div>
-			<div class="truncate text-[0.7rem] text-black/40 dark:text-white/40">
-				随便聊；涉及事实和最新消息时它会自己联网查，也会翻本站文章
-			</div>
-		</div>
-		<button
-			class="flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs text-black/50 transition hover:bg-black/5 disabled:opacity-40 dark:text-white/50 dark:hover:bg-white/10"
-			title="历史会话"
-			disabled={streaming}
-			onclick={() => (historyOpen = !historyOpen)}
-		>
-			<Icon icon="material-symbols:history-rounded" class="text-[1.05rem]" />
-			<span class="hidden sm:inline">历史</span>
-		</button>
-		<button
-			class="shrink-0 rounded-md px-2 py-1 text-xs text-black/50 transition hover:bg-black/5 disabled:opacity-40 dark:text-white/50 dark:hover:bg-white/10"
-			disabled={streaming}
-			onclick={newChat}
-		>新对话</button>
-	</div>
-
-	<div
-		class="relative flex min-h-0 flex-1 flex-col"
-		ondragover={(e) => {
-			if (!e.dataTransfer?.types?.includes("Files")) return;
-			e.preventDefault();
-			dragging = true;
-		}}
-		ondragleave={() => (dragging = false)}
-		ondrop={onDrop}
-	>
-	{#if dragging}
-		<div class="pointer-events-none absolute inset-1 z-10 flex items-center justify-center rounded-lg border-2 border-dashed border-[var(--primary)]/60 bg-[var(--primary)]/10 text-xs font-bold text-[var(--primary)]">
-			松手把图片加进来
-		</div>
-	{/if}
-
-	<div bind:this={listEl} class="chat-list flex-1 space-y-3 overflow-y-auto px-4 py-3">
-		{#each notices as notice (notice.id)}
-			<div
-				class="flex items-start gap-1.5 rounded-md px-2.5 py-1.5 text-[0.7rem] {notice.level === 'warn'
-					? 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
-					: 'bg-black/[0.04] text-black/55 dark:bg-white/[0.07] dark:text-white/60'}"
-			>
-				<Icon
-					icon={notice.level === "warn" ? "material-symbols:warning-outline-rounded" : "material-symbols:info-outline-rounded"}
-					class="mt-px shrink-0 text-[0.95rem]"
-				/>
-				<span class="min-w-0 flex-1 leading-relaxed">{notice.message}</span>
-				<button class="shrink-0 opacity-50 transition hover:opacity-100" aria-label="关闭提示" onclick={() => dropNotice(notice.id)}>
-					<Icon icon="material-symbols:close-rounded" class="text-[0.9rem]" />
-				</button>
-			</div>
-		{/each}
-
-		{#if !msgs.length}
-			<div class="text-sm leading-relaxed text-black/50 dark:text-white/50">
-				{#if restoring}
-					<p>正在恢复上次的对话…</p>
-				{:else}
-					<p>问什么都行：技术问题、概念解释、写段代码，或者让我联网查点东西。</p>
-					<p class="mt-1 text-xs text-black/40 dark:text-white/40">
-						涉及事实、时效的问题我会先搜再答，答案里的来源都可以点开核对。
-						也可以直接贴图（粘贴、拖进来或点左边的图片按钮），让我看图说话。
-					</p>
-				{/if}
-			</div>
-			{#if !restoring}
-				<div class="flex flex-wrap gap-2">
-					{#each SUGGESTIONS as s}
-						<button
-							class="rounded-full bg-black/5 px-3 py-1 text-xs text-black/60 transition hover:bg-black/10 dark:bg-white/10 dark:text-white/60 dark:hover:bg-white/20"
-							onclick={() => { input = s; submit(); }}
-						>{s}</button>
-					{/each}
-				</div>
-			{/if}
-		{/if}
-
-		{#each msgs as m, mi}
-			{#if m.role === "user"}
-				<div class="flex flex-col items-end gap-1">
-					{#if m.images?.length}
-						<div class="flex max-w-[85%] flex-wrap justify-end gap-1.5">
-							{#each m.images as src}
-								<a href={src} target="_blank" rel="noopener noreferrer" class="block">
-									<img
-										src={src}
-										alt="发送的图片"
-										class="max-h-40 max-w-[10rem] rounded-lg border border-black/10 object-cover dark:border-white/15"
-										loading="lazy"
-									/>
-								</a>
-							{/each}
-						</div>
-					{/if}
-					{#if m.content}
-						<div class="max-w-[85%] whitespace-pre-wrap rounded-lg bg-[var(--primary)] px-3 py-2 text-sm text-white {m.failed ? 'line-through opacity-60' : ''}">
-							{m.content}
-						</div>
-					{/if}
-				</div>
-			{:else}
-				<div class="space-y-2">
-					{#each m.parts as part, pi}
-						{#if part.kind === "tool"}
-							{@const radio = toolRadioCard(part.content)}
-							{@const hits = radio ? [] : toolPostHits(part.content)}
-							{@const categories = hits.length || radio ? [] : toolCategories(part.content)}
-							{@const links = hits.length || categories.length || radio ? [] : toolLinks(part)}
-							<div class="rounded-lg border border-black/10 bg-black/[0.03] px-2.5 py-2 text-[0.7rem] dark:border-white/10 dark:bg-white/[0.06]">
-								<div class="flex items-center gap-1.5">
-									{#if part.status === "running"}
-										<Icon icon="material-symbols:progress-activity" class="chat-spin shrink-0 text-[0.95rem] text-[var(--primary)]" />
-									{:else if part.status === "error"}
-										<Icon icon="material-symbols:error-outline-rounded" class="shrink-0 text-[0.95rem] text-red-500" />
-									{:else}
-										<Icon icon="material-symbols:check-circle-outline-rounded" class="shrink-0 text-[0.95rem] text-[var(--primary)]" />
-									{/if}
-									<span class="font-bold text-black/70 dark:text-white/70">{TOOL_LABELS[part.name] ?? part.name}</span>
-									{#if part.args}
-										<span class="truncate font-mono text-black/45 dark:text-white/45">{shortArgs(part.args)}</span>
-									{/if}
-								</div>
-								<div class="mt-1 {part.status === 'error' ? 'text-red-500' : 'text-black/50 dark:text-white/50'}">
-									{part.status === "running" ? TOOL_RUNNING_TEXT[part.name] ?? "正在调用…" : part.summary || ""}
-								</div>
-								{#if radio}
-									<div class="mt-1.5">
-										<RadioCard card={radio} />
-									</div>
-								{:else if hits.length}
-									<div class="mt-1.5">
-										<ChatPostCards posts={hits} />
-									</div>
-								{:else if categories.length}
-									<ul class="mt-1 space-y-0.5 text-black/45 dark:text-white/45">
-										{#each categories as c}
-											<li class="truncate">· {c}</li>
-										{/each}
-									</ul>
-								{:else if links.length}
-									<ul class="mt-1 space-y-0.5">
-										{#each links as link}
-											<li class="truncate">
-												·
-												<a
-													href={link.url}
-													target={link.url.startsWith("http") ? "_blank" : undefined}
-													rel={link.url.startsWith("http") ? "noopener noreferrer" : undefined}
-													class="text-[var(--primary)] hover:underline"
-												>{link.text}</a>
-											</li>
-										{/each}
-									</ul>
-								{/if}
-								{#if part.content}
-									<details class="mt-1">
-										<summary class="cursor-pointer select-none text-black/40 dark:text-white/40">查看返回内容</summary>
-										<pre class="chat-json mt-1 overflow-x-auto whitespace-pre-wrap break-all">{part.content}</pre>
-									</details>
-								{/if}
-							</div>
-						{:else}
-							<div class="chat-md prose prose-sm dark:prose-invert custom-md max-w-[92%] rounded-lg bg-black/5 px-3 py-2 text-sm dark:bg-white/10">
-								{#if streaming && mi === msgs.length - 1 && pi === m.parts.length - 1 && !part.content}
-									<span class="chat-dots">正在思考…</span>
-								{:else}
-									{@html md.render(part.content)}
-								{/if}
-							</div>
-						{/if}
-					{/each}
-				</div>
-			{/if}
-		{/each}
-
-		{#if error}<p class="text-center text-xs text-red-500">{error}</p>{/if}
-	</div>
-	</div>
-
-	<div class="border-t border-black/5 p-3 dark:border-white/10">
+<!-- 输入区复用在两处：空态居中一份，有对话之后沉到底部一份 -->
+{#snippet composer()}
+	<div class="chat-composer">
 		{#if attachments.length}
-			<div class="mb-2 flex flex-wrap gap-2">
+			<div class="flex flex-wrap gap-2 px-3 pt-3">
 				{#each attachments as a (a.id)}
-					<div class="relative h-16 w-16 overflow-hidden rounded-md border border-black/10 dark:border-white/15">
+					<div class="relative h-14 w-14 overflow-hidden rounded-xl border border-black/10 dark:border-white/15">
 						<img src={a.preview} alt="待发送的图片" class="h-full w-full object-cover" />
 						{#if a.status === "uploading"}
-							<div class="absolute inset-0 flex items-center justify-center bg-black/45 text-[0.6rem] text-white">上传中</div>
+							<div class="absolute inset-0 flex items-center justify-center bg-black/45">
+								<span class="chat-spin h-3.5 w-3.5 rounded-full border-2 border-white/35 border-t-white"></span>
+							</div>
 						{:else if a.status === "error"}
-							<div class="absolute inset-0 flex items-center justify-center bg-red-600/70 text-center text-[0.6rem] leading-tight text-white">
+							<div class="absolute inset-0 flex items-center justify-center bg-red-600/70 text-[0.55rem] text-white" title={a.error}>
 								失败
 							</div>
 						{/if}
 						<button
-							class="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-bl bg-black/55 text-white"
+							class="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-bl-lg bg-black/55 text-white transition hover:bg-black/75"
 							aria-label="移除图片"
 							onclick={() => removeAttachment(a.id)}
 						>
@@ -992,7 +974,7 @@ $effect(() => {
 			</div>
 		{/if}
 
-		<div class="flex items-end gap-2">
+		<div class="flex items-end gap-1.5 p-2">
 			<input
 				bind:this={fileEl}
 				type="file"
@@ -1002,23 +984,25 @@ $effect(() => {
 				onchange={onFilePick}
 			/>
 			<button
-				class="shrink-0 rounded-md border border-black/10 p-2 text-black/45 transition hover:bg-black/5 disabled:opacity-40 dark:border-white/15 dark:text-white/45 dark:hover:bg-white/10"
+				class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-[var(--primary)] disabled:opacity-35 dark:text-white/45 dark:hover:bg-white/10"
 				title="添加图片（也可以直接粘贴或拖进来）"
 				aria-label="添加图片"
-				disabled={streaming || attachments.length >= MAX_IMAGES_PER_MSG}
+				disabled={attachments.length >= MAX_IMAGES_PER_MSG}
 				onclick={() => fileEl?.click()}
 			>
-				<Icon icon="material-symbols:image-outline-rounded" class="text-[1.1rem]" />
+				<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[1.25rem]" />
 			</button>
+
 			<textarea
 				bind:this={inputEl}
 				id="chat-page-input"
 				name="chat-message"
 				rows="1"
-				class="chat-input min-w-0 flex-1 resize-none rounded-md border border-black/10 bg-black/[0.03] px-3 py-2 text-sm text-90 outline-none dark:border-white/15 dark:bg-white/5"
+				class="chat-input max-h-40 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-1 py-2 text-[0.92rem] leading-relaxed text-90 outline-none placeholder:text-black/35 dark:placeholder:text-white/35"
 				bind:value={input}
-				placeholder={streaming ? "生成中…" : "想问什么？（Enter 发送，Shift+Enter 换行，可粘贴图片）"}
-				disabled={streaming}
+				placeholder={streaming
+					? "先把下一条写下来，答完自动发（Enter 排队）"
+					: "问点什么…"}
 				oninput={autoGrow}
 				onpaste={onPaste}
 				onkeydown={(e) => {
@@ -1028,44 +1012,595 @@ $effect(() => {
 					}
 				}}
 			></textarea>
+
 			{#if streaming}
-				<button class="rounded-md bg-red-500 px-4 py-2 text-sm text-white" onclick={stop}>停止</button>
+				<button
+					class="flex h-9 shrink-0 items-center gap-1 rounded-full bg-[var(--primary)]/12 px-3 text-[0.78rem] font-medium text-[var(--primary)] transition hover:bg-[var(--primary)]/20 disabled:opacity-40"
+					disabled={!canSend}
+					title="先排队，等这一轮答完自动发送"
+					onclick={submit}
+				>
+					<Icon icon="material-symbols:schedule-send-rounded" class="text-[1rem]" />
+					排队
+				</button>
+				<button
+					class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-500/10 text-red-500 transition hover:bg-red-500/20"
+					title="停止生成"
+					aria-label="停止生成"
+					onclick={stop}
+				>
+					<Icon icon="material-symbols:stop-rounded" class="text-[1.15rem]" />
+				</button>
 			{:else}
 				<button
-					class="shrink-0 rounded-md bg-[var(--primary)] px-4 py-2 text-sm text-white disabled:opacity-50"
-					disabled={uploading || (!input.trim() && !attachments.some((a) => a.status === "done"))}
+					class="chat-send flex h-9 w-9 shrink-0 items-center justify-center rounded-full disabled:opacity-35"
+					disabled={!canSend}
+					title="发送（Enter）"
+					aria-label="发送"
 					onclick={submit}
-				>{uploading ? "上传中…" : "发送"}</button>
+				>
+					<Icon icon="material-symbols:arrow-upward-rounded" class="text-[1.2rem]" />
+				</button>
 			{/if}
 		</div>
 	</div>
+{/snippet}
+
+<div class="chat-shell relative flex h-[calc(100dvh-13rem)] min-h-[30rem] overflow-hidden rounded-[1.5rem]">
+	<ChatHistory
+		inline
+		open={historyOpen}
+		{conversations}
+		{currentId}
+		busy={streaming || restoring}
+		select={selectConversation}
+		rename={renameCurrent}
+		clear={clearCurrent}
+		remove={removeCurrent}
+		close={() => (historyOpen = false)}
+	/>
+
+	<div class="relative flex min-w-0 flex-1 flex-col">
+		<!-- 顶栏：标题 + 能力说明 + 操作 -->
+		<header class="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
+			<button
+				class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-black/75 dark:text-white/45 dark:hover:bg-white/10 dark:hover:text-white/85 xl:hidden"
+				aria-label="会话列表"
+				title="会话列表"
+				onclick={() => (historyOpen = true)}
+			>
+				<Icon icon="material-symbols:left-panel-open-outline-rounded" class="text-[1.15rem]" />
+			</button>
+			<!-- 桌面端把侧栏收起来之后，这里得留一个重新打开的入口 -->
+			{#if !historyOpen}
+				<button
+					class="hidden h-8 w-8 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-black/75 dark:text-white/45 dark:hover:bg-white/10 dark:hover:text-white/85 xl:flex"
+					aria-label="展开会话列表"
+					title="展开会话列表"
+					onclick={() => (historyOpen = true)}
+				>
+					<Icon icon="material-symbols:left-panel-open-outline-rounded" class="text-[1.15rem]" />
+				</button>
+			{/if}
+
+			<!-- 侧栏展开时它已经写着会话标题，这里让位；收起来之后顶栏补回来 -->
+			<div class="min-w-0 flex-1">
+				<h2 class="truncate text-[0.9rem] font-medium text-90">{currentTitle}</h2>
+				<p class="truncate text-[0.68rem] text-black/40 dark:text-white/40">
+					联网搜 · 翻站内文章 · 看图回答
+				</p>
+			</div>
+
+			<button
+				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-3 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
+				title="清空这条会话的消息，保留会话本身"
+				aria-label="清空会话消息"
+				disabled={streaming || restoring || !msgs.length}
+				onclick={() => void clearCurrent(currentId)}
+			>
+				<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[1.05rem]" />
+				清空
+			</button>
+
+			<button
+				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-3 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
+				title="开始一段新对话"
+				disabled={streaming}
+				onclick={newChat}
+			>
+				<Icon icon="material-symbols:add-rounded" class="text-[1.05rem]" />
+				新对话
+			</button>
+		</header>
+
+		<div
+			class="relative flex min-h-0 flex-1 flex-col"
+			ondragover={(e) => {
+				if (!e.dataTransfer?.types?.includes("Files")) return;
+				e.preventDefault();
+				dragging = true;
+			}}
+			ondragleave={() => (dragging = false)}
+			ondrop={onDrop}
+		>
+			{#if dragging}
+				<div class="pointer-events-none absolute inset-3 z-20 flex flex-col items-center justify-center gap-2 rounded-[1.25rem] border-2 border-dashed border-[var(--primary)]/50 bg-[var(--primary)]/[0.07] text-sm font-medium text-[var(--primary)] backdrop-blur-sm">
+					<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[1.8rem]" />
+					松手，把图片加进这条消息
+				</div>
+			{/if}
+
+			<div
+				bind:this={listEl}
+				onscroll={onListScroll}
+				class="chat-list min-h-0 flex-1 overflow-y-auto"
+			>
+				<div
+					class="mx-auto flex min-h-full w-full max-w-[47rem] flex-col px-4 pb-6 pt-2 sm:px-6"
+				>
+					{#each notices as notice (notice.id)}
+						<div
+							class="chat-msg-in mb-2.5 flex items-start gap-2 rounded-2xl px-3 py-2 text-[0.72rem] {notice.level === 'warn'
+								? 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+								: 'bg-black/[0.04] text-black/55 dark:bg-white/[0.06] dark:text-white/60'}"
+						>
+							<Icon
+								icon={notice.level === "warn" ? "material-symbols:warning-outline-rounded" : "material-symbols:info-outline-rounded"}
+								class="mt-px shrink-0 text-[0.95rem]"
+							/>
+							<span class="min-w-0 flex-1 leading-relaxed">{notice.message}</span>
+							<button class="shrink-0 opacity-50 transition hover:opacity-100" aria-label="关闭提示" onclick={() => dropNotice(notice.id)}>
+								<Icon icon="material-symbols:close-rounded" class="text-[0.9rem]" />
+							</button>
+						</div>
+					{/each}
+
+					{#if !msgs.length}
+						<!-- 空态：一进来先看到助手本身，然后是输入框 -->
+						<div class="chat-empty mx-auto my-auto flex w-full max-w-[38rem] flex-col items-center pb-2 pt-6 text-center sm:pt-12">
+							<ChatOrb size="lg" />
+							<h1 class="mt-6 text-[1.65rem] font-medium tracking-tight text-90 sm:text-[1.9rem]">
+								{#if restoring}
+									正在恢复上次的对话…
+								{:else}
+									今天想聊点什么？
+								{/if}
+							</h1>
+							<p class="mt-2 max-w-[26rem] text-[0.82rem] leading-relaxed text-black/45 dark:text-white/45">
+								技术问题、概念解释、写段代码都行。涉及事实和时效的问题我会先查再答，
+								也可以直接贴张图让我看图说话。
+							</p>
+
+							<div class="mt-6 w-full">
+								{@render composer()}
+							</div>
+
+							<div class="mt-5 flex w-full flex-col items-start">
+								{#each SUGGESTIONS as s}
+									<button
+										class="chat-suggestion flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-[0.82rem] text-black/60 transition hover:bg-black/[0.04] hover:text-90 dark:text-white/60 dark:hover:bg-white/[0.06]"
+										onclick={() => {
+											// 输入框里已经有字就别覆盖，直接把建议排进队列
+											if (input.trim()) enqueue(s.text, []);
+											else {
+												input = s.text;
+												submit();
+											}
+										}}
+									>
+										<Icon icon={s.icon} class="shrink-0 text-[1.15rem] text-[var(--primary)]/80" />
+										<span class="min-w-0 flex-1 truncate">{s.text}</span>
+									</button>
+								{/each}
+							</div>
+						</div>
+					{/if}
+
+					{#each msgs as m, mi}
+						{#if m.role === "user"}
+							<div class="chat-msg-in mb-5 flex flex-col items-end gap-1.5">
+								{#if m.images?.length}
+									<div class="flex max-w-[85%] flex-wrap justify-end gap-1.5">
+										{#each m.images as src}
+											<a href={src} target="_blank" rel="noopener noreferrer" class="block">
+												<img
+													src={src}
+													alt="发送的图片"
+													class="max-h-44 max-w-[11rem] rounded-2xl border border-black/10 object-cover shadow-sm dark:border-white/15"
+													loading="lazy"
+												/>
+											</a>
+										{/each}
+									</div>
+								{/if}
+								{#if m.content}
+									<div
+										class="max-w-[85%] whitespace-pre-wrap rounded-[1.35rem] bg-black/[0.055] px-4 py-2.5 text-[0.92rem] leading-relaxed text-90 dark:bg-white/[0.09] {m.failed
+											? 'line-through opacity-60'
+											: ''}"
+									>
+										{m.content}
+									</div>
+								{/if}
+							</div>
+						{:else}
+							<div class="chat-msg-in mb-6 flex gap-3">
+								<ChatOrb size="md" class="mt-0.5" />
+								<div class="min-w-0 flex-1 space-y-3 pt-1">
+									{#each m.parts as part, pi}
+										{#if part.kind === "tool"}
+											{@const radio = toolRadioCard(part.content)}
+											{@const hits = radio ? [] : toolPostHits(part.content)}
+											{@const categories = hits.length || radio ? [] : toolCategories(part.content)}
+											{@const links = hits.length || categories.length || radio ? [] : toolLinks(part)}
+											{@const key = `${mi}-${pi}`}
+											{@const open = !!expandedTools[key]}
+											<div class="chat-tool">
+												<button
+													class="flex w-full items-center gap-2 px-3 py-2 text-left"
+													aria-expanded={open}
+													onclick={() => toggleTool(key)}
+												>
+													<span class="chat-tool-icon {part.status === 'error' ? 'is-error' : ''}">
+														{#if part.status === "running"}
+															<Icon icon="material-symbols:progress-activity" class="chat-spin text-[1rem]" />
+														{:else if part.status === "error"}
+															<Icon icon="material-symbols:error-outline-rounded" class="text-[1rem]" />
+														{:else}
+															<Icon icon={TOOL_ICONS[part.name] ?? "material-symbols:build-outline-rounded"} class="text-[1rem]" />
+														{/if}
+													</span>
+													<span class="shrink-0 text-[0.78rem] font-medium text-black/70 dark:text-white/70">
+														{TOOL_LABELS[part.name] ?? part.name}
+													</span>
+													<span class="chat-tool-status truncate">
+														{part.status === "running"
+															? TOOL_RUNNING_TEXT[part.name] ?? "正在调用…"
+															: part.status === "error"
+																? "这次没成功"
+																: part.summary || shortArgs(part.args) || "已完成"}
+													</span>
+													<Icon
+														icon="material-symbols:keyboard-arrow-down-rounded"
+														class="ml-auto shrink-0 text-[1rem] text-black/30 transition dark:text-white/30 {open ? 'rotate-180' : ''}"
+													/>
+												</button>
+
+												{#if radio}
+													<div class="px-2.5 pb-2.5">
+														<RadioCard card={radio} />
+													</div>
+												{:else if hits.length}
+													<div class="px-2.5 pb-2.5">
+														<ChatPostCards posts={hits} />
+													</div>
+												{:else if categories.length}
+													<div class="flex flex-wrap gap-1.5 px-3 pb-2.5">
+														{#each categories as c}
+															<span class="rounded-full bg-black/[0.045] px-2 py-0.5 text-[0.68rem] text-black/55 dark:bg-white/[0.08] dark:text-white/55">{c}</span>
+														{/each}
+													</div>
+												{:else if links.length}
+													<ul class="space-y-1 px-3 pb-2.5">
+														{#each links as link}
+															<li class="truncate text-[0.72rem]">
+																<a
+																	href={link.url}
+																	target={link.url.startsWith("http") ? "_blank" : undefined}
+																	rel={link.url.startsWith("http") ? "noopener noreferrer" : undefined}
+																	class="text-[var(--primary)] hover:underline"
+																>{link.text}</a>
+															</li>
+														{/each}
+													</ul>
+												{/if}
+
+												{#if part.content && part.status !== "running" && open}
+													<pre class="chat-json mx-2.5 mb-2.5 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-black/[0.03] p-2.5 dark:bg-white/[0.05]">{part.content}</pre>
+												{/if}
+											</div>
+										{:else if part.content}
+											<div class="chat-md custom-md text-[0.92rem] leading-relaxed text-90">
+												{@html md.render(part.content)}
+											</div>
+										{/if}
+									{/each}
+
+									<!-- 一个字段都还没来：这一轮在思考 -->
+									{#if !m.parts.length && streaming && mi === msgs.length - 1}
+										<div class="chat-thinking" role="status" aria-label="正在思考">
+											<span>思考中</span>
+											<span class="chat-thinking-dots" aria-hidden="true">
+												<i></i><i></i><i></i>
+											</span>
+										</div>
+									{/if}
+								</div>
+							</div>
+						{/if}
+					{/each}
+
+					{#if error}
+						<div class="chat-msg-in flex items-start gap-2 rounded-2xl bg-red-500/10 px-3 py-2 text-[0.78rem] leading-relaxed text-red-500">
+							<Icon icon="material-symbols:error-outline-rounded" class="mt-px shrink-0 text-[1rem]" />
+							<span>{error}</span>
+						</div>
+					{/if}
+				</div>
+			</div>
+
+			{#if msgs.length && !stickToBottom}
+				<button
+					class="chat-jump absolute left-1/2 z-10 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full bg-[var(--float-panel-bg)] text-black/55 shadow-lg ring-1 ring-black/[0.06] transition hover:text-[var(--primary)] dark:text-white/55 dark:ring-white/10"
+					aria-label="回到最新消息"
+					title="回到最新消息"
+					onclick={() => void scrollToBottom(true)}
+				>
+					<Icon icon="material-symbols:arrow-downward-rounded" class="text-[1.1rem]" />
+				</button>
+			{/if}
+
+			<!-- 有对话之后，输入框沉到底部；上缘一层渐隐盖住滚动的正文 -->
+			{#if msgs.length}
+				<div class="chat-dock shrink-0 px-3 pb-3 sm:px-5 sm:pb-4">
+					{#if queue.length}
+						<div class="mx-auto mb-2 max-w-[47rem] space-y-1">
+							<p class="px-1 text-[0.68rem] text-black/45 dark:text-white/45">
+								{streaming ? "答完这一轮，会按顺序接着发：" : "准备发送："}
+							</p>
+							{#each queue as q (q.id)}
+								<div class="chat-msg-in flex items-center gap-2 rounded-full bg-[var(--primary)]/[0.08] px-3 py-1.5 text-[0.75rem] text-90">
+									<Icon icon="material-symbols:schedule-send-rounded" class="shrink-0 text-[0.95rem] text-[var(--primary)]" />
+									{#if q.images.length}
+										<Icon icon="material-symbols:image-outline-rounded" class="shrink-0 text-[0.95rem] text-black/45 dark:text-white/45" />
+									{/if}
+									<span class="min-w-0 flex-1 truncate">{q.content || "（图片）"}</span>
+									<button
+										class="shrink-0 opacity-45 transition hover:opacity-100"
+										aria-label="取消这条"
+										onclick={() => dequeue(q.id)}
+									>
+										<Icon icon="material-symbols:close-rounded" class="text-[0.9rem]" />
+									</button>
+								</div>
+							{/each}
+						</div>
+					{/if}
+					<div class="mx-auto max-w-[47rem]">
+						{@render composer()}
+					</div>
+					<p class="mt-2 text-center text-[0.66rem] text-black/30 dark:text-white/30">
+						Enter 发送 · Shift + Enter 换行 · 图片可直接粘贴或拖进来
+					</p>
+				</div>
+			{/if}
+		</div>
+	</div>
+
+	<!-- 窄屏抽屉：和常驻侧栏同一份组件，只是换成覆盖式布局 -->
+	<div class="xl:hidden">
+		<ChatHistory
+			open={historyOpen}
+			{conversations}
+			{currentId}
+			busy={streaming || restoring}
+			select={selectConversation}
+			rename={renameCurrent}
+			clear={clearCurrent}
+			remove={removeCurrent}
+			close={() => (historyOpen = false)}
+		/>
+	</div>
 </div>
 
-<ChatHistory
-	open={historyOpen}
-	{conversations}
-	{currentId}
-	busy={streaming || restoring}
-	select={selectConversation}
-	rename={renameCurrent}
-	remove={removeCurrent}
-	close={() => (historyOpen = false)}
-/>
-
 <style>
+	.chat-shell {
+		/* 正文画布比页面底色亮一档（侧栏保持页面底色），靠明度分层而不是描边。
+		   不用 card-bg：磨砂主题下它是半透明的，两层会互相透视。 */
+		background: color-mix(in oklch, var(--page-bg) 55%, white);
+		box-shadow:
+			inset 0 0 0 1px rgba(0, 0, 0, 0.05),
+			0 30px 80px -50px rgba(0, 0, 0, 0.5);
+	}
+
+	:global(:root.dark) .chat-shell {
+		background: color-mix(in oklch, var(--page-bg) 88%, white);
+		box-shadow:
+			inset 0 0 0 1px rgba(255, 255, 255, 0.07),
+			0 40px 90px -60px rgba(0, 0, 0, 0.9);
+	}
+
+	/* ── 输入区 ─────────────────────────────────────────────────── */
+	.chat-composer {
+		border-radius: 1.4rem;
+		background: color-mix(in oklch, var(--page-bg) 40%, white);
+		box-shadow:
+			inset 0 0 0 1px rgba(0, 0, 0, 0.07),
+			0 18px 40px -30px rgba(0, 0, 0, 0.5);
+		transition:
+			box-shadow 0.2s ease,
+			background 0.2s ease;
+	}
+
+	:global(:root.dark) .chat-composer {
+		background: color-mix(in oklch, var(--page-bg) 76%, white);
+		box-shadow:
+			inset 0 0 0 1px rgba(255, 255, 255, 0.1),
+			0 18px 40px -30px rgba(0, 0, 0, 0.8);
+	}
+
+	.chat-composer:focus-within {
+		box-shadow:
+			inset 0 0 0 1.5px color-mix(in oklch, var(--primary) 55%, transparent),
+			0 22px 50px -34px rgba(0, 0, 0, 0.55);
+	}
+
+	.chat-send {
+		background: var(--primary);
+		color: white;
+		transition:
+			transform 0.15s ease,
+			filter 0.15s ease;
+	}
+
+	.chat-send:not(:disabled):hover {
+		filter: brightness(1.06);
+		transform: translateY(-1px);
+	}
+
+	:global(:root.dark) .chat-send {
+		color: rgba(0, 0, 0, 0.78);
+	}
+
+	/* 输入区上方那层渐隐，避免正文贴着输入框边缘被切断 */
+	.chat-dock {
+		background: linear-gradient(
+			to bottom,
+			transparent,
+			color-mix(in oklch, var(--primary) 3%, var(--page-bg)) 32%
+		);
+	}
+
+	:global(:root.dark) .chat-dock {
+		background: linear-gradient(
+			to bottom,
+			transparent,
+			color-mix(in oklch, var(--primary) 5%, var(--page-bg)) 32%
+		);
+	}
+
+	.chat-suggestion:hover {
+		transform: translateX(2px);
+	}
+
 	.chat-list::-webkit-scrollbar {
 		width: 6px;
 	}
 	.chat-list::-webkit-scrollbar-thumb {
-		background: rgba(128, 128, 128, 0.35);
+		background: rgba(128, 128, 128, 0.28);
 		border-radius: 3px;
 	}
 
+	/* ── 消息入场与生成中状态 ───────────────────────────────────── */
+	.chat-msg-in {
+		animation: chat-msg-in 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+	}
+
+	@keyframes chat-msg-in {
+		from {
+			opacity: 0;
+			transform: translateY(8px);
+		}
+		to {
+			opacity: 1;
+			transform: translateY(0);
+		}
+	}
+
+	.chat-thinking {
+		display: inline-flex;
+		align-items: center;
+		font-size: 0.85rem;
+		color: rgba(128, 128, 128, 1);
+	}
+
+	/* 用渐变扫光做「文字在呼吸」，比一个转圈更接近模型在打字的感觉 */
+	.chat-thinking > span:first-child {
+		background: linear-gradient(
+			90deg,
+			currentColor 0%,
+			var(--primary) 50%,
+			currentColor 100%
+		);
+		background-size: 200% 100%;
+		-webkit-background-clip: text;
+		background-clip: text;
+		color: transparent;
+		opacity: 0.75;
+		animation: chat-shimmer 2.2s linear infinite;
+	}
+
+	@keyframes chat-shimmer {
+		to {
+			background-position: -200% 0;
+		}
+	}
+
+	.chat-thinking-dots {
+		display: inline-flex;
+		gap: 0.16rem;
+		align-items: center;
+		margin-left: 0.2rem;
+	}
+
+	.chat-thinking-dots i {
+		width: 0.22rem;
+		height: 0.22rem;
+		border-radius: 999px;
+		background: var(--primary);
+		opacity: 0.35;
+		animation: chat-dot 1.2s ease-in-out infinite;
+	}
+
+	.chat-thinking-dots i:nth-child(2) {
+		animation-delay: 0.16s;
+	}
+	.chat-thinking-dots i:nth-child(3) {
+		animation-delay: 0.32s;
+	}
+
+	@keyframes chat-dot {
+		0%,
+		60%,
+		100% {
+			opacity: 0.25;
+			transform: translateY(0);
+		}
+		30% {
+			opacity: 1;
+			transform: translateY(-2px);
+		}
+	}
+
+	/* ── 工具调用卡 ─────────────────────────────────────────────── */
+	.chat-tool {
+		border-radius: 0.95rem;
+		background: color-mix(in oklch, var(--page-bg) 62%, white);
+		box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.05);
+		overflow: hidden;
+	}
+
+	:global(:root.dark) .chat-tool {
+		background: color-mix(in oklch, var(--page-bg) 82%, white);
+		box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+	}
+
+	.chat-tool-icon {
+		display: flex;
+		width: 1.6rem;
+		height: 1.6rem;
+		flex-shrink: 0;
+		align-items: center;
+		justify-content: center;
+		border-radius: 999px;
+		background: color-mix(in oklch, var(--primary) 14%, transparent);
+		color: var(--primary);
+	}
+
+	.chat-tool-icon.is-error {
+		background: rgba(239, 68, 68, 0.12);
+		color: rgb(239, 68, 68);
+	}
+
+	.chat-tool-status {
+		min-width: 0;
+		font-size: 0.7rem;
+		color: rgba(128, 128, 128, 1);
+	}
+
 	.chat-json {
-		max-height: 8rem;
-		overflow-y: auto;
 		font-size: 0.65rem;
-		line-height: 1.4;
+		line-height: 1.5;
 		color: rgba(128, 128, 128, 1);
 	}
 
@@ -1078,11 +1613,12 @@ $effect(() => {
 		}
 	}
 
-	.chat-dots {
-		color: rgba(128, 128, 128, 1);
+	.chat-jump {
+		animation: chat-msg-in 0.2s ease-out both;
 	}
 
-	/* 气泡里复用站点正文排版（custom-md），但它按整篇文章设计，这里按气泡尺寸收一收 */
+
+	/* 气泡里复用站点正文排版（custom-md），但它是按整篇文章设计的，这里收一收 */
 	.chat-md :global(> :first-child) {
 		margin-top: 0;
 	}
@@ -1090,32 +1626,62 @@ $effect(() => {
 		margin-bottom: 0;
 	}
 	.chat-md :global(p) {
-		margin: 0.5em 0;
-		line-height: 1.7;
+		margin: 0.55em 0;
+		line-height: 1.75;
 	}
 	.chat-md :global(h1),
 	.chat-md :global(h2),
 	.chat-md :global(h3),
 	.chat-md :global(h4) {
-		margin: 0.9em 0 0.4em;
+		margin: 1em 0 0.45em;
 		font-size: 1.05em;
 		font-weight: 600;
 	}
 	.chat-md :global(ul),
 	.chat-md :global(ol) {
-		margin: 0.4em 0 0.6em;
-		padding-left: 1.3em;
+		margin: 0.5em 0 0.65em;
+		padding-left: 1.5em;
+	}
+	/* 站点对正文 ul/ol 做了 reset（列表符号被去掉），对话里必须显式加回来，
+	   否则序号全丢、几行并排看起来像缩进错乱 */
+	.chat-md :global(ul) {
+		list-style: disc outside;
+	}
+	.chat-md :global(ol) {
+		list-style: decimal outside;
 	}
 	.chat-md :global(li) {
-		margin: 0.15em 0;
+		margin: 0.25em 0;
+		padding-left: 0.15em;
 	}
+	.chat-md :global(li > p) {
+		margin: 0.2em 0;
+	}
+	.chat-md :global(li::marker) {
+		color: var(--primary);
+	}
+	/* 这里不走 expressive-code（是运行时渲染的 markdown），代码块自己给个底 */
 	.chat-md :global(pre) {
 		max-width: 100%;
 		overflow-x: auto;
-		margin: 0.6em 0;
-		padding: 0.6em 0.8em;
-		border-radius: 0.375rem;
+		margin: 0.75em 0;
+		padding: 0.75em 0.95em;
+		border-radius: 0.75rem;
+		background: color-mix(in oklch, var(--page-bg) 82%, black);
+		box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
 		font-size: 0.8em;
+		line-height: 1.65;
+	}
+
+	:global(:root:not(.dark)) .chat-md :global(pre) {
+		background: color-mix(in oklch, var(--page-bg) 92%, black);
+		box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+	}
+
+	.chat-md :global(pre code) {
+		background: none;
+		padding: 0;
+		color: inherit;
 	}
 	.chat-md :global(code) {
 		word-break: break-word;
@@ -1126,12 +1692,34 @@ $effect(() => {
 		margin: 0;
 	}
 	.chat-md :global(blockquote) {
-		margin: 0.6em 0;
-		padding-left: 0.8em;
+		margin: 0.7em 0;
+		padding-left: 0.9em;
 	}
 	.chat-md :global(table) {
 		display: block;
 		max-width: 100%;
 		overflow-x: auto;
+	}
+
+	@media (max-height: 720px) {
+		.chat-empty {
+			padding-top: 0.5rem;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.chat-msg-in,
+		.chat-thinking > span:first-child,
+		.chat-thinking-dots i,
+		.chat-spin,
+		.chat-jump,
+		.chat-suggestion {
+			animation: none !important;
+			transition: none !important;
+			transform: none !important;
+		}
+		.chat-msg-in {
+			opacity: 1;
+		}
 	}
 </style>

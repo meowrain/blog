@@ -53,3 +53,4 @@ backend/backups/
 
 # 链接卡片 OG 抓取缓存
 .link-card-cache/
+reference/
