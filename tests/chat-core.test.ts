@@ -2,9 +2,17 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	type ConversationMeta,
+	MAX_PARALLEL_RUNS,
+	type MirrorTurn,
+	type SessionStatus,
+	canMutate,
+	canSelect,
+	canStartNew,
 	deriveTitle,
 	extractImageUrls,
+	nextStatus,
 	parseHistoryMessages,
+	pushMirror,
 	removeConversation,
 	renameConversation,
 	stripImageMarkdown,
@@ -339,5 +347,185 @@ describe("parseHistoryMessages", () => {
 			},
 		]);
 		assert.deepEqual(turns[0].parts, []);
+	});
+});
+
+// ── 会话运行态 ──────────────────────────────────────────────────────────
+
+describe("canSelect", () => {
+	const statuses: SessionStatus[] = ["idle", "streaming", "restoring", "error"];
+
+	it("只有 restoring 拦切换，streaming 必须放行", () => {
+		assert.equal(canSelect({ status: "idle", isCurrent: false }), true);
+		assert.equal(canSelect({ status: "streaming", isCurrent: false }), true);
+		assert.equal(canSelect({ status: "error", isCurrent: false }), true);
+		assert.equal(canSelect({ status: "restoring", isCurrent: false }), false);
+	});
+
+	it("四个状态全覆盖且只看 status", () => {
+		for (const status of statuses) {
+			assert.equal(
+				canSelect({ status, isCurrent: true }),
+				status !== "restoring",
+				status,
+			);
+			assert.equal(
+				canSelect({ status, isCurrent: false }),
+				status !== "restoring",
+				status,
+			);
+		}
+	});
+});
+
+describe("canMutate", () => {
+	it("自己在跑或恢复中才禁用", () => {
+		assert.equal(canMutate({ status: "idle", isCurrent: false }), true);
+		assert.equal(canMutate({ status: "error", isCurrent: false }), true);
+		assert.equal(canMutate({ status: "streaming", isCurrent: false }), false);
+		assert.equal(canMutate({ status: "restoring", isCurrent: false }), false);
+	});
+
+	it("别的会话在跑不影响这条：判定只看传入的那条状态", () => {
+		// 「A 在 streaming、B 在 idle」—— 对 B 的改名/清空/删除必须都可用
+		const a = { status: "streaming" as SessionStatus, isCurrent: false };
+		const b = { status: "idle" as SessionStatus, isCurrent: false };
+		assert.equal(canMutate(a), false);
+		assert.equal(canMutate(b), true);
+	});
+
+	it("当前会话自己也在跑时同样禁用（isCurrent 不影响判定）", () => {
+		assert.equal(canMutate({ status: "streaming", isCurrent: true }), false);
+	});
+});
+
+describe("canStartNew", () => {
+	it("默认上限是 3", () => {
+		assert.equal(MAX_PARALLEL_RUNS, 3);
+		assert.equal(canStartNew(0), true);
+		assert.equal(canStartNew(2), true);
+		assert.equal(canStartNew(3), false);
+	});
+
+	it("边界 0 / 2 / 3 / 4", () => {
+		assert.equal(canStartNew(0), true);
+		assert.equal(canStartNew(2), true);
+		assert.equal(canStartNew(3), false);
+		assert.equal(canStartNew(4), false);
+	});
+
+	it("可以自定义上限", () => {
+		assert.equal(canStartNew(1, 1), false);
+		assert.equal(canStartNew(0, 1), true);
+	});
+
+	it("异常输入不炸：负数按 0 算，上限至少 1", () => {
+		assert.equal(canStartNew(-5), true);
+		assert.equal(canStartNew(0, 0), true);
+		assert.equal(canStartNew(1, 0), false);
+		assert.equal(canStartNew(1.9), true);
+	});
+});
+
+describe("nextStatus", () => {
+	it("失败 -> error（即使队列非空）", () => {
+		assert.equal(
+			nextStatus({ aborted: false, failed: true, queued: 0 }),
+			"error",
+		);
+		assert.equal(
+			nextStatus({ aborted: false, failed: true, queued: 3 }),
+			"error",
+		);
+	});
+
+	it("中止 -> idle（队列也已清空）", () => {
+		assert.equal(
+			nextStatus({ aborted: true, failed: false, queued: 0 }),
+			"idle",
+		);
+	});
+
+	it("队列非空 -> streaming", () => {
+		assert.equal(
+			nextStatus({ aborted: false, failed: false, queued: 1 }),
+			"streaming",
+		);
+	});
+
+	it("正常收尾且无排队 -> idle", () => {
+		assert.equal(
+			nextStatus({ aborted: false, failed: false, queued: 0 }),
+			"idle",
+		);
+	});
+
+	it("中止优先于队列（停止了就不再自己跑起来）", () => {
+		assert.equal(
+			nextStatus({ aborted: true, failed: false, queued: 2 }),
+			"idle",
+		);
+	});
+
+	it("失败优先于中止（同时为真时按失败报错）", () => {
+		assert.equal(
+			nextStatus({ aborted: true, failed: true, queued: 0 }),
+			"error",
+		);
+	});
+});
+
+describe("pushMirror", () => {
+	it("返回新数组，不改原数组", () => {
+		const base: MirrorTurn[] = [{ role: "user", content: "a" }];
+		const next = pushMirror(base, { role: "assistant", content: "b" });
+		assert.deepEqual(base, [{ role: "user", content: "a" }]);
+		assert.deepEqual(next, [
+			{ role: "user", content: "a" },
+			{ role: "assistant", content: "b" },
+		]);
+	});
+
+	it("多个会话交错写入时，各会话内顺序不变（并发不串台）", () => {
+		let a: MirrorTurn[] = [];
+		let b: MirrorTurn[] = [];
+		const turns: { who: "a" | "b"; turn: MirrorTurn }[] = [
+			{ who: "a", turn: { role: "user", content: "A1" } },
+			{ who: "b", turn: { role: "user", content: "B1" } },
+			{ who: "a", turn: { role: "assistant", content: "A1答" } },
+			{ who: "b", turn: { role: "assistant", content: "B1答" } },
+			{ who: "a", turn: { role: "user", content: "A2" } },
+			{ who: "b", turn: { role: "user", content: "B2" } },
+		];
+		for (const t of turns) {
+			if (t.who === "a") a = pushMirror(a, t.turn);
+			else b = pushMirror(b, t.turn);
+		}
+		assert.deepEqual(
+			a.map((m) => `${m.role}:${m.content}`),
+			["user:A1", "assistant:A1答", "user:A2"],
+		);
+		assert.deepEqual(
+			b.map((m) => `${m.role}:${m.content}`),
+			["user:B1", "assistant:B1答", "user:B2"],
+		);
+	});
+
+	it("图片只跟着 user 轮次走", () => {
+		const next = pushMirror([], {
+			role: "user",
+			content: "看图",
+			images: ["https://x/1.jpg"],
+		});
+		assert.deepEqual(next[0].images, ["https://x/1.jpg"]);
+	});
+
+	it("同会话内末尾始终只有一个 user（服务端历史裁切的约定）", () => {
+		let m: MirrorTurn[] = [];
+		m = pushMirror(m, { role: "user", content: "q1" });
+		m = pushMirror(m, { role: "assistant", content: "a1" });
+		m = pushMirror(m, { role: "user", content: "q2" });
+		assert.equal(m[m.length - 1].role, "user");
+		assert.equal(m.filter((t) => t.role === "user").length, 2);
 	});
 });
