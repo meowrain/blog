@@ -215,3 +215,105 @@ export function parseHistoryMessages(raw: unknown, limit = 50): RestoredTurn[] {
 	const cap = Math.max(1, Math.floor(limit));
 	return turns.length > cap ? turns.slice(turns.length - cap) : turns;
 }
+
+// ── 会话运行态（纯逻辑） ────────────────────────────────────────────────
+//
+// `/chat/` 允许多条会话同时跑（平台按 conversation_id 粘性路由，彼此独立），
+// 所以「能不能切」「能不能改」「还能不能再开一条」都变成**按会话**的判定。
+// 这些函数不碰 DOM、不碰 svelte，单测里直接跑。
+
+/**
+ * 一条会话的运行状态。
+ *
+ * - `idle`：没事干
+ * - `streaming`：本会话有一条流在跑（同会话内仍然串行，别的会话不受影响）
+ * - `restoring`：正在从 `/history` 拉正文，此时切换 / 改名都会和回填打架
+ * - `error`：上一轮失败了，等用户再发一条
+ */
+export type SessionStatus = "idle" | "streaming" | "restoring" | "error";
+
+/** 一场生成结束后可能落到哪：还有排队的就继续跑 */
+export type NextStatus = "idle" | "error" | "streaming";
+
+export interface SessionFlags {
+	status: SessionStatus;
+	isCurrent: boolean;
+}
+
+/**
+ * 同时最多几条会话在回答。
+ *
+ * 免费版 Agents 并发上限是 40（billing-plan-comparison.md），3 是很保守的值：
+ * 访客一口气开十条流只会把钱烧掉，而「边问边等」实际用不到 3 条以上。
+ * 想调就改这里，`canStartNew` 的默认参数跟着走。
+ */
+export const MAX_PARALLEL_RUNS = 3;
+
+/**
+ * 列表项：能不能切过去。
+ *
+ * 只有 `restoring` 才拦 —— 恢复中的会话正文还没落定，切走切回会拿到错位的消息。
+ * `streaming` 必须放开：这正是本变更要的「生成中也能切去看别的会话」。
+ */
+export function canSelect(flags: SessionFlags): boolean {
+	return flags.status !== "restoring";
+}
+
+/**
+ * 列表项：能不能重命名 / 清空 / 删除。
+ *
+ * 只拦「这条**自己**在跑」：清空要写服务端，正在 append 的那一轮会被写成新的孤儿；
+ * `restoring` 同理。别的会话在跑与本条无关 —— 这个判定天然就是按条的，
+ * 调用方传进来的是该条的状态，不需要再叠一个全局 `busy`。
+ */
+export function canMutate(flags: SessionFlags): boolean {
+	return flags.status !== "streaming" && flags.status !== "restoring";
+}
+
+/** 还能不能再开一条并发生成；满了要显式提示，不静默丢弃 */
+export function canStartNew(
+	runningCount: number,
+	limit = MAX_PARALLEL_RUNS,
+): boolean {
+	const cap = Math.max(1, Math.floor(limit));
+	return Math.max(0, Math.floor(runningCount)) < cap;
+}
+
+/**
+ * 这一轮收尾后的下一状态。
+ *
+ * - 失败优先：即使队列里还有消息也不能接着发（服务端 5xx 往往连着来），
+ *   队列由调用方清空；
+ * - 中止：用户主动停的那条回到 `idle`，不算错误；
+ * - 有排队 -> 继续 `streaming`，否则 `idle`。
+ */
+export function nextStatus(opts: {
+	aborted: boolean;
+	failed: boolean;
+	queued: number;
+}): NextStatus {
+	if (opts.failed) return "error";
+	if (opts.aborted) return "idle";
+	return opts.queued > 0 ? "streaming" : "idle";
+}
+
+/** 回灌给 `/assistant` 的一轮（只有 user / assistant 文字，工具片段不入历史） */
+export interface MirrorTurn {
+	role: "user" | "assistant";
+	content: string;
+	images?: string[];
+}
+
+/**
+ * 往某条会话的 `mirror` 末尾追加一轮，返回**新数组**。
+ *
+ * 抽成纯函数是为了钉住并发下的不变式：两个会话交错追加时，各自内部的顺序不变
+ * （见 tests/chat-core.test.ts 的「交错写入」用例）。写的是「哪条会话的 mirror」
+ * 由调用方持有，绝不靠「数组最后一条是谁的」去猜。
+ */
+export function pushMirror(
+	mirror: MirrorTurn[],
+	turn: MirrorTurn,
+): MirrorTurn[] {
+	return [...mirror, turn];
+}

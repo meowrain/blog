@@ -1,6 +1,11 @@
 <script lang="ts">
 import Icon from "@iconify/svelte";
-import type { ConversationMeta } from "@utils/chat-core";
+import {
+	type ConversationMeta,
+	type SessionStatus,
+	canMutate,
+	canSelect,
+} from "@utils/chat-core";
 import ChatOrb from "./ChatOrb.svelte";
 
 /**
@@ -17,8 +22,10 @@ interface Props {
 	inline?: boolean;
 	conversations: ConversationMeta[];
 	currentId: string;
-	/** 正在流式回答：切换 / 删除 / 新建一律禁用 */
-	busy?: boolean;
+	/** 这条会话的运行状态：切换 / 改名 / 删除都按**这一条**判定 */
+	statusOf: (id: string) => SessionStatus;
+	/** 后台答完还没看过：列表里挂一个小圆点 */
+	unreadOf: (id: string) => boolean;
 	select: (id: string) => void;
 	rename: (id: string, title: string) => void;
 	/** 清空服务端消息，但保留这条会话 */
@@ -32,7 +39,8 @@ let {
 	inline = false,
 	conversations,
 	currentId,
-	busy = false,
+	statusOf,
+	unreadOf,
 	select,
 	rename,
 	clear,
@@ -83,8 +91,33 @@ function groupConversations(list: ConversationMeta[]): Group[] {
 
 let groups = $derived(groupConversations(conversations));
 
+/**
+ * 这条会话现在能不能改名 / 清空 / 删除。
+ *
+ * 只拦「这条自己在跑」—— 别的会话在跑与它无关。旧实现是一个全局 `busy`，
+ * 一条在跑就把整列都锁上，正是本变更要拆掉的东西。
+ */
+function mutableView(id: string): boolean {
+	return canMutate({ status: statusOf(id), isCurrent: id === currentId });
+}
+
+/** 这条能不能切过去：只有正在恢复的才拦（正在跑的可以切，切过去能看到它跑到哪） */
+function selectableView(id: string): boolean {
+	return (
+		id === currentId || canSelect({ status: statusOf(id), isCurrent: false })
+	);
+}
+
+function isRunning(id: string): boolean {
+	return statusOf(id) === "streaming";
+}
+
+function hasError(id: string): boolean {
+	return statusOf(id) === "error";
+}
+
 function beginRename(id: string, title: string) {
-	if (busy) return;
+	if (!mutableView(id)) return;
 	editingId = id;
 	editingText = title;
 	confirming = null;
@@ -105,13 +138,13 @@ function cancelRename() {
 }
 
 function pick(id: string) {
-	if (busy || editingId) return;
+	if (editingId || !selectableView(id)) return;
 	select(id);
 }
 
 /** 同一个按钮再点一次就收起确认条；换动作也要重新确认 */
 function askConfirm(id: string, action: "clear" | "delete") {
-	if (busy) return;
+	if (!mutableView(id)) return;
 	confirming =
 		confirming?.id === id && confirming.action === action
 			? null
@@ -154,7 +187,6 @@ function onKeydown(e: KeyboardEvent) {
 	<div class="px-3 pb-2">
 		<button
 			class="flex w-full items-center gap-2 rounded-full bg-[var(--btn-regular-bg)] px-3.5 py-2.5 text-[0.8rem] font-medium text-[var(--btn-content)] transition hover:bg-[var(--btn-regular-bg-hover)] disabled:opacity-50"
-			disabled={busy}
 			onclick={() => {
 				select("");
 				// 抽屉点完就收起来；桌面端的常驻侧栏保持打开
@@ -199,14 +231,34 @@ function onKeydown(e: KeyboardEvent) {
 							class="flex w-full items-center gap-2 rounded-full px-3 py-2 text-left transition {c.id === currentId
 								? 'bg-black/[0.06] text-90 dark:bg-white/10'
 								: 'text-black/65 hover:bg-black/[0.04] dark:text-white/65 dark:hover:bg-white/[0.06]'}"
-							disabled={busy}
+							disabled={!selectableView(c.id)}
 							onclick={() => pick(c.id)}
 							title={c.title}
 						>
 							<span class="min-w-0 flex-1 truncate text-[0.78rem] {c.id === currentId ? 'font-medium' : ''}">
 								{c.title}
 							</span>
-							{#if c.id === currentId}
+							<!-- 运行态 / 未读 / 出错：三种都用一个小指示灯表示，转圈表示这条路真的在跑 -->
+							{#if isRunning(c.id)}
+								<span
+									class="chat-history-spin h-3 w-3 shrink-0 rounded-full border-2 border-[var(--primary)]/25 border-t-[var(--primary)]"
+									aria-label="正在回答"
+									title="正在回答"
+								></span>
+							{:else if hasError(c.id)}
+								<!-- 失败排在未读前面：红的比「答完了」更需要一眼看到 -->
+								<span
+									class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+									aria-label="上次回答失败"
+									title="上次回答失败"
+								></span>
+							{:else if unreadOf(c.id)}
+								<span
+									class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--primary)]"
+									aria-label="已答完，未查看"
+									title="已答完，未查看"
+								></span>
+							{:else if c.id === currentId}
 								<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--primary)]" aria-label="当前会话"></span>
 							{/if}
 						</button>
@@ -215,7 +267,7 @@ function onKeydown(e: KeyboardEvent) {
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-[var(--primary)] dark:text-white/40"
 								title="重命名"
 								aria-label="重命名会话"
-								disabled={busy}
+								disabled={!mutableView(c.id)}
 								onclick={() => beginRename(c.id, c.title)}
 							>
 								<Icon icon="material-symbols:edit-outline-rounded" class="text-[0.9rem]" />
@@ -224,7 +276,7 @@ function onKeydown(e: KeyboardEvent) {
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-amber-500 dark:text-white/40"
 								title={confirming?.id === c.id && confirming.action === "clear" ? "再点一次确认清空" : "清空消息（保留会话）"}
 								aria-label="清空会话消息"
-								disabled={busy}
+								disabled={!mutableView(c.id)}
 								onclick={() => askConfirm(c.id, "clear")}
 							>
 								<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[0.9rem]" />
@@ -233,7 +285,7 @@ function onKeydown(e: KeyboardEvent) {
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-red-500 dark:text-white/40"
 								title={confirming?.id === c.id && confirming.action === "delete" ? "再点一次确认删除" : "删除"}
 								aria-label="删除会话"
-								disabled={busy}
+								disabled={!mutableView(c.id)}
 								onclick={() => askConfirm(c.id, "delete")}
 							>
 								<Icon icon="material-symbols:delete-outline-rounded" class="text-[0.9rem]" />
@@ -264,15 +316,9 @@ function onKeydown(e: KeyboardEvent) {
 	</div>
 
 	<div class="border-t border-black/5 px-3 py-2.5 dark:border-white/10">
-		{#if busy}
-			<p class="text-[0.66rem] leading-relaxed text-black/40 dark:text-white/40">
-				正在回答，先点「停止」再切换会话。
-			</p>
-		{:else}
-			<p class="text-[0.66rem] leading-relaxed text-black/35 dark:text-white/35">
-				会话只保存在这台设备的浏览器里。
-			</p>
-		{/if}
+		<p class="text-[0.66rem] leading-relaxed text-black/35 dark:text-white/35">
+			会话只保存在这台设备的浏览器里；别的会话在跑也能随时切过去。
+		</p>
 	</div>
 {/snippet}
 
@@ -339,6 +385,16 @@ function onKeydown(e: KeyboardEvent) {
 		background: var(--page-bg);
 	}
 
+	.chat-history-spin {
+		animation: chat-history-spin 1.1s linear infinite;
+	}
+
+	@keyframes chat-history-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+
 	.chat-history-list::-webkit-scrollbar {
 		width: 6px;
 	}
@@ -355,6 +411,12 @@ function onKeydown(e: KeyboardEvent) {
 		.chat-history-mask,
 		.chat-history {
 			animation: none;
+		}
+
+		/* 关掉转圈就退成一个静态的实心点，运行态仍然看得出来 */
+		.chat-history-spin {
+			animation: none;
+			border-color: var(--primary);
 		}
 	}
 </style>
