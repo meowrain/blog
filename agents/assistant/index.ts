@@ -51,6 +51,11 @@ interface ChatRequestBody {
 	messages?: ChatTurn[];
 	/** 本轮问题，只用于日志 */
 	query?: string;
+	/**
+	 * 浏览器上报的 IANA 时区（如 Asia/Shanghai）。
+	 * 只在查不到访客位置、连当地时间都没法确定时用来兜底 —— 有位置就用位置的时区。
+	 */
+	timezone?: string;
 }
 
 /**
@@ -93,6 +98,9 @@ function buildSystemPrompt(origin: string, webEnabled: boolean) {
 		'- 题材词（"适合写代码的""下雨天听的"）在音乐搜索里只是字面匹配，直接搜基本跑偏。' +
 			'这类请求先用 web_search 查一下「XX 场景 歌单 推荐」「XX 风格的歌手」，' +
 			'把结果里出现的**歌手名或歌名**拿去 radio_tracks 搜；访客点名歌手就直接用 mode:"artist"。',
+		'- 写串词前先调一次 radio_ambience，拿到访客此刻的城市、天气和当地时间；' +
+			'串词里自然地提一句「外面在下雨」「这么晚了」会像现场，但 **missing 里没有的项绝不要编**，' +
+			'位置 / 天气与这首的气质不搭就不提，别硬塞。',
 		'- 串词是你写的，60–120 字，电台主持人开场的语气。可以用歌名、歌手、radio_tracks 返回的歌词开头，' +
 			'**不要**声称你听过这首歌、不要评价旋律编曲好不好听 —— 你确实没听过。',
 		'- 一次 5–8 首；访客说"就一首"就只给一首。',
@@ -122,7 +130,14 @@ function jsonResponse(status: number, payload: Record<string, unknown>) {
 }
 
 export async function onRequest(context: any) {
-	const { request, conversation_id: conversationId, store, env: rawEnv } = context;
+	const {
+		request,
+		conversation_id: conversationId,
+		store,
+		env: rawEnv,
+		geo,
+		clientIp,
+	} = context;
 
 	if (request?.method !== 'POST') {
 		return jsonResponse(405, { error: 'method not allowed' });
@@ -215,6 +230,15 @@ export async function onRequest(context: any) {
 			seen: new Set<string>(),
 			// 电台的 id 白名单：只认本次请求里 radio_tracks 真正搜出来过的曲目
 			heard: new Map(),
+			// 串词要说的「此刻、你那儿」：平台给的 geo 优先，缺了用 IP 兜底（见 _ambience.ts）。
+			// 运行时不一定注入 clientIp，再从 x-forwarded-for 兜一层。
+			geo,
+			clientIp:
+				typeof clientIp === 'string' && clientIp.trim()
+					? clientIp.trim()
+					: request?.headers?.['x-forwarded-for']?.split(',')[0]?.trim(),
+			timezone:
+				typeof body.timezone === 'string' ? body.timezone.trim().slice(0, 64) : '',
 			signal,
 		};
 

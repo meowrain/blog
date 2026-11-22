@@ -55,12 +55,21 @@ export async function onRequest(context: any) {
 			await agent.store.clearMessages({ conversationId: targetId });
 			let dropped = false;
 			if (typeof agent.store.deleteConversation === 'function') {
+				const del = agent.store.deleteConversation.bind(agent.store) as (arg: unknown) => Promise<unknown>;
+				// 签名在两份文档里对不上：官方文档是单对象 { conversationId }，
+				// 本地 skill 参考是位置参数 deleteConversation(convId)。
+				// 先按单对象（和 clearMessages / getMessages 的写法一致）调，抛错再退位置参数。
+				// 两种都失败也只记日志：消息已经清空了，「历史为空」这个结果已经达成。
 				try {
-					await agent.store.deleteConversation(targetId);
+					await del({ conversationId: targetId });
 					dropped = true;
-				} catch (e) {
-					// 清消息已经成功了，元数据删不掉不影响「历史为空」这个结果
-					logger.error('deleteConversation failed', (e as Error).message);
+				} catch {
+					try {
+						await del(targetId);
+						dropped = true;
+					} catch (e) {
+						logger.error('deleteConversation failed (object & positional)', (e as Error).message);
+					}
 				}
 			}
 			return new Response(JSON.stringify({ ok: true, deleted: targetId, dropped }), {
@@ -112,12 +121,17 @@ export async function onRequest(context: any) {
 	logger.log('POST /history targetId=%s limit=%d', targetId, limit);
 
 	try {
-		const msgs = await agent.store.getMessages({
+		// 必须 desc 取「最近 limit 条」，再翻回正序返回。
+		// 用 asc 的话 limit 截的是最早的 50 条：会话一长，刷新后最近几轮就凭空消失，
+		// 前端 mirror 也只重建出开头那段，模型后面直接失忆。
+		const recent = await agent.store.getMessages({
 			conversationId: targetId,
 			limit,
-			order: 'asc',
+			order: 'desc',
 		});
-		return new Response(JSON.stringify({ ok: true, messages: msgs ?? [] }), {
+		// 对外契约仍是时间正序（前端按顺序渲染 / 拼 prompt），只在这里翻一次
+		const msgs = Array.isArray(recent) ? [...recent].reverse() : [];
+		return new Response(JSON.stringify({ ok: true, messages: msgs }), {
 			headers: { 'Content-Type': 'application/json' },
 		});
 	} catch (e) {

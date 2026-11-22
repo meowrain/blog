@@ -1,13 +1,26 @@
 import type { ToolDef, ToolResult } from '../_agent-loop';
 import { artistMusic, rememberTracks, searchMusic, type MusicHit } from '../_music';
+import { collectAmbience, describeAmbience, type Ambience } from '../_ambience';
 
 /**
- * `/assistant` 的电台工具 —— 两条：`radio_tracks` 找歌，`radio_play` 出播放卡。
+ * `/assistant` 的电台工具 —— 三条：`radio_tracks` 找歌，`radio_ambience` 看此刻的
+ * 位置 / 天气 / 时间，`radio_play` 出播放卡。
  *
- * 为什么要分成两步而不是一条：
+ * 为什么分成几步而不是一条：
  * - 找歌可以来回搜（换关键词、换歌手），结果不用呈现给访客；
+ * - 环境信息要查外部接口，和找歌是两件独立的事，分开模型可以只查需要的那部分；
  * - 出卡需要模型为**每一首**写一句串词，那是它的活儿，不是搜索接口的活儿。
  * 合成一条的话，模型只能在拿到结果的同一轮里硬塞串词，搜错了也得带着错误答案出卡。
+ *
+ * ## 串词里的「此刻、你那儿」
+ *
+ * 串词是照着一首歌临场说的，最像电台的是它知道「现在几点、外面什么天气、你大概在哪个城市」。
+ * 这些**只能由服务端查好再交给模型**（见 agents/_ambience.ts）：
+ * - 位置来自平台注入的 `context.geo`（EdgeOne 按访客 IP 解析），拿不到才用 ipwho.is 兜底；
+ * - 天气来自 wttr.in 的当前天气；
+ * - 时间按位置所在时区算。
+ * 模型没听过歌、更看不到窗外，让它自己写天气一定是编的。工具结果里会明确写「哪项没查到」，
+ * 模型据此决定不提，而不是拿想象补上。
  *
  * ## 曲库
  *
@@ -19,7 +32,7 @@ import { artistMusic, rememberTracks, searchMusic, type MusicHit } from '../_mus
  * ## 这个电台的天花板（写在这里，免得以后有人以为它更聪明）
  *
  * 搜索接口按字面匹配，模型没听过这些歌，也没有音频特征。所以：
- * - 能做的：按歌手、歌名、题材词精确取歌，用搜索结果和歌词开头写串词；
+ * - 能做的：按歌手、歌名、题材词精确取歌，用搜索结果、歌词开头、此刻的时间和天气写串词；
  * - 不能做的：判断一首歌"是不是适合写代码"，也不能说"这首副歌很抓耳"。
  * 系统提示里对模型有同样的约束（见 index.ts 的 RADIO_RULES）。
  */
@@ -37,6 +50,14 @@ export interface RadioCtx {
 	origin: string;
 	/** 本次请求里真实搜到过的曲目（id → 曲目） */
 	heard: Map<string, MusicHit>;
+	/** 平台注入的地理信息（EdgeOne 的 context.geo），可为空 */
+	geo?: unknown;
+	/** 访客 IP，平台没给 geo 时兜底定位用 */
+	clientIp?: string;
+	/** 浏览器上报的时区（Intl 的 IANA 名），位置查不到时用它算当地时间 */
+	timezone?: string;
+	/** 本次请求里已经查到的环境信息，第二次调用直接复用，不重复打外部接口 */
+	ambience?: Ambience;
 	signal?: AbortSignal;
 }
 
@@ -57,7 +78,8 @@ function toResult(hit: MusicHit): Record<string, unknown> {
 const SEARCH_HINT =
 	'这些是网易云 / QQ 音乐里真实存在、且确认能播放的曲目（source 标了来自哪家，id 原样带回即可）。' +
 	'"适合XX"这类题材词按字面匹配，结果往往跑偏；要按氛围选歌，先用 web_search 查"XX 风格 歌手 推荐"，' +
-	'拿到具体的歌手名/歌名再回来搜。挑好后用 radio_play 出播放卡，每首配一句串词。';
+	'拿到具体的歌手名/歌名再回来搜。挑好后用 radio_play 出播放卡，每首配一句串词；' +
+	'写串词前可以先用 radio_ambience 看看此刻的位置、天气和时间。';
 
 async function radioTracks(args: Record<string, unknown>, ctx: unknown): Promise<ToolResult> {
 	const state = ctx as RadioCtx;
@@ -162,6 +184,92 @@ function cleanIntro(raw: unknown): string {
 	return chars.length > MAX_INTRO_CHARS ? `${chars.slice(0, MAX_INTRO_CHARS - 1).join('')}…` : text;
 }
 
+async function radioAmbience(_args: Record<string, unknown>, ctx: unknown): Promise<ToolResult> {
+	const state = ctx as RadioCtx;
+	try {
+		// 同一轮请求里只查一次：模型可能每首歌前都来问一句，没必要反复打上游
+		if (!state.ambience) {
+			const { ambience } = await collectAmbience({
+				geo: state.geo,
+				ip: state.clientIp,
+				timezoneHint: state.timezone,
+				signal: state.signal,
+			});
+			state.ambience = ambience;
+		}
+		const ambience = state.ambience;
+		const hasPlace = Boolean(ambience.place?.city);
+		const hasWeather = Boolean(ambience.weather);
+		const hasTime = Boolean(ambience.time);
+
+		const missing: string[] = [];
+		if (!hasPlace) missing.push('位置');
+		if (!hasWeather) missing.push('天气');
+		if (!hasTime) missing.push('时间');
+
+		if (!hasPlace && !hasWeather && !hasTime) {
+			return {
+				summary: '没查到当地环境',
+				content: JSON.stringify({
+					error: '位置、天气、时间都没拿到',
+					hint: '串词就按歌本身写，别提天气和你所在的城市，也不要用"这么晚了"这类假装知道时间的说法。',
+				}),
+			};
+		}
+
+		return {
+			summary: describeAmbience(ambience),
+			content: JSON.stringify({
+				...(ambience.place
+					? {
+							place: {
+								city: ambience.place.city,
+								...(ambience.place.region ? { region: ambience.place.region } : {}),
+								...(ambience.place.country ? { country: ambience.place.country } : {}),
+							},
+						}
+					: {}),
+				...(ambience.weather
+					? {
+							weather: {
+								condition: ambience.weather.label,
+								temperature: `${ambience.weather.tempC}°C`,
+								feelsLike: `${ambience.weather.feelsC}°C`,
+								humidity: `${ambience.weather.humidity}%`,
+								wind: `${ambience.weather.windKmph}km/h`,
+							},
+						}
+					: {}),
+				...(ambience.time
+					? {
+							time: {
+								local: ambience.time.local,
+								weekday: ambience.time.weekday,
+								hour: ambience.time.hour,
+								part: ambience.time.part,
+							},
+						}
+					: {}),
+				...(missing.length ? { missing } : {}),
+				hint:
+					'这些是服务端此刻查到的真实信息，写串词时可以用。' +
+					'city 只到城市级，别说得更具体（不要编街道、地标）；' +
+					'missing 里的项没有数据，绝不要编造 —— 不要猜天气，也不要假装知道没告诉你的时刻。' +
+					'位置、天气与这一首的气质不搭时可以不提，别硬塞。',
+			}),
+		};
+	} catch (e) {
+		const message = (e as Error).message || String(e);
+		return {
+			summary: '环境信息查询失败',
+			content: JSON.stringify({
+				error: message,
+				hint: '这次没查到位置 / 天气 / 时间，串词按歌本身写，不要编造天气和时刻。',
+			}),
+		};
+	}
+}
+
 interface Pick {
 	id: string;
 	intro: string;
@@ -251,12 +359,26 @@ export const RADIO_TOOLS: ToolDef[] = [
 		run: radioTracks,
 	},
 	{
+		name: 'radio_ambience',
+		description:
+			'查访客此刻的环境：所在城市、当地天气和当地时间。生成串词前调用一次 —— ' +
+			'串词如果能说出「现在这儿在下雨」「这么晚了」会更像现场，而这些数据你没法自己知道。\n' +
+			'返回 place（城市，只到市级）、weather（天气、温度、体感、湿度、风速）、time（当地几点、星期几、时段）。' +
+			'拿不到的部分会列在 missing 里，**那些就不要提**，不要编造。位置与氛围不搭时可以不用。',
+		parameters: {
+			type: 'object',
+			properties: {},
+		},
+		run: radioAmbience,
+	},
+	{
 		name: 'radio_play',
 		description:
 			'把选好的歌做成一张播放卡，每首配一句串词。访客点播放键后，前端会先念串词、再放歌。\n' +
 			'id 必须原样来自 radio_tracks 的结果，否则会被丢掉。\n' +
 			'串词 60–120 字最合适（念出来 20–30 秒），写成电台主持人开场的那种语气：' +
-			'可以提歌名、歌手、歌词里的句子，**不要**说你听过、不要说旋律好不好听。',
+			'可以提歌名、歌手、歌词里的句子，也可以自然地带一句 radio_ambience 查到的此刻、当地天气；' +
+			'**不要**说你听过、不要说旋律好不好听，也不要编造没查到的天气或时刻。',
 		parameters: {
 			type: 'object',
 			properties: {

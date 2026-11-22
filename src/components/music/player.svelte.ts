@@ -8,6 +8,7 @@
  * 所以从 /music/ 切到任何文章页，音乐都不会停。
  */
 
+import { silentWavDataUri } from "../../utils/silent-audio";
 import {
 	cancelSpeech,
 	configureSpeech,
@@ -92,6 +93,14 @@ export interface PlayerState {
 	notice: string;
 	/** 聊天里生成的电台；null 表示正常放歌单 */
 	queue: RadioQueue | null;
+	/**
+	 * 用户是不是希望它在放。
+	 *
+	 * 取地址、念串词都要好几秒，这期间用户按一下播放键，元素还没 src、play() 也无从谈起。
+	 * 这个标志让那一下点击记在账上：prepareTrack 念完串词后照放，而不是「点空了」。
+	 * 手动暂停会把它清掉。
+	 */
+	wantPlay: boolean;
 }
 
 export const STORAGE = {
@@ -151,6 +160,7 @@ export const player: PlayerState = $state({
 	deadTracks: [],
 	notice: "",
 	queue: null,
+	wantPlay: false,
 });
 
 let audio: HTMLAudioElement | undefined;
@@ -264,6 +274,36 @@ export function formatTime(seconds: number): string {
 	return `${minutes}:${String(total % 60).padStart(2, "0")}`;
 }
 
+/**
+ * 用户手势里的「预取」：先把当前要播的歌的地址弄到元素上。
+ *
+ * `<audio preload="none">` 在没播过之前完全不会联网，所以「点播放等 3–4 秒才响」。
+ * 在页面里任何一次用户手势里调它，地址就会提前落在元素上，之后点播放是瞬发的。
+ * 不播放、不改 wantPlay，只是把 src 换好；失败无所谓，真正播放时会再取一遍。
+ */
+export function prefetchTrack(): void {
+	if (!audio || audio.currentSrc || player.pending) return;
+	const index = player.currentIndex >= 0 ? player.currentIndex : 0;
+	const track = tracks()[index];
+	if (!track) return;
+	const source = track.source === "qq" ? "&source=qq" : "";
+	void fetch(
+		`${player.apiBase}/song/?id=${encodeURIComponent(track.id)}${source}`,
+	)
+		.then((response) => (response.ok ? response.json() : null))
+		.then((data) => {
+			// 期间用户可能已经点了别的歌 / 退出了页面：只补「还空着」的元素
+			if (!audio || audio.currentSrc || player.pending) return;
+			if (!data?.playable || !data.url) return;
+			if (tracks()[player.currentIndex]?.id !== track.id) return;
+			audio.src = data.url;
+			audio.preload = "auto";
+		})
+		.catch(() => {
+			/* 预取失败不算事，点播放时会再取 */
+		});
+}
+
 export function showNotice(message: string): void {
 	player.notice = message;
 	clearTimeout(noticeTimer);
@@ -329,6 +369,9 @@ function restoreSession(): void {
 	const index = target.tracks.findIndex((track) => track.id === savedTrack);
 	player.currentIndex = index >= 0 ? index : target.tracks.length > 0 ? 0 : -1;
 	if (player.currentIndex >= 0) void prepareTrack(player.currentIndex, false);
+	// 恢复完立刻预取一次：如果这次进页面本身已经在用户手势里（比如从聊天里的链接点进来），
+	// 地址就能提前落到元素上。不在手势里也没关系，它只是换 src、不播放。
+	prefetchTrack();
 }
 
 /** 每次 prepareTrack 自增：用户中途切歌时，还在念的旧串词要能被认出来丢掉 */
@@ -351,6 +394,7 @@ export async function prepareTrack(
 	if (autoplay) {
 		player.currentTime = 0;
 		player.liveDuration = 0;
+		player.wantPlay = true;
 	}
 
 	// 电台：先念串词再放歌。取地址（上游 3–4s）和念串词并行，
@@ -361,12 +405,17 @@ export async function prepareTrack(
 	// 队列循环回第一首时不再念一遍：同一段话听第二次很烦
 	const shouldSpeak = Boolean(intro) && !spokenIntros.has(track.id);
 	// 云端语音要等 1–2 秒合成，等到 mp3 回来时手势早没了，<audio> 会被拦。
-	// 所以在点击那一轮先把语音元素解锁好（同一个元素换 src 再播不触发拦截）。
+	// 所以在点击那一轮先把（歌与语音共用的）静音授权铺好。
 	// 只在 autoplay 这一轮做：队列自动接下一首时没有新的用户手势，云语音会被
 	// 浏览器拦下，正好回落到浏览器合成（它按同一手势的授权还能出声）。
 	let introDone: Promise<void> = Promise.resolve();
+	if (autoplay) {
+		unlockSpeech();
+		// 元素上还没有地址：铺一遍静音占位，把「播过」的身份续上，等地址回来再顶替。
+		// 已经有地址（比如从暂停恢复）就别换 src —— 换了会把当前这首歌掐掉重来。
+		if (!audio?.currentSrc) unlockAudio();
+	}
 	if (shouldSpeak) {
-		if (autoplay) unlockSpeech();
 		spokenIntros.add(track.id);
 		// 切歌时前面的 prepareTrack 可能还在等地址，先把旧串词掐掉再念新的
 		cancelSpeech();
@@ -389,7 +438,9 @@ export async function prepareTrack(
 		}
 
 		if (audio) {
-			audio.src = data.url;
+			// 预取已经把这个地址放上去了就别再赋一次：重复赋值会触发 emptied + 重新加载，
+			// 用户点播放那一下的起播反而被推迟
+			if (audio.currentSrc !== data.url) audio.src = data.url;
 			audio.volume = player.muted ? 0 : player.volume;
 		}
 		void loadLyric(track);
@@ -400,7 +451,8 @@ export async function prepareTrack(
 		}
 		updateMediaSession(track);
 
-		if (!autoplay || !audio) {
+		// 只是恢复 / 预取地址（没要求播放）：到这儿就结束，地址留着等用户点
+		if (!player.wantPlay || !audio) {
 			player.playing = false;
 			return;
 		}
@@ -411,6 +463,8 @@ export async function prepareTrack(
 			await introDone;
 			// 念串词期间用户切了歌：这一首别硬塞给人家
 			if (generation !== prepareGeneration) return;
+			// 念串词期间用户按了暂停：不想听了，别自顾自起歌
+			if (!player.wantPlay) return;
 		}
 
 		try {
@@ -436,6 +490,7 @@ function markDead(track: Track, depth: number): void {
 	}
 	showNotice(`《${track.name}》暂时放不了，已跳过`);
 	player.pending = false;
+	player.wantPlay = false;
 	// 整队都放不了时 advance 会原地打转，电台要能退出来而不是死循环
 	if (onlyDead()) {
 		if (player.queue) stopRadio();
@@ -463,11 +518,13 @@ function onlyDead(): boolean {
  * 用一段静音把 <audio> 元素「解锁」。
  *
  * 必须在用户手势里同步执行。电台的流程是「等地址（3–4s）→ 念串词（20–30s）→ 放歌」，
- * 一路 await 下去早就丢了手势，浏览器会把 play() 拦掉。先在手势里真放一次极短的
- * 静音音频，之后同一个元素换 src 再 play() 就不会被当成自动播放。
+ * 一路 await 下去早就丢了手势，浏览器会把 play() 拦掉。先在手势里真放一次静音，
+ * 之后同一个元素换 src 再 play() 就不会被当成自动播放。
+ *
+ * 静音要够长（见 silent-audio.ts）：几字节的那种会立刻 ended，等地址那几秒里
+ * 元素就回到了「没播过」，移动端尤其容易因此又把授权收回。
  */
-const SILENT_WAV =
-	"data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=";
+const SILENT_WAV = silentWavDataUri(30);
 
 function unlockAudio(): void {
 	if (!audio) return;
@@ -489,7 +546,10 @@ export function playRadio(queue: RadioQueue, startIndex = 0): void {
 	player.queue = queue;
 	spokenIntros.clear();
 	player.deadTracks = [];
-	audio?.removeAttribute("src");
+	// 这里**不能** removeAttribute("src")：静音解锁的 src 要留着占住「播过」的身份，
+	// 等 prepareTrack 把真地址写上来再换。先摘掉 src 会触发一次 emptied，
+	// 有的浏览器随即把授权状态收回去，后面 play() 又被拦。
+	audio?.pause();
 	player.currentIndex = -1;
 	void prepareTrack(Math.max(0, Math.min(startIndex, list.length - 1)), true);
 }
@@ -556,17 +616,51 @@ export function togglePlay(): void {
 	}
 	// 按暂停 = 全都静下来，串词也一起掐掉（不然会出现「歌停了嘴还在说」）
 	if (!audio?.paused) cancelSpeech();
+
+	// 还在取地址 / 等串词：用户这一下点击被他当成了「开始播放」。
+	// 光对元素 play() 没用（src 还是空的，或者地址马上会被换掉），记一个待播放，
+	// 让正在跑的 prepareTrack 念完串词后接着放 —— 否则这一下点空了，要再点一次。
+	if (player.pending) {
+		if (player.wantPlay) {
+			// 还没开唱就想停：账上的「待播放」划掉，串词也一起掐掉，
+			// prepareTrack 念完时会看到 wantPlay=false 而不再起歌
+			player.wantPlay = false;
+			player.pending = false;
+			cancelSpeech();
+			audio?.pause();
+		} else {
+			player.wantPlay = true;
+		}
+		return;
+	}
+
 	if (!audio) return;
 	if (audio.paused) {
+		player.wantPlay = true;
+		// 元素上还没有地址（刚刷新、歌单还没回来）：走正常取地址流程，别在这里空 play()。
+		// 取地址期间的重入由 player.pending 挡住（见上面的分支）。
+		if (!audio.currentSrc) {
+			const index = player.currentIndex >= 0 ? player.currentIndex : 0;
+			if (tracks().length > 0) void prepareTrack(index, true);
+			return;
+		}
+		// 地址已经在元素上了，同一轮手势里直接 play() 就行。
+		// 注意不能用 unlockAudio() —— 它会把 src 换成静音，把当前这首歌顶掉。
 		void audio.play().catch(() => showNotice("播放失败，稍后再试"));
 	} else {
+		// 手动暂停：清掉待播放，免得正在等的那一轮又自己响起来
+		player.wantPlay = false;
 		audio.pause();
 	}
 }
 
 export function handleEnded(): void {
 	if (player.mode === "single") {
-		seekTo(0);
+		// 单曲循环直接回到开头，不走 seekTo —— 那个函数带「拖完就播」的副作用
+		player.seekValue = 0;
+		player.seeking = false;
+		player.currentTime = 0;
+		if (audio && Number.isFinite(audio.duration)) audio.currentTime = 0;
 		void audio?.play();
 		return;
 	}
@@ -578,6 +672,12 @@ export function seekTo(time: number): void {
 	player.seeking = false;
 	player.currentTime = time;
 	if (audio && Number.isFinite(audio.duration)) audio.currentTime = time;
+	// 拖进度条时元素可能还没播过（刷新后）或正暂停：用户这一下就是「放这里」，
+	// 别让他拖完还得再点一次播放
+	if (player.currentIndex >= 0 && audio) {
+		player.wantPlay = true;
+		if (audio.paused) void audio.play().catch(() => {});
+	}
 }
 
 export function seekBy(delta: number): void {

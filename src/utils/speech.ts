@@ -22,14 +22,15 @@
  *    fetch 和浏览器的 speechSynthesis，否则会听见两段串词叠在一起。
  */
 
+import { silentWavDataUri } from "./silent-audio";
+
 const MIN_TIMEOUT_MS = 8_000;
 /** 中文语速约 4–5 字/秒，按 4 字/秒估上限，再留一截余量 */
 const MS_PER_CHAR = 400;
 /** 云函数合成本身的上限；超时就回落浏览器语音，不让歌一直等着 */
 const SYNTH_TIMEOUT_MS = 15_000;
 
-const SILENT_WAV =
-	"data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=";
+const SILENT_WAV = silentWavDataUri(30);
 
 export interface SpeechOptions {
 	/** 音色，见 cloud-functions/_edge-tts.js 的 ALLOWED_VOICES */
