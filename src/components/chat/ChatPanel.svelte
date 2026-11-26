@@ -16,6 +16,14 @@ import {
 	touchConversation,
 	upsertConversation,
 } from "@utils/chat-core";
+import {
+	COMPRESS_LADDER,
+	type CompressStep,
+	MAX_IMAGES_PER_TURN,
+	MAX_SOURCE_BYTES,
+	checkImageBudget,
+	mirrorForRequest,
+} from "@utils/chat-images";
 import MarkdownIt from "markdown-it";
 import { tick, untrack } from "svelte";
 import { slide } from "svelte/transition";
@@ -48,29 +56,25 @@ import { strayRadioCard, toolRadioCard } from "./radio-card";
  * 服务端的 `store.listConversations` 是账号级的、没有 userId 维度，取出来等于把整个
  * EdgeOne 项目下所有访客的会话标题一起列出去。正文仍旧从 /history 按 id 拉。
  *
- * 图片：粘贴 / 拖拽 / 选择 → 客户端压到最长边 1024 的 JPEG → POST /api/chat-image/upload
- * 由服务端代理上传图床（token 不下发浏览器）→ 消息里只留 URL，agent 那边再抓回来内联成 base64。
+ * 图片：粘贴 / 拖拽 / 选择 → 客户端压到最长边 1024 的 JPEG → 直接转 data URL 塞进消息。
+ * 不做上传、没有图床、没有中转：模型收到的本来就是 base64，中间那一圈纯属多余
+ * （而且图床 token 没配时整条路是坏的）。体积闸门在 utils/chat-images.ts，别再往请求里塞原图。
  */
 
-/** 一条待发送 / 已上传的图片 */
+/** 一条待发送的图片 */
 type Attachment = {
 	id: string;
-	/** 本地预览图（objectURL），上传完成后也用它渲染气泡，省一次请求 */
+	/** 气泡里显示的图：处理中是本地 objectURL，压完换成 data URL（省一次 objectURL 生命周期） */
 	preview: string;
-	/** 图床直链；上传中为空 */
-	url: string;
-	status: "uploading" | "done" | "error";
+	/** 真正发出去的 data URL；处理中为空 */
+	dataUrl: string;
+	status: "processing" | "done" | "error";
 	error?: string;
 };
 
 const convKey = "eo_chat_conversation_id";
 const listKey = "eo_chat_conversations";
 
-/** 单张原图上限、单条消息图片数上限、压缩后最长边与质量 */
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const MAX_IMAGES_PER_MSG = 3;
-const MAX_IMAGE_EDGE = 1024;
-const JPEG_QUALITY = 0.85;
 const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 /** 工具名 → 界面上说人话的标签 */
@@ -209,7 +213,7 @@ let historyOpen = $state(
 		window.matchMedia("(min-width: 1280px)").matches,
 );
 let attachments = $state<Attachment[]>([]);
-let uploading = $state(false);
+let processing = $state(false);
 let dragging = $state(false);
 
 /**
@@ -274,7 +278,7 @@ function toolLinks(part: ToolPart): { text: string; url: string }[] {
 	return [];
 }
 
-// ── 图片：选择 / 粘贴 / 拖拽 → 压缩 → 代理上传 ────────────────────────────
+// ── 图片：选择 / 粘贴 / 拖拽 → 压缩 → data URL ────────────────────────────
 
 /**
  * 往**当前**会话挂一条提示。
@@ -306,8 +310,21 @@ function dropNotice(id: string) {
 	});
 }
 
-/** 压缩到最长边 1024 的 JPEG；环境不支持 createImageBitmap 时原样退回（由服务端再校验） */
-async function compressImage(file: File): Promise<Blob> {
+/** Blob → data URL。MIME 跟着 blob 走，跟实际编码保持一致（jpeg 就写 jpeg） */
+function blobToDataUrl(blob: Blob): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => resolve(String(reader.result ?? ""));
+		reader.onerror = () => reject(reader.error ?? new Error("读不出这张图"));
+		reader.readAsDataURL(blob);
+	});
+}
+
+/**
+ * 按给定档位压一次。环境缺 `createImageBitmap` / `OffscreenCanvas` 时原样退回 ——
+ * 这条路的输出体积由 `compressToDataUrl` 的闸门兜着，别在这里假设"压了就会变小"。
+ */
+async function shrink(file: File, step: CompressStep): Promise<Blob> {
 	// GIF 不走 canvas：重编码只剩第一帧，动图就没了；反正它也压不小
 	if (file.type === "image/gif") return file;
 	if (
@@ -315,11 +332,12 @@ async function compressImage(file: File): Promise<Blob> {
 		typeof OffscreenCanvas !== "function"
 	)
 		return file;
+	let bitmap: ImageBitmap | null = null;
 	try {
-		const bitmap = await createImageBitmap(file);
+		bitmap = await createImageBitmap(file);
 		const scale = Math.min(
 			1,
-			MAX_IMAGE_EDGE / Math.max(bitmap.width, bitmap.height),
+			step.edge / Math.max(bitmap.width, bitmap.height),
 		);
 		const width = Math.max(1, Math.round(bitmap.width * scale));
 		const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -330,56 +348,50 @@ async function compressImage(file: File): Promise<Blob> {
 		ctx.fillStyle = "#ffffff";
 		ctx.fillRect(0, 0, width, height);
 		ctx.drawImage(bitmap, 0, 0, width, height);
-		bitmap.close?.();
 		const blob = await canvas.convertToBlob({
 			type: "image/jpeg",
-			quality: JPEG_QUALITY,
+			quality: step.quality,
 		});
 		return blob.size && blob.size < file.size ? blob : file;
 	} catch {
 		return file;
+	} finally {
+		bitmap?.close?.();
 	}
 }
 
-async function uploadOne(attachment: Attachment, blob: Blob) {
-	uploading = true;
-	try {
-		const form = new FormData();
-		const ext = blob.type === "image/gif" ? "gif" : "jpg";
-		form.append("image", blob, `chat-${Date.now()}.${ext}`);
-		const resp = await fetch("/api/chat-image/upload", {
-			method: "POST",
-			body: form,
-		});
-		const data = await resp.json().catch(() => null);
-		if (!resp.ok || !data?.url) {
-			throw new Error(data?.error || `上传失败（HTTP ${resp.status}）`);
-		}
-		// $state 里存的是原始对象，直接改字段不会触发更新，必须整体换掉数组
-		attachments = attachments.map((a) =>
-			a.id === attachment.id
-				? { ...a, url: String(data.url), status: "done" as const }
-				: a,
-		);
-	} catch (e) {
-		const message = (e as Error).message || "上传失败";
-		attachments = attachments.map((a) =>
-			a.id === attachment.id
-				? { ...a, status: "error" as const, error: message }
-				: a,
-		);
-		pushNotice("warn", `图片上传失败：${message}`);
-	} finally {
-		uploading = attachments.some((a) => a.status === "uploading");
+/**
+ * 压缩 → 转 data URL → 体积闸门，一档一档往下退，最多试 `COMPRESS_LADDER` 那几档。
+ *
+ * 闸门不能省：`shrink()` 在旧 Safari / 微信内置浏览器里会原样返回原图，
+ * 5MB 原图 base64 后 6.7MB，直接撞平台 6MB 的上限拿 500 —— 那是不可解释的失败，
+ * 不如在这里明说"这张太大，换一张"。
+ */
+async function compressToDataUrl(file: File): Promise<string> {
+	let lastSize = 0;
+	for (const step of COMPRESS_LADDER) {
+		// GIF 每一档都是原文件，试一次就够了
+		if (step !== COMPRESS_LADDER[0] && file.type === "image/gif") break;
+		const dataUrl = await blobToDataUrl(await shrink(file, step));
+		if (!dataUrl.startsWith("data:image/"))
+			throw new Error("这张图没转成 base64");
+		if (checkImageBudget([], dataUrl).ok) return dataUrl;
+		// 一档都没压小：浏览器根本没有 canvas（`shrink` 原样返回），再试几档
+		// 也只是把同一个 blob 重复读四遍，直接认输
+		if (lastSize && dataUrl.length === lastSize) break;
+		lastSize = dataUrl.length;
 	}
+	throw new Error(
+		`压到最小一档还是 ${(lastSize / 1024 / 1024).toFixed(1)}MB，换张小一点的图吧`,
+	);
 }
 
 async function addFiles(files: File[] | FileList) {
 	const list = Array.from(files ?? []);
 	if (!list.length) return;
-	const room = MAX_IMAGES_PER_MSG - attachments.length;
+	const room = MAX_IMAGES_PER_TURN - attachments.length;
 	if (room <= 0) {
-		pushNotice("warn", `一条消息最多 ${MAX_IMAGES_PER_MSG} 张图片。`);
+		pushNotice("warn", `一条消息最多 ${MAX_IMAGES_PER_TURN} 张图片。`);
 		return;
 	}
 	const accepted: File[] = [];
@@ -391,7 +403,7 @@ async function addFiles(files: File[] | FileList) {
 			);
 			continue;
 		}
-		if (file.size > MAX_IMAGE_BYTES) {
+		if (file.size > MAX_SOURCE_BYTES) {
 			pushNotice("warn", `${file.name || "这张图"} 超过 5MB，压缩后再试。`);
 			continue;
 		}
@@ -400,34 +412,69 @@ async function addFiles(files: File[] | FileList) {
 	if (list.length > room)
 		pushNotice(
 			"warn",
-			`一条消息最多 ${MAX_IMAGES_PER_MSG} 张图片，多出的没加进来。`,
+			`一条消息最多 ${MAX_IMAGES_PER_TURN} 张图片，多出的没加进来。`,
 		);
+	if (!accepted.length) return;
 
-	for (const file of accepted) {
-		const attachment: Attachment = {
+	const slots = accepted.map((file) => {
+		const slot: Attachment = {
 			id: crypto.randomUUID(),
 			preview: URL.createObjectURL(file),
-			url: "",
-			status: "uploading",
+			dataUrl: "",
+			status: "processing",
 		};
-		attachments = [...attachments, attachment];
-		void compressImage(file).then((blob) => uploadOne(attachment, blob));
+		attachments = [...attachments, slot];
+		return slot;
+	});
+	processing = true;
+
+	// 串行处理：三张图很快，而并行会让"整轮合计体积"这道闸门互相看不见对方
+	for (let i = 0; i < accepted.length; i++) {
+		const slot = slots[i];
+		try {
+			const dataUrl = await compressToDataUrl(accepted[i]);
+			// 期间用户可能已经把这张删了：那就别再加回去
+			if (!attachments.some((a) => a.id === slot.id)) continue;
+			const verdict = checkImageBudget(
+				attachments
+					.filter((a) => a.id !== slot.id && a.status === "done")
+					.map((a) => a.dataUrl),
+				dataUrl,
+			);
+			if (!verdict.ok) throw new Error(verdict.message);
+			// 压完就换成 data URL 预览，把 objectURL 还回去：它现在有几百 KB，
+			// 挂到页面卸载才失效，早放早省内存
+			if (slot.preview.startsWith("blob:")) URL.revokeObjectURL(slot.preview);
+			attachments = attachments.map((a) =>
+				a.id === slot.id
+					? { ...a, preview: dataUrl, dataUrl, status: "done" as const }
+					: a,
+			);
+		} catch (e) {
+			const message = (e as Error).message || "这张图处理失败";
+			attachments = attachments.map((a) =>
+				a.id === slot.id
+					? { ...a, status: "error" as const, error: message }
+					: a,
+			);
+			pushNotice("warn", `图片没发出去：${message}`);
+		}
 	}
-	uploading = attachments.some((a) => a.status === "uploading");
+	processing = attachments.some((a) => a.status === "processing");
 }
 
 function removeAttachment(id: string) {
 	const target = attachments.find((a) => a.id === id);
 	if (target?.preview.startsWith("blob:")) URL.revokeObjectURL(target.preview);
 	attachments = attachments.filter((a) => a.id !== id);
-	uploading = attachments.some((a) => a.status === "uploading");
+	processing = attachments.some((a) => a.status === "processing");
 }
 
 function clearAttachments() {
 	for (const a of attachments)
 		if (a.preview.startsWith("blob:")) URL.revokeObjectURL(a.preview);
 	attachments = [];
-	uploading = false;
+	processing = false;
 }
 
 function onPaste(e: ClipboardEvent) {
@@ -687,7 +734,9 @@ async function post(
 				"makers-conversation-id": sessionId,
 			},
 			body: JSON.stringify({
-				messages: [...runtime.mirror],
+				// 只发最后一轮的图：服务端就只读 latestImages，历史轮次带 data URL
+				// 纯粹是拿请求体撞平台 6MB 上限（见 utils/chat-images.ts 的 mirrorForRequest）
+				messages: mirrorForRequest(runtime.mirror),
 				query: question || "（图片）",
 				// 电台串词要用当地时间的兜底：位置查不到时按访客自己的时区算几点
 				timezone:
@@ -811,10 +860,10 @@ async function post(
 					.reverse()
 					.find((m) => m.role === "user");
 				if (lastUser?.role === "user" && lastUser.images?.length) {
-					attachments = lastUser.images.map((url) => ({
+					attachments = lastUser.images.map((dataUrl) => ({
 						id: crypto.randomUUID(),
-						preview: url,
-						url,
+						preview: dataUrl,
+						dataUrl,
 						status: "done" as const,
 					}));
 				}
@@ -893,12 +942,12 @@ function dequeue(sessionId: string, id: string) {
 function submit() {
 	if (!currentId || restoring) return;
 	// 上传没完成的图先别发（排队时同理，不然排进去的是一张空图）
-	if (uploading || attachments.some((a) => a.status === "uploading")) return;
+	if (processing || attachments.some((a) => a.status === "processing")) return;
 	const q = input.trim();
-	const uploaded = attachments
-		.filter((a) => a.status === "done" && a.url)
-		.map((a) => a.url);
-	if (!q && !uploaded.length) return;
+	const images = attachments
+		.filter((a) => a.status === "done" && a.dataUrl)
+		.map((a) => a.dataUrl);
+	if (!q && !images.length) return;
 
 	const takeInput = () => {
 		input = "";
@@ -908,13 +957,13 @@ function submit() {
 
 	// 这条会话正在生成：不打断当前回答，收进它的队列等这一轮说完
 	if (current.status === "streaming") {
-		enqueue(currentId, q, uploaded);
+		enqueue(currentId, q, images);
 		takeInput();
 		return;
 	}
 	// 队列里有残留（不该有，兜底）：排进去然后接着冲，别抢到队首前面
 	if (queue.length) {
-		enqueue(currentId, q, uploaded);
+		enqueue(currentId, q, images);
 		takeInput();
 		void flushQueue(currentId, true);
 		return;
@@ -929,7 +978,7 @@ function submit() {
 	}
 
 	takeInput();
-	void post(currentId, q, uploaded);
+	void post(currentId, q, images);
 }
 
 /** 「停止」只停当前这条会话；别的会话在后台继续跑 */
@@ -1084,8 +1133,8 @@ let currentTitle = $derived(
 );
 
 let canSend = $derived(
-	!uploading &&
-		!attachments.some((a) => a.status === "uploading") &&
+	!processing &&
+		!attachments.some((a) => a.status === "processing") &&
 		!!(input.trim() || attachments.some((a) => a.status === "done")),
 );
 
@@ -1159,7 +1208,7 @@ $effect(() => {
 				{#each attachments as a (a.id)}
 					<div class="relative h-14 w-14 overflow-hidden rounded-xl border border-black/10 dark:border-white/15">
 						<img src={a.preview} alt="待发送的图片" class="h-full w-full object-cover" />
-						{#if a.status === "uploading"}
+						{#if a.status === "processing"}
 							<div class="absolute inset-0 flex items-center justify-center bg-black/45">
 								<span class="chat-spin h-3.5 w-3.5 rounded-full border-2 border-white/35 border-t-white"></span>
 							</div>
@@ -1193,7 +1242,7 @@ $effect(() => {
 				class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-[var(--primary)] disabled:opacity-35 dark:text-white/45 dark:hover:bg-white/10"
 				title="添加图片（也可以直接粘贴或拖进来）"
 				aria-label="添加图片"
-				disabled={attachments.length >= MAX_IMAGES_PER_MSG}
+				disabled={attachments.length >= MAX_IMAGES_PER_TURN}
 				onclick={() => fileEl?.click()}
 			>
 				<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[1.25rem]" />
@@ -1419,14 +1468,24 @@ $effect(() => {
 								{#if m.images?.length}
 									<div class="flex max-w-[85%] flex-wrap justify-end gap-1.5">
 										{#each m.images as src}
-											<a href={src} target="_blank" rel="noopener noreferrer" class="block">
+											<!-- data URL 点开没用（浏览器不让顶层跳转到 data:），只有老会话的外链才包一层 -->
+											{#if src.startsWith("http")}
+												<a href={src} target="_blank" rel="noopener noreferrer" class="block">
+													<img
+														{src}
+														alt="发送的图片"
+														class="max-h-44 max-w-[11rem] rounded-2xl border border-black/10 object-cover shadow-sm dark:border-white/15"
+														loading="lazy"
+													/>
+												</a>
+											{:else}
 												<img
-													src={src}
+													{src}
 													alt="发送的图片"
 													class="max-h-44 max-w-[11rem] rounded-2xl border border-black/10 object-cover shadow-sm dark:border-white/15"
 													loading="lazy"
 												/>
-											</a>
+											{/if}
 										{/each}
 									</div>
 								{/if}

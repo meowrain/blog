@@ -8,6 +8,7 @@ import {
 	canMutate,
 	canSelect,
 	canStartNew,
+	IMAGE_PLACEHOLDER,
 	deriveTitle,
 	extractImageUrls,
 	nextStatus,
@@ -192,6 +193,58 @@ describe("parseHistoryMessages", () => {
 			"https://img/b.jpg",
 		]);
 		assert.equal(turns[0].content, "看图");
+	});
+
+	it("data URL 也能从 metadata 还原（现在是直传，不再是图床外链）", () => {
+		const dataUrl = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQ==";
+		const turns = parseHistoryMessages([
+			{
+				role: "user",
+				content: "看图",
+				metadata: { images: [dataUrl] },
+			},
+			{ role: "assistant", content: "看到了" },
+		]);
+		assert.deepEqual(turns[0].images, [dataUrl]);
+		assert.equal(turns[0].content, "看图");
+	});
+
+	it("纯图那一轮正文是「（图片）」占位时，回放后正文清空", () => {
+		const dataUrl = "data:image/png;base64,AAAA";
+		const turns = parseHistoryMessages([
+			{
+				role: "user",
+				content: IMAGE_PLACEHOLDER,
+				metadata: { images: [dataUrl] },
+			},
+		]);
+		assert.deepEqual(turns[0].images, [dataUrl]);
+		assert.equal(turns[0].content, "");
+	});
+
+	it("data URL 不会被正则在 ;base64, 处截歪（无 metadata 的老路径）", () => {
+		const dataUrl = "data:image/jpeg;base64,AAAABBBBCCCC";
+		const turns = parseHistoryMessages([
+			{ role: "user", content: `看图\n![图片](${dataUrl})` },
+		]);
+		assert.deepEqual(turns[0].images, [dataUrl]);
+		assert.equal(turns[0].content, "看图");
+	});
+
+	it("外链与 data URL 混着的老会话都能还原", () => {
+		const turns = parseHistoryMessages([
+			{
+				role: "user",
+				content: "两张",
+				metadata: {
+					images: ["https://img/a.jpg", "data:image/png;base64,QQ=="],
+				},
+			},
+		]);
+		assert.deepEqual(turns[0].images, [
+			"https://img/a.jpg",
+			"data:image/png;base64,QQ==",
+		]);
 	});
 
 	it("老数据（纯文本、无图片）原样保留", () => {

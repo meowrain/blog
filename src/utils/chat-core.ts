@@ -43,7 +43,10 @@ export type RestoredPart =
 export interface RestoredTurn {
 	role: "user" | "assistant";
 	content: string;
-	/** 图片直链；老数据没有元信息时靠正文里的 Markdown 图片语法回捞 */
+	/**
+	 * 图片：现在是浏览器直传的 data URL；改造前的老会话还是图床外链，两种都要认
+	 * （`metadata.images` 优先，缺失时才从正文里的 Markdown 图片语法回捞）。
+	 */
 	images: string[];
 	/** 只有 assistant 的轮次可能有；为空表示老数据，按 content 单条渲染 */
 	parts: RestoredPart[];
@@ -121,6 +124,17 @@ export function touchConversation(
 	);
 }
 
+/**
+ * 纯图片那一轮的正文占位。
+ *
+ * 图片本身走 `metadata.images`（data URL 几十万字符，塞正文会被截断），正文里只留这一句。
+ * 回放时它没有信息量，图片还原出来后要把它清掉 —— 否则气泡里"（图片）"和缩略图重复。
+ * 它与 `agents/assistant/index.ts` 的同名常量必须一致。
+ */
+export const IMAGE_PLACEHOLDER = "（图片）";
+
+// 捕获组只取括号里的地址，允许被 `<>` 包住、允许后面跟 title。
+// data URL 里没有空白和 `)`，所以不会被截歪（base64 只含 A-Za-z0-9+/=）。
 const MARKDOWN_IMAGE = /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
 
 /** 正文里有几张 Markdown 图片就捞几张（去重、保序） */
@@ -209,7 +223,10 @@ export function parseHistoryMessages(raw: unknown, limit = 50): RestoredTurn[] {
 		if (!m.content.trim() && !parts.length) continue;
 		const fromMeta = metaImages(m.metadata);
 		const images = fromMeta.length ? fromMeta : extractImageUrls(m.content);
-		const content = images.length ? stripImageMarkdown(m.content) : m.content;
+		const stripped = images.length ? stripImageMarkdown(m.content) : m.content;
+		// 只剩占位文本就等于没说话：图已经单独渲染了，别再顶一行"（图片）"
+		const content =
+			images.length && stripped === IMAGE_PLACEHOLDER ? "" : stripped;
 		turns.push({ role: m.role, content, images, parts });
 	}
 	const cap = Math.max(1, Math.floor(limit));
