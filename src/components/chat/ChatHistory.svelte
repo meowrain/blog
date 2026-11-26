@@ -2,10 +2,16 @@
 import Icon from "@iconify/svelte";
 import {
 	type ConversationMeta,
+	RAIL_DEFAULT_REM,
+	RAIL_MAX_REM,
+	RAIL_MIN_REM,
 	type SessionStatus,
 	canMutate,
 	canSelect,
+	clampRailWidth,
+	parseRailWidth,
 } from "@utils/chat-core";
+import { untrack } from "svelte";
 import ChatOrb from "./ChatOrb.svelte";
 
 /**
@@ -47,6 +53,127 @@ let {
 	remove,
 	close,
 }: Props = $props();
+
+/**
+ * 桌面端左栏宽度（rem）。
+ *
+ * 存在 localStorage 里，和会话索引一样只活在浏览器里；读不到 / 脏数据回默认。
+ * 拖拽、方向键、双击恢复都只是改这一个数，宽度是**受控**的，没有第二份真相。
+ */
+const RAIL_KEY = "eo_chat_rail_width";
+/** 方向键一次挪多少 */
+const RAIL_KEY_STEP_REM = 0.5;
+
+function readRailWidth(): number {
+	if (typeof window === "undefined") return RAIL_DEFAULT_REM;
+	try {
+		return parseRailWidth(localStorage.getItem(RAIL_KEY));
+	} catch {
+		return RAIL_DEFAULT_REM;
+	}
+}
+
+let railWidth = $state(readRailWidth());
+/** 正在拖：只有它为真时才挂全局的 user-select / cursor 抑制 */
+let resizing = $state(false);
+/** 拖拽起点：按下时的指针横坐标、当时的宽度、以及 1rem 等于多少像素 */
+let dragX = 0;
+let dragStart = RAIL_DEFAULT_REM;
+let dragRemPx = 16;
+
+function persistRailWidth() {
+	try {
+		localStorage.setItem(RAIL_KEY, String(railWidth));
+	} catch {
+		// 隐私模式写不进去就算了，本次会话内宽度照样有效
+	}
+}
+
+function setRailWidth(rem: number) {
+	railWidth = clampRailWidth(rem);
+}
+
+function resetRailWidth() {
+	setRailWidth(RAIL_DEFAULT_REM);
+	persistRailWidth();
+}
+
+/**
+ * rem 和像素换算得知道根字号：站点按 16px 算，但用户改过浏览器字号就得跟着走。
+ * 只在按下时读一次，拖动过程中不清算样式 —— 每个 pointermove 都 getComputedStyle
+ * 会把整帧拖成强制重排。
+ */
+function rootRemPx(): number {
+	const px = Number.parseFloat(
+		getComputedStyle(document.documentElement).fontSize,
+	);
+	return Number.isFinite(px) && px > 0 ? px : 16;
+}
+
+function onResizeStart(e: PointerEvent) {
+	if (e.button !== 0) return;
+	// 拖拽条没有可拖的内容：不让浏览器顺手起个选区 / 触发原生拖放
+	e.preventDefault();
+	resizing = true;
+	dragX = e.clientX;
+	dragStart = railWidth;
+	dragRemPx = rootRemPx();
+	// preventDefault 挡掉了点击聚焦：手动补上，鼠标点过之后方向键也能微调
+	(e.currentTarget as HTMLElement).focus({ preventScroll: true });
+	(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+}
+
+function onResizeMove(e: PointerEvent) {
+	if (!resizing) return;
+	setRailWidth(dragStart + (e.clientX - dragX) / dragRemPx);
+}
+
+/**
+ * 松手 / 被取消 / 捕获丢失都走这里。
+ *
+ * 指针捕获挂在拖拽条自己身上：`pointerup` 在窗口外也能收到；侧栏被收起时
+ * 拖拽条会被卸载，捕获随之消失 —— 所以 `lostpointercapture` 也得当收尾。
+ */
+function onResizeEnd() {
+	resizing = false;
+}
+
+function onHandleKeydown(e: KeyboardEvent) {
+	if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+	e.preventDefault();
+	setRailWidth(
+		railWidth +
+			(e.key === "ArrowRight" ? RAIL_KEY_STEP_REM : -RAIL_KEY_STEP_REM),
+	);
+	persistRailWidth();
+}
+
+/**
+ * 拖动期间整页禁选、指针换成 col-resize：鼠标划到正文上也不会选出一片蓝。
+ *
+ * 收尾也在这里：松手、指针被取消、侧栏收起（拖拽条整个卸载）都会走到清理函数，
+ * 所以不需要再往 window 上挂 pointerup 监听。宽度在同一处落盘 —— 拖一次只写一次
+ * localStorage，而不是每个 pointermove 都写；`untrack` 是为了让读宽度不算依赖，
+ * 否则拖动中每隔一帧就会重跑一遍这个 effect。
+ */
+$effect(() => {
+	if (!resizing) return;
+	const { style } = document.body;
+	const prevSelect = style.userSelect;
+	const prevCursor = style.cursor;
+	style.userSelect = "none";
+	style.cursor = "col-resize";
+	return () => {
+		style.userSelect = prevSelect;
+		style.cursor = prevCursor;
+		untrack(persistRailWidth);
+	};
+});
+
+/** 侧栏收起时拖不成了：把状态收干净，别留下一个禁止选中的 body */
+$effect(() => {
+	if (!open) resizing = false;
+});
 
 /** 正在内联重命名的会话 id */
 let editingId = $state("");
@@ -325,10 +452,33 @@ function onKeydown(e: KeyboardEvent) {
 {#if inline}
 	{#if open}
 		<aside
-			class="chat-rail hidden h-full w-[15.5rem] shrink-0 flex-col border-r border-black/[0.05] xl:flex dark:border-white/[0.06]"
+			class="chat-rail hidden h-full shrink-0 flex-col border-r border-black/[0.05] xl:flex dark:border-white/[0.06]"
+			class:is-resizing={resizing}
+			style="width: {railWidth}rem"
 			aria-label="历史会话"
 		>
 			{@render body()}
+			<!-- 拖拽条：平时完全看不见，指上去 / 拖动 / 键盘聚焦才浮出一条主线 -->
+			<div
+				class="chat-rail-handle"
+				class:is-active={resizing}
+				role="separator"
+				aria-orientation="vertical"
+				aria-label="调整会话列表宽度"
+				aria-valuenow={railWidth}
+				aria-valuemin={RAIL_MIN_REM}
+				aria-valuemax={RAIL_MAX_REM}
+				aria-valuetext="{railWidth.toFixed(1)}rem"
+				tabindex="0"
+				title="拖动调宽 · 双击恢复默认"
+				onpointerdown={onResizeStart}
+				onpointermove={onResizeMove}
+				onpointerup={onResizeEnd}
+				onpointercancel={onResizeEnd}
+				onlostpointercapture={onResizeEnd}
+				onkeydown={onHandleKeydown}
+				ondblclick={resetRailWidth}
+			></div>
 		</aside>
 	{/if}
 {:else if open}
@@ -382,7 +532,59 @@ function onKeydown(e: KeyboardEvent) {
 	/* 侧栏就是页面底色，正文画布再在主色上抬一档 —— 靠明度分栏，不靠描边。
 	   画布不能再用 card-bg：磨砂主题下它是半透明的，两层会互相透视。 */
 	.chat-rail {
+		position: relative;
 		background: var(--page-bg);
+		/* 双击 / 方向键之后宽度是跳的，给一点点缓动让眼睛跟得上；
+		   拖动中要关掉（见 .is-resizing），否则分隔线永远追不上指针。 */
+		transition: width 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.chat-rail.is-resizing {
+		transition: none;
+	}
+
+	.chat-rail-handle {
+		position: absolute;
+		inset-block: 0;
+		right: -4px;
+		z-index: 2;
+		width: 9px;
+		cursor: col-resize;
+		/* 触屏 / 手写笔：别把拖动当成滚动或长按菜单 */
+		touch-action: none;
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	/* 提示线本身：默认透明，只在需要的时候浮出来 */
+	.chat-rail-handle::after {
+		content: "";
+		position: absolute;
+		inset-block: 0;
+		left: 50%;
+		width: 1px;
+		transform: translateX(-50%);
+		background: var(--primary);
+		opacity: 0;
+		transition:
+			opacity 0.16s ease,
+			width 0.16s ease;
+	}
+
+	.chat-rail-handle:hover,
+	.chat-rail-handle.is-active {
+		background: color-mix(in oklch, var(--primary) 9%, transparent);
+	}
+
+	.chat-rail-handle:hover::after,
+	.chat-rail-handle:focus-visible::after,
+	.chat-rail-handle.is-active::after {
+		width: 2px;
+		opacity: 0.5;
+	}
+
+	.chat-rail-handle:focus-visible {
+		outline: 2px solid color-mix(in oklch, var(--primary) 55%, transparent);
+		outline-offset: -2px;
 	}
 
 	.chat-history-spin {
@@ -417,6 +619,15 @@ function onKeydown(e: KeyboardEvent) {
 		.chat-history-spin {
 			animation: none;
 			border-color: var(--primary);
+		}
+
+		/* 调宽也不做缓动，松手即到 */
+		.chat-rail {
+			transition: none;
+		}
+
+		.chat-rail-handle::after {
+			transition: none;
 		}
 	}
 </style>
