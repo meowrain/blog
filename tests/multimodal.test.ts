@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+	MAX_DATA_URL_CHARS,
 	OMITTED_IMAGE_NOTE,
 	buildImageNote,
 	buildUserContent,
 	fetchImageAsDataUrl,
+	isDataImageUrl,
 	isVisionRejection,
+	normalizeIncomingImages,
 	stripImagesFromText,
 } from "../agents/_multimodal.ts";
 
@@ -155,5 +158,80 @@ describe("fetchImageAsDataUrl", () => {
 		}) as typeof fetch;
 		assert.equal(await fetchImageAsDataUrl("https://img/a.png"), null);
 		globalThis.fetch = realFetch;
+	});
+});
+
+describe("isDataImageUrl", () => {
+	it("认前端直传的 data URL", () => {
+		assert.equal(isDataImageUrl(IMG), true);
+		assert.equal(isDataImageUrl("  data:image/gif;base64,R0lG  "), true);
+	});
+
+	it("外链、空值、非图片 data URL 都不算", () => {
+		assert.equal(isDataImageUrl("https://img/a.jpg"), false);
+		assert.equal(isDataImageUrl("data:text/plain;base64,QQ=="), false);
+		assert.equal(isDataImageUrl(""), false);
+		assert.equal(isDataImageUrl(null), false);
+	});
+});
+
+describe("normalizeIncomingImages", () => {
+	it("外链与 data URL 都收（老会话兼容）", () => {
+		const out = normalizeIncomingImages([
+			"https://img/a.jpg",
+			"data:image/png;base64,AAAA",
+		]);
+		assert.deepEqual(out, {
+			images: ["https://img/a.jpg", "data:image/png;base64,AAAA"],
+			dropped: 0,
+		});
+	});
+
+	it("非法来源被过滤，不算 dropped（那是请求本身脏了）", () => {
+		const out = normalizeIncomingImages([
+			"javascript:alert(1)",
+			"data:text/html;base64,QQ==",
+			"  ",
+			42,
+			null,
+		]);
+		assert.deepEqual(out, { images: [], dropped: 0 });
+	});
+
+	it("超大 data URL 丢掉并计数（data URL 没法先看 Content-Length）", () => {
+		const small = "data:image/jpeg;base64,AAAA";
+		const big = `data:image/jpeg;base64,${"A".repeat(MAX_DATA_URL_CHARS)}`;
+		const out = normalizeIncomingImages([small, big, small]);
+		assert.deepEqual(out.images, [small, small]);
+		assert.equal(out.dropped, 1);
+	});
+
+	it("外链不受体积闸门限制（大小要看抓回来才知道，那边另有 maxBytes）", () => {
+		const long = `https://img/${"a".repeat(MAX_DATA_URL_CHARS)}`;
+		const out = normalizeIncomingImages([long]);
+		assert.deepEqual(out.images, [long]);
+		assert.equal(out.dropped, 0);
+	});
+
+	it("按张数上限截断（服务端兜底，前端也限 3 张）", () => {
+		const out = normalizeIncomingImages(
+			[
+				"data:image/png;base64,A",
+				"data:image/png;base64,B",
+				"data:image/png;base64,C",
+				"data:image/png;base64,D",
+			],
+			{ maxPerTurn: 3 },
+		);
+		assert.equal(out.images.length, 3);
+	});
+
+	it("非数组不炸", () => {
+		for (const raw of [undefined, null, "nope", {}, 1]) {
+			assert.deepEqual(normalizeIncomingImages(raw), {
+				images: [],
+				dropped: 0,
+			});
+		}
 	});
 });

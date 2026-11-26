@@ -6,9 +6,12 @@ import {
 	type ToolLoopCollector,
 } from '../_agent-loop';
 import {
+	MAX_DATA_URL_CHARS,
 	buildImageNote,
 	buildUserContent,
 	fetchImageAsDataUrl,
+	isDataImageUrl,
+	normalizeIncomingImages,
 	stripImagesFromText,
 } from '../_multimodal';
 import { loadCorpus, siteOrigin, type PostRecord } from '../find/_corpus';
@@ -38,6 +41,16 @@ const MAX_HISTORY_TOKENS = 8_000;
 const MAX_USER_TURN_CHARS = 2_000;
 /** 单条消息最多带几张图（前端也限 3 张，这里是兜底） */
 const MAX_IMAGES_PER_TURN = 3;
+
+/**
+ * 图片进正文的占位文本。
+ *
+ * data URL 有几十万字符，塞进 content 会被 `MAX_USER_TURN_CHARS` 截成无效字符串，
+ * 还会让前端回捞图片的 Markdown 正则跑进 base64 里。完整 data URL 只放
+ * `metadata.images`；正文里这一句是纯图那轮的痕迹 —— 它不含 `![](...)` 语法，
+ * 不会被当成图片 URL。前端 `src/utils/chat-core.ts` 里有同名常量认它。
+ */
+const IMAGE_PLACEHOLDER = '（图片）';
 
 /** 进来的一条历史：文字 + 可选的图片直链（前端 Msg.images） */
 interface ChatTurn {
@@ -146,6 +159,8 @@ export async function onRequest(context: any) {
 	}
 
 	const body = (request?.body ?? {}) as ChatRequestBody;
+	// 被体积闸门挡掉的图：丢图不丢轮次，但要记个数，稍后在流里说一声
+	let droppedImages = 0;
 	const clean: ChatTurn[] = (Array.isArray(body.messages) ? body.messages : [])
 		.filter(
 			(m) =>
@@ -153,13 +168,15 @@ export async function onRequest(context: any) {
 				typeof m?.content === 'string' &&
 				(m.content.trim() || (Array.isArray(m.images) && m.images.length)),
 		)
-		.map((m) => ({
-			role: m.role,
-			content: m.content,
-			images: Array.isArray(m.images)
-				? m.images.filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u.trim()))
-				: [],
-		}));
+		.map((m) => {
+			// data URL 直传之后，图片体积就在字符串里，只能在这一层按长度兜一道
+			// （前端已经把单张闸在 1.5MB，这是给绕过前端的调用方留的）
+			const { images, dropped } = normalizeIncomingImages(m.images, {
+				maxPerTurn: MAX_IMAGES_PER_TURN,
+			});
+			droppedImages += dropped;
+			return { role: m.role, content: m.content, images };
+		});
 	const latestTurn = [...clean].reverse().find((m) => m.role === 'user');
 	if (!latestTurn) {
 		return jsonResponse(400, { error: "'messages' is required" });
@@ -180,6 +197,9 @@ export async function onRequest(context: any) {
 	// 不这么做的话每轮都重新抓图计费，3 张 base64 ≈ 3~5k tokens，多聊几轮就撑爆 MAX_HISTORY_TOKENS。
 	const latestIndex = clean.lastIndexOf(latest);
 	const latestImages = (latest.images ?? []).slice(0, MAX_IMAGES_PER_TURN);
+	const droppedNotice = droppedImages
+		? `${droppedImages} 张图片太大（单张上限 ${Math.round(MAX_DATA_URL_CHARS / 1024 / 1024)}MB），这次没发给模型，只能按文字回答。`
+		: '';
 	const system = buildSystemPrompt(origin, webEnabled);
 
 	// 历史按预算从最新往回保留，单轮超长的输入也截断。
@@ -245,6 +265,9 @@ export async function onRequest(context: any) {
 		};
 
 		const notices: LoopNotice[] = [];
+		if (droppedNotice) {
+			notices.push({ level: 'warn', code: 'image_too_large', message: droppedNotice });
+		}
 		if (!webEnabled) {
 			notices.push({
 				level: 'info',
@@ -257,7 +280,13 @@ export async function onRequest(context: any) {
 		const dataUrls: string[] = [];
 		const failed: string[] = [];
 		if (latestImages.length) {
-			const fetched = await Promise.all(latestImages.map((url) => fetchImageAsDataUrl(url, { signal })));
+			// data URL 已经就绪，别再走 fetch（fetchImageAsDataUrl 只认 http/https，喂它会返回 null）；
+			// 外链那条老路径留着，兼容浏览器缓存里还没换过来的旧会话
+			const fetched = await Promise.all(
+				latestImages.map((url) =>
+					isDataImageUrl(url) ? Promise.resolve(url) : fetchImageAsDataUrl(url, { signal }),
+				),
+			);
 			for (let i = 0; i < fetched.length; i++) {
 				const dataUrl = fetched[i];
 				if (dataUrl) dataUrls.push(dataUrl);
@@ -293,11 +322,10 @@ export async function onRequest(context: any) {
 			return { role: m.role, content: buildUserContent({ text: `${text}${extra}`, images: dataUrls, visionOk }) };
 		});
 
-		// 用户消息先落库：图上已经单独显示，正文末尾追加 Markdown 图片行 + metadata，
-		// 这样别的标签页恢复历史时还能看到图（见 chat-core 的 parseHistoryMessages）
-		const userContent = latestImages.length
-			? [latest.content.trim(), ...latestImages.map((u) => `![图片](${u})`)].filter(Boolean).join('\n')
-			: latest.content;
+		// 用户消息先落库：图片走 metadata.images，正文里只留文字（纯图就写一句占位）。
+		// 不要把 data URL 拼进 content —— 会被 MAX_USER_TURN_CHARS 截成无效串，
+		// 也让前端回捞图片的正则跑进 base64 里（见 IMAGE_PLACEHOLDER 的注释）。
+		const userContent = latestImages.length ? latest.content.trim() || IMAGE_PLACEHOLDER : latest.content;
 		await store
 			?.appendMessage?.({
 				conversationId,

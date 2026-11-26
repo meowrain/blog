@@ -298,14 +298,16 @@ GET /api/og/<slug>?type=playlist|bangumi|monitor|year
 能力与边界：
 
 - **多会话**：会话列表只存在浏览器 `localStorage`（`eo_chat_conversations`，最多 30 条，按更新时间倒序），正文才从 `/history` 拉。**不要**改成服务端列表：`store.listConversations` 是账号级的、没有 userId 维度，取出来等于把这个 EdgeOne 项目下所有访客的会话标题一起列出去。删除走 `POST /history { action: 'delete' }`，服务端真删。
-- **图片输入**：粘贴 / 拖拽 / 文件选择三种入口，收 png / jpeg / webp / gif，单张 ≤5MB、单条 ≤3 张；浏览器先压到最长边 1024、JPEG q0.85（GIF 不重编码，否则只剩第一帧），再 `POST /api/chat-image/upload` 由云函数代传图床。**图床 token 只在服务端**（`cloud-functions/api/chat-image/[[default]].js` 读 `IMAGE_BED_TOKEN`）；后台 `backend/src/admin/public/app.js` 里的硬编码直传只适用于管理员页面，聊天页任何访客都能打开，不能照抄。
-- **消息里只留图片 URL**，agent 收到后自己抓回来转 base64 内联（15s 超时、≤8MB）。只有**最后一轮**带图，更早的轮次换成 `[历史消息中的图片已省略]` —— 否则每轮重新抓图计费，3 张 base64 ≈ 3~5k tokens，多聊几轮就撑爆 `MAX_HISTORY_TOKENS`。
+- **图片输入：浏览器直传 base64，不过图床**。粘贴 / 拖拽 / 文件选择三种入口，收 png / jpeg / webp / gif，单张原图 ≤5MB、单条 ≤3 张；浏览器先压到最长边 1024、JPEG q0.85（GIF 不重编码，否则只剩第一帧），再转成 data URL 塞进 `/assistant` 的请求体 —— 模型收到的本来就是 base64，中间那圈"上传图床 → 服务端再抓回来"纯属多余，而且图床 token 没配时整条路是坏的。**没有上传接口，也没有 `IMAGE_BED_*` 环境变量**。
+- **体积闸门在浏览器**（`src/utils/chat-images.ts`，纯函数、有单测）：压缩在 `createImageBitmap` / `OffscreenCanvas` 不可用时会退化成"原样返回原图"（旧 Safari、微信内置浏览器走这条），5MB 原图 base64 后 6.7MB，必撞平台 6MB 的请求体上限拿 500。所以单张 data URL 卡 1.5MB、整轮合计卡 3MB，超了就按 `COMPRESS_LADDER` 降边长 / 降质量重压（最多三档），还超就拒绝这张并明说原因，不静默发出去。服务端另有同口径的兜底（`agents/_multimodal.ts` 的 `MAX_DATA_URL_CHARS`，也是 1.5MB），只拦绕过前端直接打 `/assistant` 的调用方 —— 两边阈值必须一致，否则会出现「前端放行、服务端悄悄丢掉」。
+- **请求里只有最后一轮带图**：服务端本来就只读最新一轮（`latestImages`），`mirrorForRequest()` 会把历史轮次的 `images` 摘掉 —— 否则第 n 轮就是 n 份 base64，几轮就撞 6MB。历史文字里的图片换成 `[历史消息中的图片已省略]`，避免多轮下来撑爆 `MAX_HISTORY_TOKENS`。
+- **落库只存 `metadata.images`**：data URL 有几十万字符，拼进 `content` 会被 `MAX_USER_TURN_CHARS` 截成无效串，也会让前端回捞图片的正则跑进 base64 里。正文只留文字（纯图那一轮写"（图片）"），回放时 `parseHistoryMessages` 优先读 metadata，两条路都认 data URL 与老会话的图床外链。
 - **图片理解默认可用**：线上跑的就是多模态模型，没有 `VISION_*` 开关要配，代码一律带图发送 → 上游 400/422 且「报错提到 image / content / multimodal」或「根本没给原因（空 body、只有 `upstream_error` 这类壳子）」时，压回纯文本重试一次并发一条 `notice`，同时在这个实例里记住「不支持」。有具体原因的 4xx（上下文超长、参数错、余额不足）和 429/5xx 不降级。换模型 / 换网关之后可跑一次 `node scripts/probe-vision.mjs` 手动确认（不进 CI，会真的打上游）。
 - **网关可换**：`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` 是一组，任何 OpenAI 兼容端点都能接（2026-11-21 起线上用 `https://cpa.acetaffy.mom/v1` + `deepseek/deepseek-v4.1-flash-1017`）。用 `LLM_*` 而不是 `AI_GATEWAY_*` 是因为 EdgeOne Makers 会给 agent 注入后者指向平台内置网关，自定义值会被盖掉；代码先读 `LLM_*`，没配才回落 `AI_GATEWAY_*`。只换 BASE_URL 不换 MODEL 会拿旧模型名打新网关。该模型实测能读普通 PNG/JPEG/GIF，但**尺寸极小的纯色小图会被上游 400**（`probe-vision.mjs` 内置的 16×16 探针正好撞上，报「能读图 + 空回答」即此因）。代码会把无理由的 400 当成视觉不支持、压回纯文本重试，不会整轮报错。
 - **联网**：`web_search` 走腾讯云元宝搜索（TC3 签名，`WSA_SECRET_ID` / `WSA_SECRET_KEY`）。没配这对密钥时 system prompt 会禁用它，首轮前也会发一条 `notice`：「本次未启用联网」。
 - SSE 除 `ai_response` / `tool_call` / `tool_result` / `usage` / `error_message` 外，新增 `notice`（`level` + `code` + `message`），前端渲染成消息区顶部可关闭的细条；未知 type 旧客户端会静默忽略。
 
-环境变量见 `.env.example` 的 `LLM_*` / `WSA_SECRET_*` / `IMAGE_BED_*` 段。
+环境变量见 `.env.example` 的 `LLM_*` / `WSA_SECRET_*` 段（图片输入不需要配置）。
 
 ## 管理后台
 

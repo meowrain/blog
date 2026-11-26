@@ -88,6 +88,15 @@ parseHistoryMessages(raw: unknown): RestoredTurn[]   // 容错 + 从 content 里
 
 ### 4. 图片：客户端先压、服务端代理上传、消息里只留 URL
 
+> **注记（后改）**：这一节描述的是当时的方案 —— 云函数代理上传图床、消息里只留 URL。
+> 后来**改成了浏览器直传 base64**：模型最终收到的永远是 base64（`agents/_multimodal.ts`
+> 的 `fetchImageAsDataUrl`），图床只是当了一次临时中转站；而 `IMAGE_BED_TOKEN` 没配时
+> 线上整条路是 503，访客完全发不出图。现在 `cloud-functions/api/chat-image/` 已删除，
+> 压缩后直接转 data URL 塞进 `/assistant` 请求体，体积闸门落在
+> `src/utils/chat-images.ts`（单张 1.5MB、整轮 3MB，超了降档重压，还超就拒绝）。
+> 落库只留 `metadata.images`，正文不拼 Markdown 图片行。**下面的协议细节只作历史记录，
+> 不要照着实现。**
+
 分三段：
 
 **a) 客户端预处理**（`ChatPanel.svelte`，canvas 不抽纯函数）

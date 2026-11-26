@@ -175,6 +175,61 @@ function toBase64(bytes: Uint8Array): string {
 	return btoa(binary);
 }
 
+/** 前端直传的图片：`data:image/<mime>;base64,<...>` */
+const DATA_IMAGE_RE = /^data:image\/[a-z0-9.+-]+;base64,/i;
+
+/** 这个 src 是不是浏览器直传的 data URL（相对改造前那套图床外链） */
+export function isDataImageUrl(src: unknown): boolean {
+	return typeof src === 'string' && DATA_IMAGE_RE.test(src.trim());
+}
+
+/** 能进上下文的图片地址：图床外链（老会话，浏览器缓存里还没换过来）或 data URL */
+const INCOMING_IMAGE_RE = /^(https?:\/\/|data:image\/[a-z0-9.+-]+;base64,)/i;
+
+/**
+ * 单张 data URL 的字符上限：纯 ASCII，字符数即过网字节数。
+ *
+ * 跟前端 `src/utils/chat-images.ts` 的 `MAX_DATA_URL_BYTES` 保持一致（1.5MB）——
+ * 两边闸门不一样的话会出现「前端放行、服务端悄悄丢掉」，访客只会觉得模型瞎了。
+ */
+export const MAX_DATA_URL_CHARS = 1.5 * 1024 * 1024;
+
+export interface NormalizedImages {
+	/** 真正能发给模型的地址，顺序不变 */
+	images: string[];
+	/** 被体积闸门丢掉的张数（上层据此说一声，别让访客以为模型瞎了） */
+	dropped: number;
+}
+
+/**
+ * 过滤前端传上来的 `images`：只留合法来源，超大的 data URL 直接丢。
+ *
+ * data URL 没法像外链那样「先看 Content-Length 再决定要不要下」，它的体积就在字符串里，
+ * 只能按长度卡。丢图不丢轮次 —— 文字照答，另发一条 notice 说明原因。
+ */
+export function normalizeIncomingImages(
+	raw: unknown,
+	opts: { maxPerTurn?: number; maxDataUrlChars?: number } = {},
+): NormalizedImages {
+	if (!Array.isArray(raw)) return { images: [], dropped: 0 };
+	const maxPerTurn = Math.max(1, Math.floor(opts.maxPerTurn ?? 3));
+	const maxChars = opts.maxDataUrlChars ?? MAX_DATA_URL_CHARS;
+	const images: string[] = [];
+	let dropped = 0;
+	for (const item of raw) {
+		if (typeof item !== 'string') continue;
+		const url = item.trim();
+		if (!INCOMING_IMAGE_RE.test(url)) continue;
+		if (DATA_IMAGE_RE.test(url) && url.length > maxChars) {
+			dropped += 1;
+			continue;
+		}
+		images.push(url);
+		if (images.length >= maxPerTurn) break;
+	}
+	return { images, dropped };
+}
+
 /** 本轮所有历史消息里的图片 URL（用于日志与失败说明，不参与上下文长度） */
 export function collectImageUrls(messages: { images?: string[] }[]): string[] {
 	const out: string[] = [];
