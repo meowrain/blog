@@ -267,6 +267,35 @@ export interface SessionFlags {
 export const MAX_PARALLEL_RUNS = 3;
 
 /**
+ * 桌面端常驻会话栏（`ChatHistory` 的 inline 分支）的宽度，单位 rem。
+ *
+ * 拖拽 / 方向键调整都夹在这个区间里：14rem 以下会话标题几乎全被截断，
+ * 26rem 以上左栏会挤掉对话正文，两头的收益都是负的。
+ */
+export const RAIL_MIN_REM = 14;
+export const RAIL_MAX_REM = 26;
+/** 默认宽度，和改造前写死的 `w-[15.5rem]` 一致 */
+export const RAIL_DEFAULT_REM = 15.5;
+
+/**
+ * 把宽度夹进 `[RAIL_MIN_REM, RAIL_MAX_REM]`。
+ *
+ * 非有限值（NaN / Infinity，pointer 事件里算出来很容易出现）回落到默认值；
+ * 保留两位小数，免得把它写进 localStorage 之后越拖越长一串尾巴。
+ */
+export function clampRailWidth(rem: number): number {
+	if (!Number.isFinite(rem)) return RAIL_DEFAULT_REM;
+	const clamped = Math.min(RAIL_MAX_REM, Math.max(RAIL_MIN_REM, rem));
+	return Math.round(clamped * 100) / 100;
+}
+
+/** 读 localStorage 里存下来的字符串：空的或脏的一律回默认，坏数据不该把侧栏卡住 */
+export function parseRailWidth(raw: string | null | undefined): number {
+	if (!raw) return RAIL_DEFAULT_REM;
+	return clampRailWidth(Number.parseFloat(raw));
+}
+
+/**
  * 列表项：能不能切过去。
  *
  * 只有 `restoring` 才拦 —— 恢复中的会话正文还没落定，切走切回会拿到错位的消息。

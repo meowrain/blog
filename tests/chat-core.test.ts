@@ -2,17 +2,22 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	type ConversationMeta,
+	IMAGE_PLACEHOLDER,
 	MAX_PARALLEL_RUNS,
 	type MirrorTurn,
+	RAIL_DEFAULT_REM,
+	RAIL_MAX_REM,
+	RAIL_MIN_REM,
 	type SessionStatus,
 	canMutate,
 	canSelect,
 	canStartNew,
-	IMAGE_PLACEHOLDER,
+	clampRailWidth,
 	deriveTitle,
 	extractImageUrls,
 	nextStatus,
 	parseHistoryMessages,
+	parseRailWidth,
 	pushMirror,
 	removeConversation,
 	renameConversation,
@@ -580,5 +585,47 @@ describe("pushMirror", () => {
 		m = pushMirror(m, { role: "user", content: "q2" });
 		assert.equal(m[m.length - 1].role, "user");
 		assert.equal(m.filter((t) => t.role === "user").length, 2);
+	});
+});
+
+describe("clampRailWidth", () => {
+	it("区间内原样保留，小数留两位", () => {
+		assert.equal(clampRailWidth(18), 18);
+		assert.equal(clampRailWidth(15.5), 15.5);
+		assert.equal(clampRailWidth(16.123456), 16.12);
+	});
+
+	it("越界夹到两端", () => {
+		assert.equal(clampRailWidth(2), RAIL_MIN_REM);
+		assert.equal(clampRailWidth(-100), RAIL_MIN_REM);
+		assert.equal(clampRailWidth(999), RAIL_MAX_REM);
+	});
+
+	it("NaN / Infinity 回落默认宽度", () => {
+		assert.equal(clampRailWidth(Number.NaN), RAIL_DEFAULT_REM);
+		assert.equal(clampRailWidth(Number.POSITIVE_INFINITY), RAIL_DEFAULT_REM);
+	});
+});
+
+describe("parseRailWidth", () => {
+	it("空值回默认", () => {
+		assert.equal(parseRailWidth(null), RAIL_DEFAULT_REM);
+		assert.equal(parseRailWidth(undefined), RAIL_DEFAULT_REM);
+		assert.equal(parseRailWidth(""), RAIL_DEFAULT_REM);
+	});
+
+	it("存下来的数字读得回来", () => {
+		assert.equal(parseRailWidth("20"), 20);
+		assert.equal(parseRailWidth("14.5"), 14.5);
+	});
+
+	it("脏数据回默认而不是把侧栏卡住", () => {
+		assert.equal(parseRailWidth("abc"), RAIL_DEFAULT_REM);
+		assert.equal(parseRailWidth("{}"), RAIL_DEFAULT_REM);
+	});
+
+	it("存量越界值按区间收拢", () => {
+		assert.equal(parseRailWidth("3"), RAIL_MIN_REM);
+		assert.equal(parseRailWidth("80"), RAIL_MAX_REM);
 	});
 });
