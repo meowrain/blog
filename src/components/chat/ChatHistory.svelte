@@ -37,6 +37,10 @@ interface Props {
 	/** 清空服务端消息，但保留这条会话 */
 	clear: (id: string) => void;
 	remove: (id: string) => void;
+	/** 导出这条会话的 Markdown（按会话，所以放在这一条的操作里） */
+	exportMarkdown: (id: string) => void;
+	/** 用这条会话的信息生成一张分享图 */
+	shareCard: (id: string) => void;
 	close: () => void;
 }
 
@@ -51,6 +55,8 @@ let {
 	rename,
 	clear,
 	remove,
+	exportMarkdown,
+	shareCard,
 	close,
 }: Props = $props();
 
@@ -182,6 +188,13 @@ let editingText = $state("");
 let confirming = $state<{ id: string; action: "clear" | "delete" } | null>(
 	null,
 );
+/**
+ * 正在展开「分享 / 导出」的会话 id。
+ *
+ * 和清空 / 删除共用同一套行内面板：这里不直接下载，而是先露出一句隐私提示
+ * （会话里可能有人名、地址、内部链接），点第二步才真的导出。
+ */
+let sharing = $state<{ id: string } | null>(null);
 let editEl = $state<HTMLInputElement | null>(null);
 
 /** 二次确认条上要执行的东西 */
@@ -248,6 +261,7 @@ function beginRename(id: string, title: string) {
 	editingId = id;
 	editingText = title;
 	confirming = null;
+	sharing = null;
 	void Promise.resolve().then(() => editEl?.select());
 }
 
@@ -269,9 +283,28 @@ function pick(id: string) {
 	select(id);
 }
 
+/**
+ * 展开 / 收起这条会话的分享面板。
+ *
+ * 不拦 `canMutate`：导出是**只读**的，正在回答的那条也该允许导出
+ * （按已经收到的内容导，见 ChatPanel 的 exportTurnsOf）。
+ */
+function askShare(id: string) {
+	if (editingId) return;
+	confirming = null;
+	sharing = sharing?.id === id ? null : { id };
+}
+
+function runShare(id: string, action: "markdown" | "card") {
+	sharing = null;
+	if (action === "markdown") exportMarkdown(id);
+	else shareCard(id);
+}
+
 /** 同一个按钮再点一次就收起确认条；换动作也要重新确认 */
 function askConfirm(id: string, action: "clear" | "delete") {
 	if (!mutableView(id)) return;
+	sharing = null;
 	confirming =
 		confirming?.id === id && confirming.action === action
 			? null
@@ -291,6 +324,7 @@ function onKeydown(e: KeyboardEvent) {
 		e.stopPropagation();
 		if (editingId) cancelRename();
 		else if (confirming) confirming = null;
+		else if (sharing) sharing = null;
 		else close();
 	}
 }
@@ -392,6 +426,15 @@ function onKeydown(e: KeyboardEvent) {
 						<div class="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition focus-within:opacity-100 group-hover:opacity-100">
 							<button
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-[var(--primary)] dark:text-white/40"
+								title="分享 / 导出这条会话（可能含个人信息）"
+								aria-label="分享或导出会话"
+								aria-expanded={sharing?.id === c.id}
+								onclick={() => askShare(c.id)}
+							>
+								<Icon icon="material-symbols:download-rounded" class="text-[0.9rem]" />
+							</button>
+							<button
+								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-[var(--primary)] dark:text-white/40"
 								title="重命名"
 								aria-label="重命名会话"
 								disabled={!mutableView(c.id)}
@@ -420,6 +463,35 @@ function onKeydown(e: KeyboardEvent) {
 						</div>
 					{/if}
 				</div>
+
+				{#if sharing?.id === c.id}
+					<!-- 按会话的分享 / 导出。先露隐私提示再给按钮：会话里可能有人名、
+					     住址、内部链接，导出去就是一份可以随便转发的文件 -->
+					<div class="chat-share-panel mx-1 mb-1 mt-1 rounded-xl px-2.5 py-2">
+						<p class="text-[0.68rem] leading-snug text-black/55 dark:text-white/60">
+							会话可能含个人信息，导出的文件由你自己保管。会话只在这台设备的浏览器里，
+							<span class="text-black/45 dark:text-white/45">没有可分享的链接</span>。
+						</p>
+						<div class="mt-1.5 flex items-center gap-1.5 text-[0.68rem]">
+							<button
+								class="flex flex-1 items-center justify-center gap-1 rounded-full bg-[var(--primary)] px-2 py-1 font-medium text-white transition hover:opacity-90 dark:text-black/70"
+								title="下载成 .md 文件（图片不导出；可能含个人信息）"
+								onclick={() => runShare(c.id, "markdown")}
+							>
+								<Icon icon="material-symbols:file-save-outline-rounded" class="text-[0.85rem]" />
+								导出 Markdown
+							</button>
+							<button
+								class="flex flex-1 items-center justify-center gap-1 rounded-full bg-black/[0.08] px-2 py-1 font-medium text-black/70 transition hover:bg-black/[0.14] dark:bg-white/[0.12] dark:text-white/75 dark:hover:bg-white/[0.18]"
+								title="用会话标题生成一张分享卡片图（卡片上只有标题、工具与日期）"
+								onclick={() => runShare(c.id, "card")}
+							>
+								<Icon icon="material-symbols:image-outline-rounded" class="text-[0.85rem]" />
+								生成分享图
+							</button>
+						</div>
+					</div>
+				{/if}
 
 				{#if confirming?.id === c.id}
 					<div
@@ -585,6 +657,13 @@ function onKeydown(e: KeyboardEvent) {
 	.chat-rail-handle:focus-visible {
 		outline: 2px solid color-mix(in oklch, var(--primary) 55%, transparent);
 		outline-offset: -2px;
+	}
+
+	/* 分享面板的底色：`bg-[var(--primary)]/[0.07]` 在 Tailwind 里对这种 CSS 变量
+	   算不出透明度，落成透明 —— 用 color-mix 显式调一档主题色。 */
+	.chat-share-panel {
+		background: color-mix(in oklch, var(--primary) 8%, transparent);
+		box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--primary) 18%, transparent);
 	}
 
 	.chat-history-spin {

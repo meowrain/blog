@@ -20,6 +20,18 @@ import {
 	upsertConversation,
 } from "@utils/chat-core";
 import {
+	CHAT_TOOL_LABELS,
+	UNTITLED_CONVERSATION,
+	buildExportFileName,
+	buildMarkdown,
+	buildShareCardUrl,
+	collectToolTags,
+	dateStamp,
+	firstQuestionSentence,
+	hasExportableContent,
+	toExportTurns,
+} from "@utils/chat-export";
+import {
 	COMPRESS_LADDER,
 	type CompressStep,
 	MAX_IMAGES_PER_TURN,
@@ -86,12 +98,18 @@ import { strayRadioCard, toolRadioCard } from "./radio-card";
  */
 
 /**
- * 用量展示的配置从页面传进来（`src/config.ts` 的 `chatConfig`）。
+ * 页面传进来的配置。两处 props 合成一次 `$props()` 调用（Svelte 5 每个组件只认一次）。
  *
- * 不在组件里 import config：ChatPanel 是 client:only 的独立 chunk，把整份站点配置
- * 塞进去只为读一个开关不值当；传 props 也让它能脱离站点单独渲染。
+ * - `usage`：`src/config.ts` 的 `chatConfig.usage`。不在组件里 import config：
+ *   ChatPanel 是 client:only 的独立 chunk，把整份站点配置塞进去只为读一个开关不值当；
+ *   传 props 也让它能脱离站点单独渲染。
+ * - `ogImageBase`：分享图所在域名（云函数部署的 Pages 域名）。同样由 chat.astro
+ *   构建期传进来，和 Layout/DataShareCard 传 data-attribute 的既有做法一致。
  */
-let { usage: usageCfg }: { usage?: ChatConfig["usage"] } = $props();
+let {
+	usage: usageCfg,
+	ogImageBase = "",
+}: { usage?: ChatConfig["usage"]; ogImageBase?: string } = $props();
 
 /** 会话累计 / 单轮两档；见 src/types/config.ts 的 ChatConfig */
 let usageScope = $derived(usageCfg?.scope ?? "session");
@@ -116,13 +134,13 @@ const listKey = "eo_chat_conversations";
 
 const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
-/** 工具名 → 界面上说人话的标签 */
-const TOOL_LABELS: Record<string, string> = {
-	web_search: "联网搜索",
-	search: "站内找文章",
-	radio_tracks: "找歌",
-	radio_play: "生成电台",
-};
+/**
+ * 工具名 → 界面上说人话的标签。
+ *
+ * 导出文本也用同一份（`@utils/chat-export` 的 CHAT_TOOL_LABELS）：界面写「联网搜索」、
+ * 导出的 .md 里冒出 `web_search` 会很怪。
+ */
+const TOOL_LABELS: Record<string, string> = CHAT_TOOL_LABELS;
 
 const TOOL_RUNNING_TEXT: Record<string, string> = {
 	web_search: "正在联网搜索…",
@@ -739,6 +757,121 @@ async function removeCurrent(id: string) {
  */
 function dropSession(id: string) {
 	if (sessionStore.drop(id)) void stopServerRun(id);
+}
+
+// ── 分享 / 导出 ───────────────────────────────────────────────────────
+//
+// 两者的取舍写在这里，免得下次有人问「为什么分享图不是问答卡」：
+// `/api/og` 的 `type` 只认 playlist / bangumi / monitor / year（cloud-functions/api/og
+// 的 CARD_TYPES + 那段校验），传别的直接 400。所以分享图走现有**文章卡**形态
+// （方案 A，不动云函数）；专属问答卡要改 cloud-functions/，而那个文件里每个路由
+// 都各自内嵌一份字体与 wasm，加卡型得连冷启动和体积一起实测，风险不值当。
+//
+// 会话本身没有可访问的地址：索引只在浏览器 localStorage（见 utils/chat-core.ts
+// 顶部注释），所以「给个链接点开就是这段对话」做不到，只能导文件 + 一张图。
+
+/**
+ * 拿一条会话的消息 → 导出用的轮次。
+ *
+ * 内存里没有正文（这条还没点开过 / 被回收了）就先去 `/history` 拉一次：
+ * 从抽屉里导一条几天前的会话是很正常的用法，不该要求用户先点开它。
+ * 正在回答的那条**不拉**，按已经收到的内容导（拉也拉不到正在流的部分）。
+ */
+async function exportTurnsOf(
+	id: string,
+): Promise<ReturnType<typeof toExportTurns>> {
+	const runtime = sessionStore.get(id);
+	if (runtime.msgs.length || runtime.status === "streaming")
+		return toExportTurns(runtime.msgs);
+	try {
+		const resp = await fetch("/history", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"makers-conversation-id": id,
+			},
+			body: JSON.stringify({ conversation_id: id, limit: 50 }),
+		});
+		if (!resp.ok) return [];
+		const data = await resp.json();
+		return toExportTurns(parseHistoryMessages(data?.messages, 50));
+	} catch {
+		return [];
+	}
+}
+
+/** 索引里的原始标题（可能还是占位的「新对话」，也可能为空） */
+function rawTitleOf(id: string): string {
+	return (conversations.find((c) => c.id === id)?.title ?? "").trim();
+}
+
+function titleOf(id: string): string {
+	return rawTitleOf(id) || UNTITLED_CONVERSATION;
+}
+
+/**
+ * 导出成 `.md`。
+ *
+ * Blob + `<a download>`：不装 file-saver，也不走后端（会话本来就在浏览器里）。
+ * objectURL 要 revoke，但**不能立刻**：Safari 还没来得及把 blob 读成文件就失效，
+ * 存下来是个空文件，所以给它 10 秒。
+ */
+async function exportMarkdown(id: string) {
+	const turns = await exportTurnsOf(id);
+	if (!hasExportableContent(turns)) {
+		pushNotice("info", "这条会话还没有可导出的内容。");
+		return;
+	}
+	const now = new Date();
+	const text = buildMarkdown(turns, {
+		title: titleOf(id),
+		exportedAt: now,
+		origin: window.location.origin,
+		sourcePath: "/chat/",
+	});
+	const fileName = buildExportFileName(titleOf(id), now);
+	const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+	const url = URL.createObjectURL(blob);
+	try {
+		const link = document.createElement("a");
+		link.href = url;
+		link.download = fileName;
+		link.rel = "noopener";
+		document.body.appendChild(link);
+		link.click();
+		link.remove();
+	} finally {
+		// 立刻 revoke 会让 Safari 拿到一个空文件，给它一点时间把流读完
+		setTimeout(() => URL.revokeObjectURL(url), 10_000);
+	}
+	pushNotice(
+		"info",
+		`已导出 ${fileName}（图片不导出；文件含个人信息，请自行保管）。`,
+	);
+}
+
+/**
+ * 生成分享图：直接开新标签页，不 fetch 再转 blob。
+ *
+ * 云函数回 `Cache-Control: public, max-age=86400`，让浏览器自己缓存那张图更省事；
+ * 卡片上只有标题、工具标签、日期，不带会话 id，也不带精确到秒的时间。
+ */
+async function shareCard(id: string) {
+	const turns = await exportTurnsOf(id);
+	// 标题还是占位的「新对话」时用第一问兜底：一张写着「新对话」的卡没有信息量
+	const raw = rawTitleOf(id);
+	const useTitle =
+		raw && raw !== "新对话"
+			? raw
+			: firstQuestionSentence(turns) || raw || UNTITLED_CONVERSATION;
+	const url = buildShareCardUrl(ogImageBase, {
+		title: useTitle,
+		tags: collectToolTags(turns),
+		date: dateStamp(new Date()),
+	});
+	const opened = window.open(url, "_blank", "noopener");
+	if (!opened) pushNotice("warn", "浏览器拦下了新窗口，允许弹窗后再试一次。");
+	else pushNotice("info", "分享图已在新标签页打开（卡片内容只有标题与标签）。");
 }
 
 function prettyArgs(args: string): string {
@@ -1748,6 +1881,8 @@ $effect(() => {
 		rename={renameCurrent}
 		clear={clearCurrent}
 		remove={removeCurrent}
+		exportMarkdown={(id) => void exportMarkdown(id)}
+		shareCard={(id) => void shareCard(id)}
 		close={() => (historyOpen = false)}
 	/>
 
@@ -2242,6 +2377,8 @@ $effect(() => {
 			rename={renameCurrent}
 			clear={clearCurrent}
 			remove={removeCurrent}
+			exportMarkdown={(id) => void exportMarkdown(id)}
+			shareCard={(id) => void shareCard(id)}
 			close={() => (historyOpen = false)}
 		/>
 	</div>
