@@ -13,16 +13,23 @@ import {
 	canSelect,
 	canStartNew,
 	clampRailWidth,
+	countUsersBefore,
 	deriveTitle,
 	extractImageUrls,
+	isLastRoundAnswer,
+	isLastUserTurn,
+	lastUserIndex,
 	nextStatus,
 	parseHistoryMessages,
 	parseRailWidth,
+	planEdit,
+	planRegenerate,
 	pushMirror,
 	removeConversation,
 	renameConversation,
 	stripImageMarkdown,
 	touchConversation,
+	truncateBefore,
 	upsertConversation,
 } from "../src/utils/chat-core.ts";
 
@@ -627,5 +634,250 @@ describe("parseRailWidth", () => {
 	it("存量越界值按区间收拢", () => {
 		assert.equal(parseRailWidth("3"), RAIL_MIN_REM);
 		assert.equal(parseRailWidth("80"), RAIL_MAX_REM);
+	});
+});
+
+// ── 重答 / 编辑重发：截断计划 ──────────────────────────────────────────
+
+/** 造一条 user 气泡（msgs 里的形状） */
+function u(
+	content: string,
+	images?: string[],
+): { role: "user"; content: string; images?: string[] } {
+	return images ? { role: "user", content, images } : { role: "user", content };
+}
+
+/** 造一条 assistant 气泡（msgs 里的形状，正文在 parts 里，这里只关心 role） */
+function a(): { role: "assistant" } {
+	return { role: "assistant" };
+}
+
+describe("truncateBefore", () => {
+	it("按下标截断，保留前 N 条", () => {
+		assert.deepEqual(truncateBefore([1, 2, 3, 4], 2), [1, 2]);
+	});
+
+	it("不越界：负数当 0，超过长度当整段", () => {
+		assert.deepEqual(truncateBefore([1, 2, 3], -5), []);
+		assert.deepEqual(truncateBefore([1, 2, 3], 99), [1, 2, 3]);
+	});
+
+	it("NaN / Infinity 不炸", () => {
+		assert.deepEqual(truncateBefore([1, 2, 3], Number.NaN), []);
+		assert.deepEqual(
+			truncateBefore([1, 2, 3], Number.POSITIVE_INFINITY),
+			[1, 2, 3],
+		);
+	});
+
+	it("返回新数组，不改原数组", () => {
+		const src = [1, 2, 3];
+		const out = truncateBefore(src, 1);
+		out.push(9);
+		assert.deepEqual(src, [1, 2, 3]);
+	});
+});
+
+describe("lastUserIndex / countUsersBefore", () => {
+	it("找到最后一个 user 轮", () => {
+		assert.equal(lastUserIndex([u("q1"), a(), u("q2"), a()]), 2);
+	});
+
+	it("没有 user 返回 -1", () => {
+		assert.equal(lastUserIndex([a(), a()]), -1);
+		assert.equal(lastUserIndex([]), -1);
+	});
+
+	it("数出下标之前有几个 user 轮", () => {
+		const msgs = [u("q1"), a(), u("q2"), a()];
+		assert.equal(countUsersBefore(msgs, 0), 0);
+		assert.equal(countUsersBefore(msgs, 2), 1);
+		assert.equal(countUsersBefore(msgs, 4), 2);
+	});
+
+	it("下标越界按边界算", () => {
+		const msgs = [u("q1"), a()];
+		assert.equal(countUsersBefore(msgs, -3), 0);
+		assert.equal(countUsersBefore(msgs, 99), 1);
+	});
+});
+
+describe("planRegenerate", () => {
+	it("截掉最后一条 assistant，保留那条 user 原样重发", () => {
+		const msgs = [u("q1"), a(), u("q2"), a()];
+		const mirror: MirrorTurn[] = [
+			{ role: "user", content: "q1" },
+			{ role: "assistant", content: "a1" },
+			{ role: "user", content: "q2" },
+			{ role: "assistant", content: "a2" },
+		];
+		const plan = planRegenerate(msgs, mirror);
+		assert.ok(plan);
+		assert.equal(plan.msgCut, 2);
+		assert.equal(plan.mirrorCut, 2);
+		assert.equal(plan.question, "q2");
+		// 两份状态同步截断后，长度一致、末尾都是那轮 user
+		assert.equal(truncateBefore(msgs, plan.msgCut).length, 2);
+		assert.equal(truncateBefore(mirror, plan.mirrorCut).length, 2);
+	});
+
+	it("带上原图的 data URL，重发不丢图", () => {
+		const msgs = [u("（图片）", ["data:image/jpeg;base64,AAA"]), a()];
+		const mirror: MirrorTurn[] = [
+			{
+				role: "user",
+				content: "（图片）",
+				images: ["data:image/jpeg;base64,AAA"],
+			},
+			{ role: "assistant", content: "a" },
+		];
+		const plan = planRegenerate(msgs, mirror);
+		assert.ok(plan);
+		assert.deepEqual(plan.images, ["data:image/jpeg;base64,AAA"]);
+	});
+
+	it("末尾没有 assistant 时不炸：等价于原样再发一次", () => {
+		const msgs = [u("q1"), a(), u("q2")];
+		const mirror: MirrorTurn[] = [
+			{ role: "user", content: "q1" },
+			{ role: "assistant", content: "a1" },
+			{ role: "user", content: "q2" },
+		];
+		const plan = planRegenerate(msgs, mirror);
+		assert.ok(plan);
+		assert.equal(plan.msgCut, 2);
+		assert.equal(plan.mirrorCut, 2);
+		assert.equal(plan.question, "q2");
+	});
+
+	it("只有一条 user 时不越界：截到空，再整条重发", () => {
+		const msgs = [u("q1"), a()];
+		const mirror: MirrorTurn[] = [
+			{ role: "user", content: "q1" },
+			{ role: "assistant", content: "a1" },
+		];
+		const plan = planRegenerate(msgs, mirror);
+		assert.ok(plan);
+		assert.equal(plan.msgCut, 0);
+		assert.equal(plan.mirrorCut, 0);
+		assert.deepEqual(truncateBefore(msgs, plan.msgCut), []);
+		assert.deepEqual(truncateBefore(mirror, plan.mirrorCut), []);
+	});
+
+	it("空会话 / 只有 assistant 返回 null", () => {
+		assert.equal(planRegenerate([], []), null);
+		assert.equal(planRegenerate([a()], []), null);
+	});
+
+	it("mirror 少一条 assistant（只出卡片那轮没落库）也按 user 轮对齐", () => {
+		// msgs 里的 a() 是只出卡片那轮：有气泡、mirror 里没有
+		const msgs = [u("q1"), a(), u("q2"), a()];
+		const mirror: MirrorTurn[] = [
+			{ role: "user", content: "q1" },
+			{ role: "user", content: "q2" },
+			{ role: "assistant", content: "a2" },
+		];
+		const plan = planRegenerate(msgs, mirror);
+		assert.ok(plan);
+		assert.equal(plan.msgCut, 2);
+		// 第 2 个 user 轮在 mirror 的下标 1
+		assert.equal(plan.mirrorCut, 1);
+	});
+
+	it("mirror 已被清空（失败那轮）时截断位置不越界", () => {
+		const msgs = [u("q1"), a(), u("q2"), a()];
+		const plan = planRegenerate(msgs, []);
+		assert.ok(plan);
+		assert.equal(plan.mirrorCut, 0);
+		assert.deepEqual(truncateBefore([], plan.mirrorCut), []);
+	});
+
+	it("连跑三次重答，每次都只留一条 user（不串台、不累积）", () => {
+		let msgs: ReturnType<typeof u | typeof a>[] = [u("q1"), a()];
+		let mirror: MirrorTurn[] = [
+			{ role: "user", content: "q1" },
+			{ role: "assistant", content: "a1" },
+		];
+		for (const answer of ["a1", "a2", "a3"]) {
+			const plan = planRegenerate(msgs, mirror);
+			assert.ok(plan);
+			msgs = [...truncateBefore(msgs, plan.msgCut), u(plan.question), a()];
+			mirror = [
+				...truncateBefore(mirror, plan.mirrorCut),
+				{ role: "user", content: plan.question },
+				{ role: "assistant", content: answer },
+			];
+		}
+		assert.equal(mirror.filter((m) => m.role === "user").length, 1);
+		assert.equal(mirror.length, 2);
+		assert.equal(msgs.length, 2);
+	});
+});
+
+describe("planEdit", () => {
+	it("截到被编辑那条 user 之前，正文与图片一并交回", () => {
+		const msgs = [u("q1"), a(), u("q2"), a(), u("q3"), a()];
+		const mirror: MirrorTurn[] = [
+			{ role: "user", content: "q1" },
+			{ role: "assistant", content: "a1" },
+			{ role: "user", content: "q2" },
+			{ role: "assistant", content: "a2" },
+			{ role: "user", content: "q3" },
+			{ role: "assistant", content: "a3" },
+		];
+		const plan = planEdit(msgs, mirror, 4);
+		assert.ok(plan);
+		assert.equal(plan.msgCut, 4);
+		assert.equal(plan.mirrorCut, 4);
+		assert.equal(plan.question, "q3");
+	});
+
+	it("改中间那轮照样能算截断（入口由 isLastUserTurn 收窄，不在这里判）", () => {
+		const msgs = [u("q1"), a(), u("q2"), a(), u("q3"), a()];
+		const plan = planEdit(msgs, [], 2);
+		assert.ok(plan);
+		assert.equal(plan.msgCut, 2);
+		assert.equal(plan.question, "q2");
+		// 但界面上这条不给入口
+		assert.equal(isLastUserTurn(msgs, 2), false);
+	});
+
+	it("指向 assistant / 越界 / 空会话都返回 null", () => {
+		const msgs = [u("q1"), a()];
+		assert.equal(planEdit(msgs, [], 1), null);
+		assert.equal(planEdit(msgs, [], 9), null);
+		assert.equal(planEdit([], [], 0), null);
+	});
+
+	it("编辑第 2 轮后第 3 轮整段消失", () => {
+		const msgs = [u("q1"), a(), u("q2"), a(), u("q3"), a()];
+		const mirror: MirrorTurn[] = [];
+		const plan = planEdit(msgs, mirror, 2);
+		assert.ok(plan);
+		assert.equal(truncateBefore(msgs, plan.msgCut).length, 2);
+		assert.deepEqual(
+			truncateBefore(msgs, plan.msgCut).map((m) => m.role),
+			["user", "assistant"],
+		);
+	});
+});
+
+describe("isLastRoundAnswer / isLastUserTurn", () => {
+	it("只有最后一轮 assistant 算「可重答」", () => {
+		const msgs = [u("q1"), a(), u("q2"), a()];
+		assert.equal(isLastRoundAnswer(msgs, 3), true);
+		assert.equal(isLastRoundAnswer(msgs, 1), false);
+		assert.equal(isLastRoundAnswer(msgs, 0), false);
+	});
+
+	it("末尾停在 user（失败那轮）时没有可重答的 assistant", () => {
+		assert.equal(isLastRoundAnswer([u("q1"), a(), u("q2")], 1), false);
+	});
+
+	it("只有最后一条 user 可编辑", () => {
+		const msgs = [u("q1"), a(), u("q2"), a()];
+		assert.equal(isLastUserTurn(msgs, 2), true);
+		assert.equal(isLastUserTurn(msgs, 0), false);
+		assert.equal(isLastUserTurn(msgs, 3), false);
 	});
 });

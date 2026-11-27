@@ -363,3 +363,187 @@ export function pushMirror(
 ): MirrorTurn[] {
 	return [...mirror, turn];
 }
+
+// ── 重答 / 编辑重发：截断计划 ────────────────────────────────────────────
+//
+// 对话里允许「丢掉最后一轮重跑」。真正的截断必须**同时**落到两份状态上：
+// `msgs`（气泡）与 `mirror`（回灌给 /assistant 的历史）。只截一份的后果是
+// 一半重答：界面上没了，模型还看得见旧回答。
+//
+// 两份状态的**下标并不同源** —— assistant 一个字都没说（只出卡片）时 `msgs` 有这条、
+// `mirror` 没有。所以绝不按下标对齐，而是各按「第几个 user 轮」算，
+// 这也是这些函数都收两个数组的原因。
+
+/** 一条消息的最小形状：截断只关心它属于谁 */
+export interface TurnLike {
+	role: "user" | "assistant";
+}
+
+/** user 轮：重发时要原样带上正文与图片 */
+export interface UserTurnLike extends TurnLike {
+	role: "user";
+	content?: string;
+	images?: string[];
+}
+
+/**
+ * 一次截断要动的位置。
+ *
+ * `msgCut` / `mirrorCut` 都是「保留前 N 条」，直接喂给 `slice(0, N)`；
+ * `question` / `images` 是被截掉的那条 user 轮本身，重答原样重发，编辑重发则换正文。
+ */
+export interface TruncatePlan {
+	msgCut: number;
+	mirrorCut: number;
+	question: string;
+	images: string[];
+}
+
+/** 最后一个 user 轮的下标；没有 user 返回 -1 */
+export function lastUserIndex(list: readonly TurnLike[]): number {
+	for (let i = list.length - 1; i >= 0; i--) {
+		if (list[i]?.role === "user") return i;
+	}
+	return -1;
+}
+
+/**
+ * `list` 里 `[0, index)` 之间有多少个 user 轮。
+ *
+ * 这就是「同一个位置在另一份状态里的下标」：两者都按 user 轮数对齐，
+ * 中间的 assistant 有没有落进 mirror 都不影响。
+ */
+export function countUsersBefore(
+	list: readonly TurnLike[],
+	index: number,
+): number {
+	const end = Math.min(Math.max(index, 0), list.length);
+	let n = 0;
+	for (let i = 0; i < end; i++) {
+		if (list[i]?.role === "user") n++;
+	}
+	return n;
+}
+
+/**
+ * 截到 `cut` 之前（不含 `cut`），返回**新数组**。
+ *
+ * 越界的 `cut` 自动夹紧：负数当 0、超过长度当整段保留。调用方不必先校验，
+ * 「截不动」永远退化成一个安全的空操作，而不是把整段历史截没。
+ */
+export function truncateBefore<T>(list: readonly T[], cut: number): T[] {
+	// NaN 单独兜：它跟谁比都是 false，直接当 0（不截）；Infinity 走下面的 min 自然收成整段
+	const n = Number.isNaN(cut) ? 0 : Math.floor(cut);
+	return list.slice(0, Math.min(Math.max(n, 0), list.length));
+}
+
+function userTurnAt(
+	list: readonly TurnLike[],
+	index: number,
+): UserTurnLike | null {
+	const item = list[index];
+	if (!item || item.role !== "user") return null;
+	const u = item as UserTurnLike;
+	return {
+		role: "user",
+		content: typeof u.content === "string" ? u.content : "",
+		images: Array.isArray(u.images) ? u.images : [],
+	};
+}
+
+/**
+ * 把「msgs 的下标」翻译成「mirror 的截断位置」。
+ *
+ * 两份状态的下标不同源（见本节开头），唯一可靠的对齐物是「第几个 user 轮」：
+ * 数出 msgs 里 `msgIndex` 之前有几个 user 轮，再去 mirror 里找那第几个 user 轮的位置。
+ *
+ * 找不到就**整段保留**：说明 mirror 里根本没有那一轮（失败那轮会把 mirror 清空），
+ * 没有可截的东西，此时「不截」才是安全的默认。
+ */
+function mirrorCutFor(
+	msgs: readonly TurnLike[],
+	mirror: readonly MirrorTurn[],
+	msgIndex: number,
+): number {
+	// 要丢掉的是「第 target 个 user 轮」及其之后的一切（target 从 1 数起）
+	const target = countUsersBefore(msgs, msgIndex) + 1;
+	let seen = 0;
+	for (let i = 0; i < mirror.length; i++) {
+		if (mirror[i]?.role !== "user") continue;
+		seen++;
+		if (seen === target) return i;
+	}
+	return mirror.length;
+}
+
+/**
+ * 「重答」要截到哪：最后一个 user 轮之前，连它自己一起重发。
+ *
+ * 不要求末尾一定有 assistant —— 上一轮失败时最后一条就是 user，
+ * 这时候「重答」等价于「原样再发一次」，仍然是个合法操作，不该炸。
+ * 一条 user 都没有（空会话）才返回 null。
+ */
+export function planRegenerate(
+	msgs: readonly TurnLike[],
+	mirror: readonly MirrorTurn[],
+): TruncatePlan | null {
+	const userIndex = lastUserIndex(msgs);
+	if (userIndex < 0) return null;
+	const user = userTurnAt(msgs, userIndex);
+	if (!user) return null;
+	return {
+		msgCut: userIndex,
+		mirrorCut: mirrorCutFor(msgs, mirror, userIndex),
+		question: user.content ?? "",
+		images: user.images ?? [],
+	};
+}
+
+/**
+ * 「编辑重发」要截到哪：被编辑的那条 user 之前（它自己也不留，由 post 重新推）。
+ *
+ * 函数本身对任意 user 下标都成立 —— 截断语义就是「这一轮及之后全丢」，
+ * 单测直接钉的就是这件事。「只准改最后一轮」是**界面上的取舍**，
+ * 由 `isLastUserTurn` 把入口收窄，不写进这里：把两者混在一起的函数没法表达
+ * 「改中间那轮会发生什么」，也就没法测。
+ *
+ * 下标越界 / 指向 assistant → null。
+ */
+export function planEdit(
+	msgs: readonly TurnLike[],
+	mirror: readonly MirrorTurn[],
+	msgIndex: number,
+): TruncatePlan | null {
+	const user = userTurnAt(msgs, msgIndex);
+	if (!user) return null;
+	return {
+		msgCut: msgIndex,
+		mirrorCut: mirrorCutFor(msgs, mirror, msgIndex),
+		question: user.content ?? "",
+		images: user.images ?? [],
+	};
+}
+
+/**
+ * 这条 assistant 是不是「最后一轮的回答」—— 只有它才给重答入口。
+ *
+ * 中间轮次不给：截断中间会把之后的对话整段丢掉，用户按下去多半不是这个意思。
+ */
+export function isLastRoundAnswer(
+	msgs: readonly TurnLike[],
+	msgIndex: number,
+): boolean {
+	if (msgs[msgIndex]?.role !== "assistant") return false;
+	const userIndex = lastUserIndex(msgs);
+	if (userIndex < 0) return false;
+	// 最后一个 user 之后必须还有 assistant，且下标就是这一条
+	return msgIndex > userIndex && msgIndex === msgs.length - 1;
+}
+
+/** 这条 user 是不是最后一条（编辑重发只对它开放） */
+export function isLastUserTurn(
+	msgs: readonly TurnLike[],
+	msgIndex: number,
+): boolean {
+	return msgs[msgIndex]?.role === "user" && msgIndex === lastUserIndex(msgs);
+}

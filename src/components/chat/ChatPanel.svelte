@@ -10,10 +10,13 @@ import {
 	deriveTitle,
 	nextStatus,
 	parseHistoryMessages,
+	planEdit,
+	planRegenerate,
 	pushMirror,
 	removeConversation,
 	renameConversation,
 	touchConversation,
+	truncateBefore,
 	upsertConversation,
 } from "@utils/chat-core";
 import {
@@ -37,6 +40,7 @@ import type { ChatConfig } from "../../types/config";
 import ChatHistory from "./ChatHistory.svelte";
 import ChatOrb from "./ChatOrb.svelte";
 import ChatPostCards from "./ChatPostCards.svelte";
+import MessageActions from "./MessageActions.svelte";
 import RadioCard from "./RadioCard.svelte";
 import * as sessionStore from "./chat-session.svelte";
 import { MAX_PARALLEL_RUNS } from "./chat-session.svelte";
@@ -237,6 +241,13 @@ let historyOpen = $state(
 let attachments = $state<Attachment[]>([]);
 let processing = $state(false);
 let dragging = $state(false);
+/**
+ * 正在编辑的 user 消息。带上 `sessionId`：切走再切回来不该还停在那条上，
+ * 索引也只在同一条会话里才有意义。
+ */
+let editing = $state<{ sessionId: string; index: number } | null>(null);
+/** 编辑框里的草稿（全局一份，和输入区同理：一次只编辑一条） */
+let editDraft = $state("");
 
 /**
  * 当前会话的运行时（只读视图）。
@@ -955,6 +966,219 @@ function follow(sessionId: string, force = false) {
 	void scrollToBottom(force);
 }
 
+// ── 重答 / 编辑重发 ─────────────────────────────────────────────────
+//
+// 这两个动作都是「丢掉最后一轮，用同一轮 user 再跑一次」，区别只在正文换不换。
+// 要改的有三处，漏一处就是验收里那条「刷新出两条」：
+//   1. 本地 `msgs`（气泡）
+//   2. 本地 `mirror`（回灌给 /assistant 的历史；服务端只用这个拼 prompt）
+//   3. 服务端 store（`/history` 回放读的是它，截不干净刷新就是重复回答）
+// 1、2 的截断位置由纯函数算（见 chat-core 的 planRegenerate / planEdit），
+// 三处都在下面这一个函数里落，别再各自散开写。
+
+/**
+ * 正在跑「截断 + 重发」的那条会话。
+ *
+ * 截断要等一次 `/history` 往返，这段窗口里 `status` 还是 idle，按钮也还是可点的；
+ * 连点两下就会并发截断同一条会话。这里只是个防重入的闸门，不驱动界面，
+ * 所以不进 `$state`。
+ */
+const truncating = new Set<string>();
+
+/**
+ * 请求服务端删掉最后一轮。
+ *
+ * 走方案 A（新增 `action:'truncate'`），不用「clear 再重放整段 mirror」：
+ * 会话长了重放要发几十轮正文，中途失败就整段历史都没了。
+ *
+ * `expect` 是「我以为服务端最后一条 user 是什么」。服务端对不上就一条都不删 ——
+ * 上一轮在落库前就失败（网关 502）时服务端根本没那条 user，按结构删会误伤上一轮。
+ *
+ * 失败**不阻断**前端重跑：本地已经截干净，重答本身是成立的；
+ * 但要让用户知道「刷新可能会看到旧回答」，而不是默默吞掉。
+ */
+async function truncateRemote(
+	sessionId: string,
+	expect: string,
+): Promise<boolean> {
+	try {
+		const resp = await fetch("/history", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"makers-conversation-id": sessionId,
+			},
+			body: JSON.stringify({
+				conversation_id: sessionId,
+				action: "truncate",
+				expect,
+			}),
+		});
+		if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+		return true;
+	} catch (e) {
+		sessionStore.pushNotice(
+			sessionId,
+			"warn",
+			`服务端历史没截干净（${(e as Error).message}），刷新后可能看到重复回答。`,
+		);
+		return false;
+	}
+}
+
+/**
+ * 截断本地两份状态。`plan` 里的两个位置已经在 chat-core 算好，这里只负责落。
+ *
+ * 两份状态各按自己的下标切 —— 它们的下标不同源（只出卡片的那轮 assistant
+ * 有气泡、不进 mirror），所以对齐物是「第几个 user 轮」而不是消息下标。
+ */
+function applyTruncate(
+	sessionId: string,
+	plan: {
+		msgCut: number;
+		mirrorCut: number;
+		question: string;
+		images: string[];
+	},
+): void {
+	sessionStore.patch(sessionId, (rt) => {
+		rt.msgs = truncateBefore(rt.msgs, plan.msgCut);
+		rt.mirror = truncateBefore(rt.mirror, plan.mirrorCut);
+		// 截断后界面会突然变短，回到底部比停在半空自然
+		rt.stickToBottom = true;
+	});
+}
+
+/**
+ * 重答：丢掉最后一条回答，用同一个问题重跑。
+ *
+ * 只对**最后一轮**开放（`MessageActions` 里判过），所以这里不再校验下标。
+ */
+async function regenerate(sessionId: string): Promise<void> {
+	if (!sessionId) return;
+	// 判定的真相在 store：按**这条**会话算，别的会话在跑不拦（不用全局 busy）
+	if (
+		!canMutate({
+			status: statusOf(sessionId),
+			isCurrent: sessionId === currentId,
+		})
+	)
+		return;
+	if (truncating.has(sessionId)) return;
+	const runtime = sessionStore.get(sessionId);
+	const plan = planRegenerate(runtime.msgs, runtime.mirror);
+	if (!plan) {
+		sessionStore.pushNotice(sessionId, "info", "这一轮没有可以重答的问题。");
+		return;
+	}
+	// 编辑态先收掉：重答和编辑是互斥的两个入口
+	if (editing?.sessionId === sessionId) editing = null;
+	truncating.add(sessionId);
+	try {
+		applyTruncate(sessionId, plan);
+		// 先删服务端再重跑：反过来的话，跑的过程中 /history 里还是「旧回答 + 新回答」。
+		// expect 传被丢掉那轮的正文：服务端拿它核对「要删的是不是同一轮」
+		await truncateRemote(sessionId, plan.question);
+	} finally {
+		truncating.delete(sessionId);
+	}
+	await post(sessionId, plan.question, plan.images);
+}
+
+/**
+ * `MessageActions` 的回调入口：签名是 `(sessionId, messageIndex)`，
+ * 判定已经在组件里做过，这里直接转给实现。
+ */
+function onRegenerate(sessionId: string, _messageIndex: number): void {
+	void regenerate(sessionId);
+}
+
+/** 进入编辑态：把正文填进草稿，真正的输入框在 user 气泡里 */
+function beginEdit(sessionId: string, messageIndex: number): void {
+	const plan = planEdit(
+		sessionStore.get(sessionId).msgs,
+		sessionStore.get(sessionId).mirror,
+		messageIndex,
+	);
+	if (!plan) return;
+	editing = { sessionId, index: messageIndex };
+	editDraft = plan.question;
+	// 输入框是刚渲染出来的，等一拍再聚焦
+	void tick().then(() => {
+		const el = document.getElementById(
+			"chat-edit-input",
+		) as HTMLTextAreaElement | null;
+		el?.focus();
+		// 光标放到末尾：大部分时候用户是要接着改，而不是全选重写
+		const end = el?.value.length ?? 0;
+		el?.setSelectionRange(end, end);
+		void scrollToBottom(true);
+	});
+}
+
+/** 供 user 气泡里的编辑框用（组件的回调契约统一成 (sessionId, messageIndex)） */
+function onEdit(sessionId: string, messageIndex: number): void {
+	beginEdit(sessionId, messageIndex);
+}
+
+function cancelEdit(): void {
+	editing = null;
+	editDraft = "";
+}
+
+/**
+ * 编辑重发：用改过的正文重跑这一轮及其之后。
+ *
+ * `planEdit` 会给新的截断位置；它用**编辑前**的 msgs 算，所以必须在截断之前取。
+ */
+async function submitEdit(): Promise<void> {
+	const target = editing;
+	if (!target) return;
+	const sessionId = target.sessionId;
+	if (
+		!canMutate({
+			status: statusOf(sessionId),
+			isCurrent: sessionId === currentId,
+		})
+	)
+		return;
+	const text = editDraft.trim();
+	const runtime = sessionStore.get(sessionId);
+	const before = planEdit(runtime.msgs, runtime.mirror, target.index);
+	if (!before) {
+		cancelEdit();
+		return;
+	}
+	// 一个字都没改就直接退出，不白跑一次模型
+	if (text === before.question.trim()) {
+		cancelEdit();
+		return;
+	}
+	// 图片沿用被编辑那条（编辑框只改文字）；纯图那条被改成空正文时留着原图
+	const images = before.images;
+	if (!text && !images.length) {
+		sessionStore.pushNotice(sessionId, "info", "内容不能为空。");
+		return;
+	}
+	const plan = {
+		msgCut: before.msgCut,
+		mirrorCut: before.mirrorCut,
+		question: text,
+		images,
+	};
+	if (truncating.has(sessionId)) return;
+	truncating.add(sessionId);
+	try {
+		applyTruncate(sessionId, plan);
+		cancelEdit();
+		// 核对用的是**改之前**的正文：服务端存的是老那条，本地已经换新的了
+		await truncateRemote(sessionId, before.question);
+	} finally {
+		truncating.delete(sessionId);
+	}
+	await post(sessionId, text, images);
+}
+
 /** 把队首发出去。post 的 finally 会再调回来，形成「一轮接一轮」的链 */
 async function flushQueue(sessionId: string, resume = false) {
 	const rt = sessionStore.get(sessionId);
@@ -1164,6 +1388,27 @@ async function restore(sessionId = currentId) {
 			sessionStore.setStatus(sessionId, "idle");
 	}
 }
+
+/**
+ * 编辑态只在「那条消息还在、还在看这条会话」时成立。
+ *
+ * 切走、清空、或者被一次重答/截断顶掉之后，`editing` 里存的下标就指向别的东西了 ——
+ * 留着会让下一条 user 消息凭空变成输入框。
+ */
+$effect(() => {
+	const target = editing;
+	if (!target) return;
+	if (target.sessionId !== currentId) {
+		editing = null;
+		editDraft = "";
+		return;
+	}
+	const msg = msgs[target.index];
+	if (!msg || msg.role !== "user") {
+		editing = null;
+		editDraft = "";
+	}
+});
 
 /** 输入框跟着内容长高，最多到 10rem */
 function autoGrow() {
@@ -1534,14 +1779,60 @@ $effect(() => {
 										{/each}
 									</div>
 								{/if}
-								{#if m.content}
-									<div
-										class="max-w-[85%] whitespace-pre-wrap rounded-[1.35rem] bg-black/[0.055] px-4 py-2.5 text-[0.92rem] leading-relaxed text-90 dark:bg-white/[0.09] {m.failed
-											? 'line-through opacity-60'
-											: ''}"
-									>
-										{m.content}
+								{#if editing?.sessionId === currentId && editing.index === mi}
+									<!-- 编辑态：就地换成输入框，图片沿用这条原本带的 -->
+									<div class="w-full max-w-[92%]">
+										<div class="chat-editing rounded-[1.35rem] px-3 py-2.5">
+											<textarea
+												id="chat-edit-input"
+												name="chat-edit-message"
+												rows="2"
+												class="chat-input max-h-40 w-full resize-none bg-transparent px-1 py-1 text-[0.92rem] leading-relaxed text-90 outline-none"
+												bind:value={editDraft}
+												onkeydown={(e) => {
+													if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+														e.preventDefault();
+														void submitEdit();
+													}
+													if (e.key === "Escape") cancelEdit();
+												}}
+											></textarea>
+										</div>
+										<div class="mt-1.5 flex items-center justify-end gap-1.5">
+											<button
+												class="flex h-8 items-center gap-1 rounded-full px-2.5 text-[0.72rem] text-black/55 transition hover:bg-black/[0.06] dark:text-white/55 dark:hover:bg-white/10"
+												onclick={cancelEdit}
+											>
+												取消
+											</button>
+											<button
+												class="flex h-8 items-center gap-1 rounded-full bg-[var(--primary)] px-3 text-[0.72rem] font-medium text-white transition hover:brightness-105 dark:text-black/80"
+												disabled={streaming || restoring}
+												title="改完重发（这一轮及之后的对话会重新生成）"
+												onclick={() => void submitEdit()}
+											>
+												<Icon icon="material-symbols:check-rounded" class="text-[1rem]" />
+												重新发送
+											</button>
+										</div>
 									</div>
+								{:else}
+									{#if m.content}
+										<div
+											class="max-w-[85%] whitespace-pre-wrap rounded-[1.35rem] bg-black/[0.055] px-4 py-2.5 text-[0.92rem] leading-relaxed text-90 dark:bg-white/[0.09] {m.failed
+												? 'line-through opacity-60'
+												: ''}"
+										>
+											{m.content}
+										</div>
+									{/if}
+									<!-- 判定全在 MessageActions 里，这里只给回调 -->
+									<MessageActions
+										sessionId={currentId}
+										messageIndex={mi}
+										source="user"
+										{onEdit}
+									/>
 								{/if}
 							</div>
 						{:else}
@@ -1662,6 +1953,14 @@ $effect(() => {
 											</span>
 										</div>
 									{/if}
+
+									<!-- 只有最后一轮才真的渲染出按钮；中间轮次这块是空的，不占位置 -->
+									<MessageActions
+										sessionId={currentId}
+										messageIndex={mi}
+										source="assistant"
+										{onRegenerate}
+									/>
 								</div>
 							</div>
 						{/if}
@@ -1815,6 +2114,18 @@ $effect(() => {
 
 	:global(:root.dark) .chat-send {
 		color: rgba(0, 0, 0, 0.78);
+	}
+
+	/* 编辑态的输入框：和输入区同一套语言，但一眼能看出「这是在改旧的」 */
+	.chat-editing {
+		background: color-mix(in oklch, var(--page-bg) 40%, white);
+		box-shadow:
+			inset 0 0 0 1.5px color-mix(in oklch, var(--primary) 45%, transparent),
+			0 14px 30px -26px rgba(0, 0, 0, 0.5);
+	}
+
+	:global(:root.dark) .chat-editing {
+		background: color-mix(in oklch, var(--page-bg) 76%, white);
 	}
 
 	/* 输入区上方那层渐隐，避免正文贴着输入框边缘被切断 */
