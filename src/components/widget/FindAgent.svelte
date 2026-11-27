@@ -3,6 +3,7 @@ import Icon from "@iconify/svelte";
 import MarkdownIt from "markdown-it";
 import { tick } from "svelte";
 import { parseHistoryMessages } from "@utils/chat-core";
+import { wrapMarkdownTables } from "@utils/markdown-table";
 import ChatPostCards from "../chat/ChatPostCards.svelte";
 import { toolCategories, toolPostHits } from "../chat/post-hits";
 
@@ -50,6 +51,7 @@ function rotateConversationId(): string {
 }
 
 const md = new MarkdownIt({ breaks: true, linkify: true });
+wrapMarkdownTables(md);
 
 const SUGGESTIONS = [
 	"有没有讲 Redis 的文章？",
@@ -648,8 +650,10 @@ $effect(() => {
 		margin: 0.6em 0;
 		padding-left: 0.8em;
 	}
-	.find-md :global(table) {
-		display: block;
+	/* 表格线由 .custom-md 统一提供，这里只保留窄屏滚动。
+	   滚动容器必须是 table 外面的 .table-wrap：给 table 自己加 display:block
+	   会让表头线断在最后一列、thead 与 tbody 的列也对不上。 */
+	.find-md :global(.table-wrap) {
 		max-width: 100%;
 		overflow-x: auto;
 	}

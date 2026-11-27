@@ -104,6 +104,76 @@
         }
     }
 
+    /* 表格：线画在单元格上，颜色统一取 --line-color（亮 black(0.1) / 暗 white(0.1)）。
+       横向滚动交给外层 .table-wrap —— 直接给 table 加 display:block 虽然也能挡住溢出，
+       但表格盒会收缩到内容宽度：表头线只画到最后一列就断，thead / tbody 还会各自
+       独立排版导致列对不上（实测 400px 气泡里线只有 137px 宽）。 */
+    table {
+        /* max-content + min-width:100% 两个都要：
+           - min-width:100% 让窄表格仍铺满正文列，边框线撑到整宽，不会缩成一小坨；
+           - max-content 让列宽按内容走，七列表格不会被 width:100% 压成每列 40px、
+             表头一字一行（实测宽表能把行高从 161px 压回 41px），放不下时由
+             .table-wrap 横向滚动接住。 */
+        width: max-content;
+        min-width: 100%;
+        max-width: none;
+        border-collapse: collapse;
+
+        /* prose 把线挂在 thead / tbody tr 上，用的还是它自己的 --tw-prose-*-borders，
+           跟下面的单元格线会叠成两道颜色不一样的线，先关掉 */
+        thead, tbody tr, tfoot {
+            border-top-width: 0;
+            border-bottom-width: 0;
+        }
+
+        th, td {
+            @apply px-3 py-2;
+            border-bottom: 1px solid var(--line-color);
+            text-align: start;
+            /* 多行内容对齐顶部，气泡里比默认的居中稳 */
+            vertical-align: top;
+            /* 长链接 / 长串在格内换行。这里用 break-word 而不是 anywhere：
+               anywhere 会参与 min-content 计算，七发表格会被压成每列 40px 左右、
+               满屏一字一行；break-word 只在实在放不下时断词，列宽仍按内容走，
+               真的放不下就由 .table-wrap 横向滚动兜住。 */
+            overflow-wrap: break-word;
+        }
+
+        thead th {
+            font-weight: 600;
+        }
+
+        /* Markdown 的 align 属性要留住；markdown-it 输出的是 style，优先级更高，不冲突 */
+        th[align="center"], td[align="center"] {
+            text-align: center;
+        }
+        th[align="right"], td[align="right"] {
+            text-align: right;
+        }
+
+        /* 末行不封口，和文章页原来的 prose 观感一致 */
+        tbody tr:last-child th,
+        tbody tr:last-child td {
+            border-bottom-width: 0;
+        }
+    }
+
+    /* 表格的滚动容器：由 rehype-table-wrap / markdown-it 的 table_open 规则包出来。
+       放在表格外层而不是表格自己身上，表格才能保持真实 table 布局（列宽按内容算、
+       thead 与 tbody 对齐），窄屏又不会把气泡或正文列撑破。 */
+    .table-wrap {
+        @apply max-w-full overflow-x-auto;
+    }
+
+    /* 包了一层之后，prose 的 `> :first-child { margin-top: 0 }` 落到了 wrapper 上，
+       table 自己的上下外边距还在——表格若是首/末元素，顶部会多出一段空白。 */
+    .table-wrap:first-child > table {
+        margin-top: 0;
+    }
+    .table-wrap:last-child > table {
+        margin-bottom: 0;
+    }
+
     blockquote {
         @apply not-italic border-transparent relative;
         font-weight: inherit;

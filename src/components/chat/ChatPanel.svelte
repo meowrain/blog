@@ -27,6 +27,7 @@ import {
 	checkImageBudget,
 	mirrorForRequest,
 } from "@utils/chat-images";
+import { wrapMarkdownTables } from "@utils/markdown-table";
 import {
 	estimateCost,
 	formatCost,
@@ -206,6 +207,7 @@ function migrateLegacy(): ConversationMeta[] {
 }
 
 const md = new MarkdownIt({ breaks: true, linkify: true });
+wrapMarkdownTables(md);
 // 正文里的外链一律新窗口打开（站内相对链接照旧）
 const defaultLinkOpen =
 	md.renderer.rules.link_open ??
@@ -2504,10 +2506,15 @@ $effect(() => {
 		margin: 0.7em 0;
 		padding-left: 0.9em;
 	}
-	.chat-md :global(table) {
-		display: block;
+	/* 表格的边框和排版统一由 .custom-md 出（见 markdown.css），这里只留滚动：
+	   滚动容器必须是 table 外面的 .table-wrap，给 table 自己加 display:block
+	   会让表头线断在最后一列、thead 与 tbody 的列也对不上。 */
+	.chat-md :global(.table-wrap) {
 		max-width: 100%;
 		overflow-x: auto;
+	}
+	.chat-md :global(table) {
+		font-size: 0.92em;
 	}
 
 	@media (max-height: 720px) {
