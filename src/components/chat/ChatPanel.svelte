@@ -24,9 +24,16 @@ import {
 	checkImageBudget,
 	mirrorForRequest,
 } from "@utils/chat-images";
+import {
+	estimateCost,
+	formatCost,
+	formatTokens,
+	hasUsage,
+} from "@utils/usage-cost";
 import MarkdownIt from "markdown-it";
 import { tick, untrack } from "svelte";
 import { slide } from "svelte/transition";
+import type { ChatConfig } from "../../types/config";
 import ChatHistory from "./ChatHistory.svelte";
 import ChatOrb from "./ChatOrb.svelte";
 import ChatPostCards from "./ChatPostCards.svelte";
@@ -60,6 +67,21 @@ import { strayRadioCard, toolRadioCard } from "./radio-card";
  * 不做上传、没有图床、没有中转：模型收到的本来就是 base64，中间那一圈纯属多余
  * （而且图床 token 没配时整条路是坏的）。体积闸门在 utils/chat-images.ts，别再往请求里塞原图。
  */
+
+/**
+ * 用量展示的配置从页面传进来（`src/config.ts` 的 `chatConfig`）。
+ *
+ * 不在组件里 import config：ChatPanel 是 client:only 的独立 chunk，把整份站点配置
+ * 塞进去只为读一个开关不值当；传 props 也让它能脱离站点单独渲染。
+ */
+let { usage: usageCfg }: { usage?: ChatConfig["usage"] } = $props();
+
+/** 会话累计 / 单轮两档；见 src/types/config.ts 的 ChatConfig */
+let usageScope = $derived(usageCfg?.scope ?? "session");
+let usageOn = $derived(!!usageCfg?.enable);
+
+/** 单价没配就只显示 token（`estimateCost` 自己会返回 null） */
+let usagePricing = $derived(usageCfg?.pricing);
 
 /** 一条待发送的图片 */
 type Attachment = {
@@ -233,6 +255,20 @@ let stickToBottom = $derived(current.stickToBottom);
 /** 当前这条会话自己在跑（别的会话在跑不算） */
 let streaming = $derived(current.status === "streaming");
 let restoring = $derived(current.status === "restoring");
+
+/**
+ * 会话累计用量条：当前会话从进页面起所有问答的 token 之和。
+ *
+ * 数字含义见 `chat-session.svelte.ts` 的 `SessionRuntime.usage` —— 一轮 tool loop 里
+ * 每次模型调用都累进一次，所以「问一句 + 搜一次」天然是单轮的两倍多。文案据此写
+ * 「本轮累计（含工具调用）」，别改成「这条回答的用量」。
+ *
+ * 刷新即归零（可接受）：`/history` 不返回 usage，服务端历史里也没存过。
+ */
+let usageTotals = $derived(current.usage);
+let usageCost = $derived(estimateCost(usageTotals, usagePricing));
+/** 全 0 不显示：上游没开 `include_usage` 时事件里就是三个 0，别写「0 tokens」 */
+let showUsage = $derived(usageOn && hasUsage(usageTotals));
 
 /** 列表里某条会话的状态（ChatHistory 按条判定用） */
 function statusOf(id: string): SessionStatus {
@@ -809,8 +845,17 @@ async function post(
 						);
 				} else if (ev.type === "error_message") {
 					throw new Error(ev.content ?? "未知错误");
+				} else if (ev.type === "usage") {
+					// 整轮 tool loop 收尾时的累计用量（agents/_agent-loop.ts:453）。
+					// 不是「最后那句回答的用量」：每轮模型调用都把当时的 prompt 再计一遍，
+					// 带工具调用的问答数字偏大是正常的。全 0 的被 recordUsage 丢掉，
+					// 上游没开 include_usage 时不会凭空冒出「0 tokens」。
+					const turnUsage = sessionStore.recordUsage(sessionId, ev);
+					// 单轮那一行是可选的：/history 不返回 usage，刷新就没了，
+					// 所以只在配置要它时才写进消息里
+					if (turnUsage && usageScope === "message") turn.usage = turnUsage;
 				}
-				// ping / usage 静默忽略
+				// ping 之类的控制事件照旧静默
 			}
 		}
 
@@ -1596,6 +1641,18 @@ $effect(() => {
 										{/if}
 									{/each}
 
+									{#if usageScope === "message" && hasUsage(m.usage)}
+										<!--
+											单轮那一行：可选增强。刷新就没了 —— `/history` 不返回 usage，
+											所以这是「刚看完这一轮」的补充，不是能回看的数据。
+										-->
+										{@const turnCost = formatCost(estimateCost(m.usage, usagePricing))}
+										<p class="chat-turn-usage text-[0.66rem] text-black/35 dark:text-white/35">
+											这一轮累计（含工具调用）：{formatTokens(m.usage?.input ?? 0)} 输入 · {formatTokens(m.usage?.output ?? 0)} 输出
+											{#if turnCost}· ≈ {turnCost}{/if}
+										</p>
+									{/if}
+
 									<!-- 一个字段都还没来：这一轮在思考 -->
 									{#if !m.parts.length && streaming && mi === msgs.length - 1}
 										<div class="chat-thinking" role="status" aria-label="正在思考">
@@ -1633,6 +1690,23 @@ $effect(() => {
 			<!-- 有对话之后，输入框沉到底部；上缘一层渐隐盖住滚动的正文 -->
 			{#if msgs.length}
 				<div class="chat-dock shrink-0 px-3 pb-3 sm:px-5 sm:pb-4">
+					{#if showUsage}
+						<!--
+							会话维度的常驻条：一条会话从进页面起到现在所有问答的累计。
+							「含工具调用」这几个字不能省 —— 数字是整轮 tool loop 的累计，
+							不是最后那句回答的价签（见 agents/_agent-loop.ts:324）。
+						-->
+						<div class="chat-usage mx-auto mb-2 flex max-w-[47rem] flex-wrap items-center gap-x-2 gap-y-1 px-1 text-[0.68rem] text-black/45 dark:text-white/45">
+							<Icon icon="material-symbols:toll-outline-rounded" class="shrink-0 text-[0.9rem] opacity-70" />
+							<span class="shrink-0 font-medium text-black/55 dark:text-white/55">本轮累计（含工具调用）</span>
+							<span class="shrink-0 tabular-nums">
+								输入 {formatTokens(usageTotals.input)} · 输出 {formatTokens(usageTotals.output)} · 合计 {formatTokens(usageTotals.total)} tokens
+							</span>
+							{#if usageCost}
+								<span class="shrink-0 tabular-nums opacity-80">≈ {formatCost(usageCost)}</span>
+							{/if}
+						</div>
+					{/if}
 					{#if queue.length}
 						<div class="mx-auto mb-2 max-w-[47rem] space-y-1">
 							<p class="px-1 text-[0.68rem] text-black/45 dark:text-white/45">

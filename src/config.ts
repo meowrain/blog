@@ -1,4 +1,5 @@
 import type {
+  ChatConfig,
   ExpressiveCodeConfig,
   GitHubEditConfig,
   ImageFallbackConfig,
@@ -283,6 +284,21 @@ export const gitHubEditConfig: GitHubEditConfig = {
 export const ogImageBase = "https://blog-edgeone.meowrain.cn";
 
 // todoConfig removed from here
+
+export const chatConfig: ChatConfig = {
+  // 输入框上方的 token 用量条。数字来自 agents/_agent-loop.ts 的 `usage` 事件，
+  // 口径是**整轮 tool loop 的累计**（每次模型调用都把当时的上下文再算一遍），
+  // 所以「问一句 + 联网搜一次」看着比单轮贵，正常。
+  usage: {
+    enable: true,
+    // 会话累计是默认；想要每轮再挂一行就改成 "message"（刷新后单轮那个会丢）
+    scope: "session",
+    // 单价留空 = 只显示 token，不算钱。要算就填**每百万 token** 的实际价：
+    //   pricing: { inputPerMillion: 0.14, outputPerMillion: 0.28, currency: "USD" },
+    // 注意模型可以用环境变量 LLM_MODEL 换掉（agents/_model.ts），换了记得同步改这里，
+    // 或者干脆留空 —— 显示一个错的价钱比不显示更糟。
+  },
+};
 
 export const musicConfig: MusicConfig = {
   // 歌单 ID 就是网页版歌单地址里 id=xxxx 那串数字；私密歌单和会员歌需要在部署环境里

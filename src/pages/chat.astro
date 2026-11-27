@@ -1,6 +1,7 @@
 ---
 import ChatPanel from "@components/chat/ChatPanel.svelte";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
+import { chatConfig } from "../config";
 ---
 
 <MainGridLayout
@@ -8,6 +9,6 @@ import MainGridLayout from "@layouts/MainGridLayout.astro";
 	description="问点什么：AI 助手会联网查资料，也能翻站内文章，答案里的来源都可以点开核对。"
 >
 	<div id="chat-page">
-		<ChatPanel client:only="svelte" />
+		<ChatPanel client:only="svelte" usage={chatConfig.usage} />
 	</div>
 </MainGridLayout>

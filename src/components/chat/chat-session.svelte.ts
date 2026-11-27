@@ -19,6 +19,12 @@ import {
 	type MirrorTurn,
 	type SessionStatus,
 } from "../../utils/chat-core";
+import {
+	EMPTY_USAGE,
+	type UsageTotals,
+	addUsage,
+	usageFromEvent,
+} from "../../utils/usage-cost";
 
 export type { MirrorTurn, SessionStatus };
 export { MAX_PARALLEL_RUNS };
@@ -45,7 +51,15 @@ export type UserMsg = {
 	failed?: boolean;
 };
 
-export type AssistantMsg = { role: "assistant"; parts: Part[] };
+export type AssistantMsg = {
+	role: "assistant";
+	parts: Part[];
+	/**
+	 * 这一轮的 token 用量。**可选**：只有 `chatConfig.usage.scope === "message"` 时才会填。
+	 * 刷新就没了 —— `/history` 不返回 usage（服务端历史里根本没存），所以别把它当数据源。
+	 */
+	usage?: UsageTotals;
+};
 
 export type Msg = UserMsg | AssistantMsg;
 
@@ -91,6 +105,16 @@ export interface SessionRuntime {
 	titled: boolean;
 	/** 最后一次活动时间：回收最久没动过的会话用 */
 	lastActivityAt: number;
+	/**
+	 * 这条会话的 token 累计。每次 `usage` 事件累加一次，**不是**「最后一句的用量」。
+	 *
+	 * 语义来自 agents/_agent-loop.ts：一次问答会跑 N 轮模型调用（有工具调用就有下一轮），
+	 * 每轮都把当时整个上下文的 prompt_tokens 加进 `usage.input`，所以数字天然偏大。
+	 * 界面文案据此写「本轮累计（含工具调用）」。
+	 *
+	 * 只活在内存里：刷新 / 重进页面就是 0（`/history` 不返回 usage）。
+	 */
+	usage: UsageTotals;
 }
 
 function emptyRuntime(): SessionRuntime {
@@ -107,6 +131,7 @@ function emptyRuntime(): SessionRuntime {
 		unread: false,
 		titled: false,
 		lastActivityAt: 0,
+		usage: EMPTY_USAGE,
 	};
 }
 
@@ -221,6 +246,7 @@ export function reset(id: string): void {
 		rt.error = "";
 		rt.expandedTools = {};
 		rt.stickToBottom = true;
+		rt.usage = EMPTY_USAGE;
 	});
 }
 
@@ -275,6 +301,21 @@ export function recycle(keepIds: string[], limit = MAX_RUNTIME_SESSIONS): void {
 		delete sessions[id];
 		excess--;
 	}
+}
+
+/**
+ * 收下一个 `usage` 事件：累加到会话上，返回这一轮的用量（全 0 / 脏数据返回 null）。
+ *
+ * `usage` 事件发生在整轮 tool loop 收尾时（`_agent-loop.ts:453`），一轮问答只有一条，
+ * 但**同一条会话可以有多次问答**，所以这里是累加而不是覆盖。
+ */
+export function recordUsage(id: string, event: unknown): UsageTotals | null {
+	const turn = usageFromEvent(event);
+	if (!turn) return null;
+	patch(id, (rt) => {
+		rt.usage = addUsage(rt.usage, turn);
+	});
+	return turn;
 }
 
 // ── msgs 的小工具（纯对象操作，写进代理里才有反应） ──────────────────────

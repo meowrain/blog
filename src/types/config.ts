@@ -209,6 +209,31 @@ export type LinkCardConfig = {
 	logWarnings: boolean;
 };
 
+/** /chat/ 页的用量展示。用量数字由 agents/_agent-loop.ts 发在 SSE 里，这里只管怎么显示 */
+export type ChatConfig = {
+	usage?: {
+		/** 要不要在输入框上方显示 token 用量条；关掉就完全不渲染 */
+		enable: boolean;
+		/**
+		 * 显示口径：`session` 只给会话累计（刷新即清零），`message` 再给每一轮加一行。
+		 * 单轮数字要刷新后也留住，得让 /history 返回 usage —— 现在不返回，见 README。
+		 */
+		scope?: "session" | "message";
+		/**
+		 * 单价，**每百万 token** 多少 `currency`。留空就只显示 token 数、不显示钱。
+		 *
+		 * 不要照抄文档价目表就完事：agents/_model.ts:15 允许用 `LLM_MODEL` 换模型，
+		 * 换了模型而这里有价签，界面上的钱就是错的。宁可留空。
+		 */
+		pricing?: {
+			inputPerMillion?: number;
+			outputPerMillion?: number;
+			/** 货币代码，默认 USD；$ / ¥ / € 会显示成符号 */
+			currency?: string;
+		};
+	};
+};
+
 // Category types
 export type CategoryPath = string[];
 export type CategoryPathString = string;
