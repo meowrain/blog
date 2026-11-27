@@ -1,9 +1,14 @@
 <script lang="ts">
 import Icon from "@iconify/svelte";
-import MarkdownIt from "markdown-it";
-import { tick } from "svelte";
 import { parseHistoryMessages } from "@utils/chat-core";
-import { wrapMarkdownTables } from "@utils/markdown-table";
+import {
+	createChatMarkdown,
+	loadChatMarkdownWithMath,
+	mayContainMath,
+	renderChatMarkdown,
+} from "@utils/chat-markdown";
+import type MarkdownIt from "markdown-it";
+import { tick } from "svelte";
 import ChatPostCards from "../chat/ChatPostCards.svelte";
 import { toolCategories, toolPostHits } from "../chat/post-hits";
 
@@ -50,8 +55,26 @@ function rotateConversationId(): string {
 	return fresh;
 }
 
-const md = new MarkdownIt({ breaks: true, linkify: true });
-wrapMarkdownTables(md);
+// 跟 /chat 同一套渲染配置（公式、流式兜底、表格 wrap），站内助手回答保持一致。
+// 胶囊助手保持链接原窗口打开（不传 externalLinksInNewTab），与改动前一致。
+const md = createChatMarkdown();
+
+/** 公式插件按需加载：全站在每页都挂着这个助手，静态引入等于每页多背一个 katex */
+let mdMath = $state<MarkdownIt | null>(null);
+let mathLoading = false;
+
+function ensureMathMarkdown() {
+	if (mdMath || mathLoading) return;
+	mathLoading = true;
+	void loadChatMarkdownWithMath().then((m) => {
+		mdMath = m;
+	});
+}
+
+function renderPart(content: string): string {
+	if (!mdMath && mayContainMath(content)) ensureMathMarkdown();
+	return renderChatMarkdown(mdMath ?? md, content);
+}
 
 const SUGGESTIONS = [
 	"有没有讲 Redis 的文章？",
@@ -532,7 +555,7 @@ $effect(() => {
 								</div>
 							{:else}
 								<div class="find-md prose prose-sm dark:prose-invert custom-md !max-w-[92%] rounded-lg bg-black/5 px-3 py-2 text-sm dark:bg-white/10">
-									{#if streaming && mi === msgs.length - 1 && pi === m.parts.length - 1 && !part.content}…{:else}{@html md.render(part.content)}{/if}
+									{#if streaming && mi === msgs.length - 1 && pi === m.parts.length - 1 && !part.content}…{:else}{@html renderPart(part.content)}{/if}
 								</div>
 							{/if}
 						{/each}
@@ -656,6 +679,19 @@ $effect(() => {
 	.find-md :global(.table-wrap) {
 		max-width: 100%;
 		overflow-x: auto;
+	}
+	/* 跟 /chat 一致：display 公式自己横向滚，别把面板撑破；暗色下报错公式换亮一点的红 */
+	.find-md :global(.katex-display) {
+		margin: 0.5em 0;
+		overflow-x: auto;
+		overflow-y: hidden;
+		padding: 0.1em 0;
+	}
+	.find-md :global(.katex-error) {
+		word-break: break-word;
+	}
+	:global(:root.dark) .find-md :global(.katex-error) {
+		color: #ff9b9b !important;
 	}
 
 	/* 面板打开时让开右下角的回到顶部按钮（它在 MainGridLayout 里，只能用全局选择器） */

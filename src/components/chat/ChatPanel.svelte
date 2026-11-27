@@ -28,18 +28,24 @@ import {
 	mirrorForRequest,
 } from "@utils/chat-images";
 import {
+	createChatMarkdown,
+	loadChatMarkdownWithMath,
+	mayContainMath,
+	renderChatMarkdown,
+} from "@utils/chat-markdown";
+import {
 	type CitationSource,
 	type WebResult,
 	buildCitationsForTexts,
 	extractWebResults,
 } from "@utils/citations";
-import { renderMarkdown } from "@utils/chat-markdown";
 import {
 	estimateCost,
 	formatCost,
 	formatTokens,
 	hasUsage,
 } from "@utils/usage-cost";
+import type MarkdownIt from "markdown-it";
 import { tick, untrack } from "svelte";
 import { slide } from "svelte/transition";
 import type { ChatConfig } from "../../types/config";
@@ -211,6 +217,35 @@ function migrateLegacy(): ConversationMeta[] {
 	return seeded;
 }
 
+// 正文里的外链一律新窗口打开（站内相对链接照旧）；公式与流式兜底见 utils/chat-markdown
+const md = createChatMarkdown({ externalLinksInNewTab: true });
+// 表格 wrap 在 createChatMarkdown 里随实例一起注册，这里不必再调（气泡与文章侧一致）
+
+/**
+ * 带公式的实例按需加载：模型第一次在回答里吐 `$` 才去拉插件。
+ * 静态引入会给全站每页多背一个 katex（文章侧的公式是构建期渲染的，客户端本来没有这包）。
+ */
+let mdMath = $state<MarkdownIt | null>(null);
+let mathLoading = false;
+
+function ensureMathMarkdown() {
+	if (mdMath || mathLoading) return;
+	mathLoading = true;
+	void loadChatMarkdownWithMath({ externalLinksInNewTab: true }).then((m) => {
+		mdMath = m;
+	});
+}
+
+/**
+ * 渲染一段正文：公式实例还没到位时先按纯 Markdown 出，同时后台拉插件。
+ *
+ * `links` 是这一段的脚注表（见 `citedParts`）：给了就把 `[n](url)` 渲染成上标，
+ * 与下方的来源列表编号一一对应。
+ */
+function renderPart(content: string, links?: Map<string, number>): string {
+	if (!mdMath && mayContainMath(content)) ensureMathMarkdown();
+	return renderChatMarkdown(mdMath ?? md, content, links);
+}
 /** 输入框里待发的那条（全局一份：切会话时清空，见 design 决策 7） */
 let input = $state("");
 let listEl = $state<HTMLDivElement | null>(null);
@@ -322,7 +357,8 @@ function citedParts(m: AssistantMsg): {
 		if (text === null) return "";
 		// parts 与入参一一对应；万一错位也别让整轮渲染炸掉（`?? text` 兜底）
 		const piece = cited.parts[cursor++];
-		return renderMarkdown(piece?.markdown ?? text, cited.links);
+		// 走 renderPart 而不是裸的 renderMarkdown：公式实例按需升级，脚注表一起带过去
+		return renderPart(piece?.markdown ?? text, cited.links);
 	});
 	return { htmls, sources: cited.sources };
 }
@@ -2565,6 +2601,22 @@ $effect(() => {
 	}
 	.chat-md :global(table) {
 		font-size: 0.92em;
+	}
+	/* 公式：display 块自己横向滚（Layout 给 .katex-display 挂的 OverlayScrollbars 只在首屏跑，
+	   流进来的消息赶不上），别把气泡撑破；写崩的公式按普通文本折行，红字留给 KaTeX 自己刷 */
+	.chat-md :global(.katex-display) {
+		margin: 0.6em 0;
+		overflow-x: auto;
+		overflow-y: hidden;
+		padding: 0.1em 0;
+	}
+	.chat-md :global(.katex-error) {
+		word-break: break-word;
+	}
+	/* 插件给报错公式写的是内联 color:#cc0000，暗色下压到近黑背景上对比度只有 2.5:1，
+	   换成亮一点的同一色相（要 !important 才压得过内联样式）；亮色保持插件原色 */
+	:global(:root.dark) .chat-md :global(.katex-error) {
+		color: #ff9b9b !important;
 	}
 
 	@media (max-height: 720px) {
