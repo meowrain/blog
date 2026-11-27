@@ -1,15 +1,49 @@
 import type { ToolDef, ToolResult } from '../_agent-loop';
 import type { PostRecord } from '../find/_corpus';
 import { SEARCH_TOOL } from '../find/_tools';
-import { wsaSearch, type WsaIndustry } from '../_wsa';
+import {
+	type PageFailure,
+	READ_PAGE_RESULT_CHARS,
+	type ReadPageDeps,
+	readPage,
+} from '../_read-page';
+import { type WsaIndustry, wsaSearch } from '../_wsa';
 import { RADIO_TOOLS, type RadioCtx } from './_radio';
+
+/**
+ * fetch / DNS 的适配层，刻意不放进 _read-page.ts：那里必须零 import。
+ *
+ * 动态 import 只在 read_page 真正执行时才求值，不会在 bundle 加载期解析；
+ * 解析不出来就当没有解析能力，由 Jina / 直连结果兜底，不阻断对话。
+ */
+function resolvePageHost(hostname: string): Promise<string[]> {
+	type Lookup = (
+		host: string,
+		cb: (err: Error | null, addresses: string | { address: string }[]) => void,
+	) => void;
+	const moduleName = ['node', 'dns'].join(':');
+	return import(/* @vite-ignore */ moduleName)
+		.then((dns) => {
+			const lookup = (dns as unknown as { lookup: Lookup }).lookup;
+			return new Promise<string[]>((resolve) => {
+				lookup(hostname, (err, addresses) => {
+					if (err || !addresses) return resolve([]);
+					resolve(
+						(Array.isArray(addresses) ? addresses : [addresses]).map((a) =>
+							typeof a === 'string' ? a : a.address,
+						),
+					);
+				});
+			});
+		})
+		.catch(() => []);
+}
 
 /**
  * `/assistant` 的工具注册表 —— 聊天页的两只手：联网搜（腾讯云元宝搜索）、翻站内文章。
  *
- * 元宝搜索只给标题 + 摘要，不提供抓正文的接口，所以这里没有 read_page：
- * 模型要细节时只能如实说「只看到摘要」，或换关键词再搜一次。之前的 Tavily 版本
- * 靠 /extract 撑着 read_page，换成元宝后该工具下线（见 agents/_wsa.ts 顶部说明）。
+ * 元宝搜索只给标题 + 摘要，所以抓正文另走一条路：read_page 用 Jina Reader / 直连
+ * fetch 拿页面正文（见 agents/_read-page.ts），失败就降级回搜索摘要；不抛异常打断对话。
  *
  * 站内那只直接复用 /find 的工具定义（切词、idf 加权、摘要切片、三种模式都在那边），
  * 两个 agent 共用同一个 `search`：站内只有一套检索能力，不该各玩各的。
@@ -19,6 +53,8 @@ const DEFAULT_WEB_RESULTS = 5;
 const MAX_WEB_RESULTS = 8;
 /** 摘要再长也只是一条结果，卡住单条长度，免得一屏结果吃掉整个上下文 */
 const SNIPPET_CHARS = 600;
+/** 单个请求里 read_page 最多抓几次：防止模型反复抓长文把上下文预算刷爆 */
+const MAX_READ_PAGE_CALLS = 3;
 
 const INDUSTRIES = new Set<WsaIndustry>(['gov', 'news', 'acad', 'finance']);
 
@@ -37,12 +73,20 @@ export interface ChatCtx extends RadioCtx {
 	loadPosts: () => Promise<PostRecord[]>;
 	/** 本次请求里已经给过的文章（复用 search 的去重） */
 	seen: Set<string>;
+	/** 本次请求里已经抓过的网页：同一 URL 只抓一次（参考电台 heard 的写法） */
+	readPages: Map<string, Promise<Awaited<ReturnType<typeof readPage>>>>;
+	/** 本次请求里 read_page 已经发起的次数 */
+	readPageCalls: number;
 }
 
 const NO_KEY = JSON.stringify({
 	error:
 		'服务端没有配置 WSA_SECRET_ID / WSA_SECRET_KEY，联网搜索暂时不可用。' +
 		'基于你自己的知识回答，并如实告诉用户你没联网核实。',
+});
+const NO_KEY_PAGE = JSON.stringify({
+	error: '服务端没有配置 WSA_SECRET_ID / WSA_SECRET_KEY，联网读取网页不可用。',
+	hint: '不要用这个工具读网页，基于你自己的知识回答，并如实告诉访客你没联网核实。',
 });
 
 async function webSearch(args: Record<string, unknown>, ctx: unknown): Promise<ToolResult> {
@@ -112,11 +156,74 @@ async function webSearch(args: Record<string, unknown>, ctx: unknown): Promise<T
 				...(r.site ? { site: r.site } : {}),
 				...(r.date ? { published: r.date } : {}),
 			})),
-			// 摘要就是元宝能给的全部；没有 read_page 了，别让模型假装读过原文
+			// 摘要只是元宝能给的部分；需要细节时由模型接着用 read_page 读 url
 			hint:
 				'这些是搜索结果摘要，不是原文全文。回答时只说摘要能支撑的部分；' +
-				'需要更多细节就换个关键词再搜，并在回答里如实说明你没有读到页面全文。',
+				'需要更多细节时，挑最相关的 url 用 read_page 读正文；读不到就只用摘要回答，并如实说明你没有读到页面全文。',
 			...(version ? { version } : {}),
+		}),
+	};
+}
+
+/** 抓取失败转成工具结果：模型能读到 error / hint，自动降级回搜索摘要。 */
+function pageFailureResult(failure: PageFailure): ToolResult {
+	return {
+		summary: `read_page 失败：${failure.error.slice(0, 40)}`,
+		content: JSON.stringify({
+			url: failure.url,
+			error: failure.error,
+			hint: failure.hint,
+			source: failure.source,
+		}),
+	};
+}
+
+async function readPageTool(args: Record<string, unknown>, ctx: unknown): Promise<ToolResult> {
+	const state = ctx as ChatCtx;
+	const url = typeof args.url === 'string' ? args.url.trim() : '';
+	if (!url) {
+		return { summary: '缺少 url 参数', content: JSON.stringify({ error: 'url 不能为空' }) };
+	}
+	if (!state.wsaSecretId || !state.wsaSecretKey) return { summary: '联网未配置', content: NO_KEY_PAGE };
+	// 同一轮里同一 URL 只发一次请求：模型重复调用直接复用同一个 Promise 的结果。
+	// 命中缓存的这次不占次数预算 —— 并没有真的多抓一次。
+	let pending = state.readPages.get(url);
+	if (!pending) {
+		// 缓存命中不占次数预算：上限只在真正要发请求时检查。
+		if (state.readPageCalls >= MAX_READ_PAGE_CALLS) {
+			return {
+				summary: '本轮 read_page 调用已达上限',
+				content: JSON.stringify({
+					url,
+					error: `本轮最多读取 ${MAX_READ_PAGE_CALLS} 个网页`,
+					hint: '已经读够了。请用已经拿到的内容回答，不要再试；缺的部分只用搜索摘要，并如实说明。',
+				}),
+			};
+		}
+		state.readPageCalls += 1;
+		// 域名解析只挡住解析到内网的域名；解析不出来不算失败，Jina / 直连自己会兜底。
+		const deps: ReadPageDeps = {
+			// init 里有 tryFetch 每请求建的 signal，原样透传，别被外层 signal 覆盖掉
+			fetchImpl: (input, init) => fetch(input, init as RequestInit) as Promise<Response>,
+			resolve: (hostname) => resolvePageHost(hostname),
+			signal: state.signal,
+		};
+		pending = readPage(url, deps);
+		state.readPages.set(url, pending);
+	}
+	const result = await pending;
+	if (!result || result.source === 'fallback') return pageFailureResult(result as PageFailure);
+	return {
+		summary: `读取网页成功（${result.source}）：${result.title || result.url}`,
+		content: JSON.stringify({
+			url: result.url,
+			title: result.title,
+			text: result.text,
+			truncated: result.truncated,
+			source: result.source,
+			hint:
+				'这是网页正文的纯文本，可能不完整（truncated 为 true 时后面的内容没读到）。' +
+				'回答时引用这里的细节并标来源；如果读到的内容答不了问题，就用 web_search 的摘要，并如实告诉访客你没读到原文。',
 		}),
 	};
 }
@@ -127,7 +234,7 @@ export const TOOLS: ToolDef[] = [
 		description:
 			'联网搜索（腾讯云元宝搜索）。涉及事实、时效、最新消息的问题，以及你不确定、可能过时的知识，都先搜再答，不要凭记忆编。' +
 			'返回每条结果的标题、完整 url、来源站点、发布时间和摘要片段；回答里引用来源时用 Markdown 链接指到 url。' +
-			'只能拿到摘要，没有抓取网页全文的能力；摘要不够时换关键词再搜，别把摘要里的只言片语讲成确定细节。',
+			'需要网页里的具体细节时，把结果里的 url 交给 read_page 读全文；read_page 读不到就只用摘要回答，别把摘要里的只言片语讲成确定细节。',
 		parameters: {
 			type: 'object',
 			properties: {
@@ -148,6 +255,22 @@ export const TOOLS: ToolDef[] = [
 			required: ['query'],
 		},
 		run: webSearch,
+	},
+	{
+		name: 'read_page',
+		description:
+			'读取一个网页的正文纯文本。web_search 只给摘要，需要页面里的具体细节（参数、报错原因、文档原文）时，' +
+			'先把结果里的完整 url 传进来读全文。抓取失败会返回结构化错误，这时改用搜索摘要回答，并如实告诉访客你没读到原文。' +
+			'同一轮里最多读 3 次、同一个 url 只读一次，别反复抓同一个页面。',
+		parameters: {
+			type: 'object',
+			properties: {
+				url: { type: 'string', description: '要读取的网页完整 URL（http 或 https），用 web_search 结果里的 url，别自己拼' },
+			},
+			required: ['url'],
+		},
+		maxResultChars: READ_PAGE_RESULT_CHARS,
+		run: readPageTool,
 	},
 	// 站内检索与 /find 用的是同一份定义（含 categories / recent 两个模式）。
 	// 访客问「你写过关于 XX 的吗」这类站内问题时用它 —— 站内的事不要用 web_search 去搜。
