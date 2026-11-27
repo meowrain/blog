@@ -386,3 +386,129 @@ a.link-card
     .link-card-desc
       -webkit-line-clamp: 2
       font-size: 0.78rem
+
+/* ---------------------------------------------------------------------------
+ * 来源脚注（/chat/ 的气泡里，见 src/utils/citations.ts）
+ *
+ * 正文里的外链被前端换成 `[n](url)`，`link_open` 规则把这条链接包成 `<sup>`，
+ * 气泡底部再集中列出来源。配色沿用变量、不写死颜色，亮暗自动跟随；
+ * 字号比正文小一档、对比度更低，不跟正文抢注意力。
+ * ------------------------------------------------------------------------- */
+
+/* 上标编号：贴着文字，不撑行高，编号本身不虚线下划线。
+ *
+ * 选择器要写满三段类名：markdown.css 里 `a:not(.no-styling)` 那条 @apply 出来的
+ * 规则是「2 类 + 1 元素」，而本文件被排在它前面 —— 同优先级时后来的赢。
+ * `.chat-md.custom-md a.md-cite` 是「3 类 + 1 元素」，压得住。 */
+.chat-md.custom-md a.md-cite
+  display: inline
+  padding: 0 !important
+  margin: 0 !important
+  background-image: none
+  /* 抬升交给外层 <sup>（浏览器默认行为），这里只调字号 / 颜色；
+     自己再来一次 vertical-align: super 会叠成两级，编号飞得太高 */
+  font-size: 0.72em
+  font-weight: 600
+  line-height: 1
+  vertical-align: baseline
+  text-decoration: none !important
+  text-underline-offset: 2px
+  color: var(--btn-content)
+
+  &:hover
+    text-decoration: underline !important
+    text-decoration-thickness: 1px
+
+/* 站点给正文 a 加了 `before:` 的悬停热区，上标上会顶出一块色斑，这里关掉 */
+.chat-md.custom-md a.md-cite::before
+  display: none !important
+
+/* <sup> 会把行高顶开，气泡里行距本来就紧，这里收回一点 */
+.chat-md sup
+  line-height: 1
+  font-size: 1em
+
+/* 配色说明：
+ *
+ * 气泡里没有 @tailwindcss/typography 的 `prose`，`--tw-prose-body` 在这套 DOM 里是
+ * 未定义的 —— 拿它当 color 会退化成继承。所以这里显式给色：正文那一档和气泡的
+ * `text-90` 对齐（黑 90% / 白 90%），编号与域名走主题色 --btn-content。
+ * 每层各自设色，不靠父级 opacity 一刀切压暗：小字叠两层半透明就糊了。 */
+.chat-cites
+  margin-top: 0.6rem
+  padding-top: 0.5rem
+  border-top: 1px dashed var(--line-divider)
+  font-size: 0.72rem
+  line-height: 1.5
+  color: rgba(0, 0, 0, 0.72)
+
+:root.dark .chat-cites
+  color: rgba(255, 255, 255, 0.72)
+
+.chat-cites-label
+  display: block
+  margin-bottom: 0.3rem
+  font-size: 0.68rem
+  letter-spacing: 0.06em
+  color: var(--btn-content)
+
+.chat-cites-list
+  margin: 0
+  padding: 0
+  list-style: none
+  display: flex
+  flex-direction: column
+  gap: 0.22rem
+
+.chat-cites-item
+  margin: 0
+  padding: 0
+
+.chat-cites-link
+  display: flex
+  align-items: baseline
+  gap: 0.4rem
+  min-width: 0
+  padding: 0.1rem 0
+  border-radius: 0.3rem
+  color: inherit
+  text-decoration: none !important
+  transition: color 0.15s ease
+
+  &:hover
+    text-decoration: none !important
+    color: rgba(0, 0, 0, 0.9)
+
+    .chat-cites-title
+      text-decoration: underline
+      text-decoration-thickness: 1px
+
+.chat-cites-n
+  flex: 0 0 auto
+  min-width: 1.1rem
+  font-variant-numeric: tabular-nums
+  font-weight: 600
+  color: var(--btn-content)
+
+/* 长标题一行截断，完整网址在 title 属性里。
+   标题吃掉剩余宽度（flex: 1 1 auto），域名固定在右边 —— 窄屏上标题自然缩，
+   不要改成换行：那会把一条来源拉成三行，列表比正文还高。 */
+.chat-cites-title
+  flex: 1 1 auto
+  min-width: 0
+  overflow: hidden
+  white-space: nowrap
+  text-overflow: ellipsis
+  overflow-wrap: anywhere
+
+.chat-cites-host
+  flex: 0 0 auto
+  max-width: 40%
+  overflow: hidden
+  white-space: nowrap
+  text-overflow: ellipsis
+  font-size: 0.68rem
+  opacity: 0.8
+
+:root.dark .chat-cites-link:hover
+  color: rgba(255, 255, 255, 0.9)

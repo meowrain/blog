@@ -27,14 +27,19 @@ import {
 	checkImageBudget,
 	mirrorForRequest,
 } from "@utils/chat-images";
-import { wrapMarkdownTables } from "@utils/markdown-table";
+import {
+	type CitationSource,
+	type WebResult,
+	buildCitationsForTexts,
+	extractWebResults,
+} from "@utils/citations";
+import { renderMarkdown } from "@utils/chat-markdown";
 import {
 	estimateCost,
 	formatCost,
 	formatTokens,
 	hasUsage,
 } from "@utils/usage-cost";
-import MarkdownIt from "markdown-it";
 import { tick, untrack } from "svelte";
 import { slide } from "svelte/transition";
 import type { ChatConfig } from "../../types/config";
@@ -206,22 +211,6 @@ function migrateLegacy(): ConversationMeta[] {
 	return seeded;
 }
 
-const md = new MarkdownIt({ breaks: true, linkify: true });
-wrapMarkdownTables(md);
-// 正文里的外链一律新窗口打开（站内相对链接照旧）
-const defaultLinkOpen =
-	md.renderer.rules.link_open ??
-	((tokens, idx, options, _env, self) =>
-		self.renderToken(tokens, idx, options));
-md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-	const href = tokens[idx].attrGet("href") ?? "";
-	if (/^https?:\/\//i.test(href)) {
-		tokens[idx].attrSet("target", "_blank");
-		tokens[idx].attrSet("rel", "noopener noreferrer");
-	}
-	return defaultLinkOpen(tokens, idx, options, env, self);
-};
-
 /** 输入框里待发的那条（全局一份：切会话时清空，见 design 决策 7） */
 let input = $state("");
 let listEl = $state<HTMLDivElement | null>(null);
@@ -302,6 +291,40 @@ function setStick(value: boolean) {
 	patchCurrent((rt) => {
 		rt.stickToBottom = value;
 	});
+}
+
+// ── 来源脚注：正文外链 → `[n]` 上标 + 气泡底部来源列表 ───────────────────
+
+/**
+ * 一条 assistant 消息的正文渲染结果。
+ *
+ * 编号必须**跨 text part 连续**：工具调用前后各有一段正文，第二段不能又从 1 开始。
+ * 所以整条消息的 text part 一起交给 `buildCitationsForTexts`，它在内部只开一张编号表。
+ * 依赖只到 `m`（`$derived.by` 会自己追 `m.parts` 的字段），流式追加文字时会重算。
+ */
+function citedParts(m: AssistantMsg): {
+	htmls: string[];
+	sources: CitationSource[];
+} {
+	const texts = m.parts.map((p) => (p.kind === "text" ? p.content : null));
+	// 同轮的联网搜索结果拿来补标题（按 URL 匹配，匹配不到就用链接文字 / 域名）
+	const webResults: WebResult[] = [];
+	for (const p of m.parts) {
+		if (p.kind !== "tool" || p.name !== "web_search") continue;
+		webResults.push(...extractWebResults(p.content));
+	}
+	const cited = buildCitationsForTexts(
+		texts.filter((t): t is string => t !== null),
+		webResults,
+	);
+	let cursor = 0;
+	const htmls = texts.map((text) => {
+		if (text === null) return "";
+		// parts 与入参一一对应；万一错位也别让整轮渲染炸掉（`?? text` 兜底）
+		const piece = cited.parts[cursor++];
+		return renderMarkdown(piece?.markdown ?? text, cited.links);
+	});
+	return { htmls, sources: cited.sources };
 }
 
 /** 站内文章走卡片（见 ChatPostCards），这里只挑外链和单页结果 */
@@ -1838,6 +1861,8 @@ $effect(() => {
 								{/if}
 							</div>
 						{:else}
+							<!-- 编号跨 text part 连续，所以整条消息一次算完（见 citedParts） -->
+							{@const cited = citedParts(m)}
 							<div class="chat-msg-in mb-6 flex gap-3">
 								<!-- 只有正在生成的那一轮头像在动，翻历史的时候不会满屏都在跳 -->
 								<ChatOrb
@@ -1928,11 +1953,36 @@ $effect(() => {
 												<RadioCard card={stray} />
 											{:else}
 												<div class="chat-md custom-md text-[0.92rem] leading-relaxed text-90">
-													{@html md.render(part.content)}
+													<!-- 脚注锚点由 `link_open` 规则渲染成上标，见文件头 -->
+													{@html cited.htmls[pi]}
 												</div>
 											{/if}
 										{/if}
 									{/each}
+
+									{#if cited.sources.length}
+										<!-- 来源列表：整条消息共用一份，编号与正文上标一一对应 -->
+										<div class="chat-cites">
+											<span class="chat-cites-label">来源</span>
+											<ol class="chat-cites-list">
+												{#each cited.sources as source (source.n)}
+													<li class="chat-cites-item">
+														<a
+															class="chat-cites-link"
+															href={source.url}
+															target="_blank"
+															rel="noopener noreferrer"
+															title={source.url}
+														>
+															<span class="chat-cites-n">{source.n}</span>
+															<span class="chat-cites-title">{source.title}</span>
+															<span class="chat-cites-host">{source.domain}</span>
+														</a>
+													</li>
+												{/each}
+											</ol>
+										</div>
+									{/if}
 
 									{#if usageScope === "message" && hasUsage(m.usage)}
 										<!--
