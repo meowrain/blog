@@ -6,6 +6,7 @@ import {
 	pushText,
 	pushTool,
 } from './_collector';
+import { planToolRound } from './_rounds';
 
 /**
  * 手写的 OpenAI 风格 tool loop —— 刻意不引任何三方包（deepagents / langchain 那套在这台
@@ -51,7 +52,16 @@ export interface HistoryMessage {
 /** 运行时提示：发在正文之前，前端渲染成消息区顶部的一条细提示 */
 export interface LoopNotice {
 	level: 'info' | 'warn';
-	code: 'web_disabled' | 'vision_disabled' | 'image_failed';
+	/**
+	 * `tool_suppressed`：兜底轮次的工具调用被丢弃（见 _rounds.ts 的判定表）。
+	 * `image_too_large`：图片被体积闸门挡掉（assistant/index.ts 已在用，早先漏在这张联合外面）。
+	 */
+	code:
+		| 'web_disabled'
+		| 'vision_disabled'
+		| 'image_failed'
+		| 'image_too_large'
+		| 'tool_suppressed';
 	message: string;
 }
 
@@ -103,7 +113,11 @@ export interface ToolLoopOptions {
 	/** 每个请求一份的可变状态，原样传给工具的 run() */
 	ctx?: unknown;
 	signal?: AbortSignal;
-	/** 含最后一次「不给工具」的收尾轮 */
+	/**
+	 * **含最后一次「不给工具」的收尾轮**的总请求数，不是工具轮数。
+	 * 默认 4 = 3 轮给工具 + 1 轮收尾。要跑完整工具链的路由（电台点歌）得显式调大，
+	 * 见 assistant/index.ts 里的注释。
+	 */
 	maxIterations?: number;
 	/** 整轮工具结果累计进上下文的字符上限，默认 MAX_TOOL_CONTEXT_CHARS */
 	maxToolContextChars?: number;
@@ -240,14 +254,32 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 	const usage = { input: 0, output: 0 };
 	let rounds = 0;
 	let toolCalls = 0;
+	/**
+	 * 循环上界在 maxIterations 之外还要留三格兜底请求。
+	 *
+	 * 兜底每一步都是一次**额外请求**，而上界是按请求数算的：
+	 * 空转补问（一轮）+ 补问后模型终于发起的工具轮（一轮）+ 收尾轮补执行（一轮），
+	 * 再加上补执行之后必须有的那轮纯文本收尾 —— 最多会顶出 3 格。
+	 * 按 2 格算会踩到这条坑：补跑出来的工具结果落在循环外面，模型没机会写回答，
+	 * 卡片出了、正文空着，等于白补。
+	 */
+	const extraBudget = 3;
+	/** 收尾轮的「补执行」机会：全局只有一次，无限补等于没有上限 */
+	let graceUsed = false;
+	/** 空转补问机会：同样只有一次 */
+	let emptyRetried = false;
+	/** 下一轮是否无视轮次强行把工具递回去（空转补问专用） */
+	let forceTools = false;
 
 	for (const notice of opts.notices ?? []) {
 		yield sseEvent({ type: 'notice', level: notice.level, code: notice.code, message: notice.message });
 	}
 
-	for (let round = 0; round < maxIterations; round++) {
-		// 最后一轮不给工具，保证用户一定拿到一句最终回答
-		const allowTools = round < maxIterations - 1;
+	for (let round = 0; round < maxIterations + extraBudget; round++) {
+		// 最后一轮不给工具，保证用户一定拿到一句最终回答；空转补问的那一轮例外 ——
+		// 空转通常正是因为该调的没调（搜到歌没出卡），不把工具递回去它还是动不了。
+		const allowTools = forceTools || round < maxIterations - 1;
+		forceTools = false;
 		rounds = round + 1;
 
 		let text = '';
@@ -361,7 +393,74 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 		}
 
 		const pending = calls.filter(Boolean);
-		if (!allowTools || !pending.length) break; // 有最终回答，收工
+		// 该执行、该收工、该丢弃、还是该补问一次 —— 判定全在 _rounds.ts（零 import，有单测）
+		const action = planToolRound({
+			allowTools,
+			pending: pending.length,
+			graceUsed,
+			said: text.trim().length > 0,
+			emptyRetried,
+		});
+
+		if (action === 'finish') break; // 有最终回答，收工
+
+		if (action === 'retry') {
+			// 既没说也没调：不是答完了，是活儿没干完（典型是搜到歌却没出卡）。
+			// 补问一次，并把工具重新递回去；再来一轮还空着才认。
+			emptyRetried = true;
+			forceTools = true;
+			logger.log('empty round %d, asking again with tools', rounds);
+			continue;
+		}
+
+		if (action === 'suppress') {
+			// 补执行那次用完了还在要工具：只能丢，但不能「静默」地丢 ——
+			// 一句提示 + 如实声明调用（否则下一轮上游会因 tool 消息指向未声明的 id 报 400）。
+			logger.log('tool calls suppressed on round %d (%d call(s))', rounds, pending.length);
+			yield sseEvent({
+				type: 'notice',
+				level: 'warn',
+				code: 'tool_suppressed',
+				message: '这一轮的工具次数用完了，卡片没能生成，再问一次通常就好了。',
+			});
+			messages.push({
+				role: 'assistant',
+				content: text,
+				tool_calls: pending.map((c) => ({
+					id: c.id,
+					type: 'function',
+					function: { name: c.name, arguments: c.args },
+				})),
+			});
+			for (const call of pending) {
+				const summary = '这一轮的工具次数用完了，这次调用没有执行';
+				yield sseEvent({ type: 'tool_call', id: call.id, name: call.name, arguments: call.args });
+				// 界面上的工具片段在等一条结果，不给会一直转圈；这里如实说没执行
+				yield sseEvent({
+					type: 'tool_result',
+					id: call.id,
+					name: call.name,
+					ok: false,
+					summary,
+					content: JSON.stringify({ error: 'tool budget exhausted' }),
+				});
+				pushTool(collector, { id: call.id, name: call.name, args: call.args, summary, content: '', ok: false });
+				messages.push({
+					role: 'tool',
+					tool_call_id: call.id,
+					content: JSON.stringify({ error: '本轮工具预算已用尽，这条调用没有执行' }),
+				});
+				toolMessages.push({ index: messages.length - 1, cap: MAX_TOOL_RESULT_CHARS });
+			}
+			break;
+		}
+
+		// action === 'run'。收尾轮里还有调用：这次是补执行（只此一次），
+		// 下一轮是不给工具的纯文本收尾，模型才有机会把串词写出来。
+		if (!allowTools) {
+			graceUsed = true;
+			logger.log('grace round %d: running %d late call(s)', rounds, pending.length);
+		}
 
 		// 超过单轮上限的调用：不执行，但如实回灌一条说明，模型才知道自己被截了
 		const executable = pending.slice(0, MAX_TOOL_CALLS_PER_TURN);

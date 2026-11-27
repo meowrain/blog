@@ -346,6 +346,12 @@ export async function onRequest(context: any) {
 				collector,
 				logger,
 				notices,
+				// maxIterations 是「含最后一轮不给工具的收尾轮」的总请求数，不是工具轮数。
+				// 电台全链路要 4 次调用：题材词先 web_search 查风格 → radio_tracks 找歌 →
+				// radio_ambience 查此刻 → 至少一首 radio_play 出卡，之后还要一轮写串词。
+				// 默认 4（只能调 3 轮工具）正好卡在第 4 次上，原先那里静默丢弃、播放卡出不来。
+				// 6 = 4 次工具 + 1 轮收尾 + 1 格余量（模型有时会多绕一次搜索）。
+				maxIterations: 6,
 				onVisionUnsupported: () => {
 					visionState.visionOk = false;
 				},
