@@ -61,6 +61,8 @@ if (!ogImage) {
 // Swup can update the body for each page visit, but it's after the page transition, causing a delay for banner height change
 // so use Swup hooks instead to change the height immediately when a link is clicked
 const isHomePage = pathsEqual(Astro.url.pathname, url("/"));
+// /chat/ 是唯一需要 interactive-widget 的页面（理由见下面 viewport meta 上的注释）
+const isChatPage = pathsEqual(Astro.url.pathname, url("/chat/"));
 
 // 音乐播放器的接口地址：线上走 EdgeOne 云函数，本地 dev 由 dev-music-api 中间件接住
 const musicApiBase = import.meta.env.PUBLIC_MUSIC_API_BASE || "/api/music";
@@ -198,7 +200,23 @@ const bannerOffset =
     <meta property="og:image:height" content="630" />
     <meta name="twitter:image" content={ogImage} />
 
-    <meta name="viewport" content="width=device-width" />
+    <!--
+      interactive-widget 只在 /chat/ 挂：它决定软键盘弹起时布局视口（dvh）怎么变。
+      resizes-content 让 Android Chrome 把可视区直接缩掉，聊天面板的高度算得对。
+
+      全站不加，是因为它改的是「键盘弹起时整页怎么排」这类全局行为：文章页的
+      搜索框、快捷键面板、图集这些固定定位的东西都按原来的 resizes-visual 调的，
+      没在真机上逐个走过，不动它们更稳。判断依据：没输入框的页面本来就不受影响，
+      但输入框只集中在搜索/弹层，收益和风险都不在那边 —— 只有聊天页真的被键盘挡住。
+      Swup 开了 updateHead，客户端跳页时这个 meta 会跟着换。
+      注意 iOS Safari 至今不支持这个属性，真正的修法在 ChatPanel 里的 visualViewport 补偿。
+    -->
+    <meta
+      name="viewport"
+      content={isChatPage
+        ? "width=device-width, interactive-widget=resizes-content"
+        : "width=device-width"}
+    />
     <meta name="generator" content={Astro.generator} />
     <!-- 访问量统计改用自建方案（/api/stats/*），旧的 umami-share.js 已删除。 -->
     <!-- <script
@@ -1027,9 +1045,14 @@ const bannerOffset =
   }
 
   /* 面板高度按「一屏 - 顶栏 - 一点呼吸」算，底板顶边在 5.5rem（见 mainPanelTop）。
-     页脚不删：备案号这类信息得留着，它自然落在面板下面，往下滚一点就能看到。 */
+     页脚不删：备案号这类信息得留着，它自然落在面板下面，往下滚一点就能看到。
+
+     min() 那半边是软键盘兜底：iOS Safari 不认 interactive-widget，键盘只缩
+     visual viewport，100dvh 原地不动，输入框就被压在键盘下面。ChatPanel 量出
+     「面板顶边到可见视口底边」还剩多少，以 --chat-visible-h 写在 .chat-shell 自身；
+     没这个变量时（桌面 / Android / 没弹键盘）退回 100dvh 那套算法。 */
   body:has(#chat-page) .chat-shell {
-    height: calc(100dvh - 5.5rem - 1rem);
+    height: min(calc(100dvh - 5.5rem - 1rem), var(--chat-visible-h, 100dvh));
   }
 
   /* ---------------- 阅读布局：标准 / 宽屏 / 沉浸 ----------------

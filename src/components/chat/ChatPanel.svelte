@@ -132,7 +132,14 @@ type Attachment = {
 const convKey = "eo_chat_conversation_id";
 const listKey = "eo_chat_conversations";
 
-const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+/** 输入框长高的上限，必须和 .chat-input 的 `max-height: 160px` 一致（见 autoGrow） */
+const MAX_INPUT_H = 160;
+/** 软键盘弹起判据：可见高度比窗口矮这么多才算（URL 栏伸缩通常远小于 80px） */
+const KEYBOARD_MIN_DELTA = 80;
+/** 补偿高度要扣掉的底部呼吸（与 Layout 里那条高度规则里的 1rem 对齐） */
+const VISIBLE_GAP = 16;
+/** 可见区太矮时不做补偿，交给页面自己滚 */
+const KEYBOARD_MIN_ROOM = 200;
 
 /**
  * 工具名 → 界面上说人话的标签。
@@ -267,6 +274,7 @@ function renderPart(content: string, links?: Map<string, number>): string {
 }
 /** 输入框里待发的那条（全局一份：切会话时清空，见 design 决策 7） */
 let input = $state("");
+let shellEl = $state<HTMLDivElement | null>(null);
 let listEl = $state<HTMLDivElement | null>(null);
 let inputEl = $state<HTMLTextAreaElement | null>(null);
 let fileEl = $state<HTMLInputElement | null>(null);
@@ -279,12 +287,47 @@ let currentId = $state("");
  * 组件是 client:only 的，初始化时就能问 matchMedia —— 不要先写 true 再在 $effect 里改，
  * 那样手机端会先闪一下抽屉再收回去。
  */
+const XLP_QUERY = "(min-width: 1280px)";
 let historyOpen = $state(
-	typeof window !== "undefined" &&
-		window.matchMedia("(min-width: 1280px)").matches,
+	typeof window !== "undefined" && window.matchMedia(XLP_QUERY).matches,
 );
+/**
+ * 桌面端（xl 以上）。移动端那份抽屉在 DOM 里一直存在、只是被 `xl:hidden` 藏掉，
+ * 它照样会收到 open 并去锁 body —— 桌面端 page 就滚不动了。所以宽度这层要单独判一次：
+ * 宽屏时把移动端抽屉的 open 直接压成 false。
+ */
+let wide = $state(
+	typeof window !== "undefined" && window.matchMedia(XLP_QUERY).matches,
+);
+
+$effect(() => {
+	const mq = window.matchMedia(XLP_QUERY);
+	function onChange(e: MediaQueryListEvent) {
+		wide = e.matches;
+	}
+	mq.addEventListener("change", onChange);
+	return () => mq.removeEventListener("change", onChange);
+});
+/**
+ * 触摸设备判定。用它而不是 `max-md`：iPad 竖屏 768px 宽、桌面窄窗口 375px 宽都真实存在，
+ * 真正决定「有没有 Shift 键、要不要 16px 字号防 iOS 缩放」的是输入方式，不是宽度。
+ * 组件是 client:only 的，这里可以直接问 matchMedia。
+ */
+let coarse = $state(
+	typeof window !== "undefined" &&
+		window.matchMedia("(pointer: coarse)").matches,
+);
+
+// 接了外接鼠标 / 拔掉平板键盘，输入方式会变，回车行为和提示文案跟着变就行
+$effect(() => {
+	const mq = window.matchMedia("(pointer: coarse)");
+	function onChange(e: MediaQueryListEvent) {
+		coarse = e.matches;
+	}
+	mq.addEventListener("change", onChange);
+	return () => mq.removeEventListener("change", onChange);
+});
 let attachments = $state<Attachment[]>([]);
-let processing = $state(false);
 let dragging = $state(false);
 /**
  * 正在编辑的 user 消息。带上 `sessionId`：切走再切回来不该还停在那条上，
@@ -293,6 +336,22 @@ let dragging = $state(false);
 let editing = $state<{ sessionId: string; index: number } | null>(null);
 /** 编辑框里的草稿（全局一份，和输入区同理：一次只编辑一条） */
 let editDraft = $state("");
+
+/**
+ * 正在解码 / 压缩的图片数。它们还没进 attachments，但「处理中」要算上它们，
+ * 否则压缩这一步的空窗期里发送按钮是可点的，那几张图就被悄悄丢了。
+ */
+let pendingOps = $state(0);
+
+/**
+ * 有没有图还在路上：解码 / 压缩中，或者已经有槽位但还没转成 data URL。
+ *
+ * 一律算出来而不是各处手写赋值 —— 漏改一处就会「按钮可点但图还没准备好」，
+ * 用户点发送时那几张图被悄悄丢掉（旧实现踩过这个坑）。
+ */
+let processing = $derived(
+	pendingOps > 0 || attachments.some((a) => a.status === "processing"),
+);
 
 /**
  * 当前会话的运行时（只读视图）。
@@ -447,9 +506,28 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 	});
 }
 
+/** 报错时别只丢一个 MIME：HEIC 是 iPhone 用户唯一认得的说法 */
+function imageFormatLabel(file: File): string {
+	if (/hei[cf]/i.test(file.type) || /\.(hei[cf])$/i.test(file.name))
+		return "HEIC/HEIF";
+	const sub = file.type.split("/")[1];
+	return sub ? sub.toUpperCase() : file.name || "未知格式";
+}
+
+/** 解不开、又不能原样直传时的可读错误 */
+function imageFormatError(file: File): Error {
+	return new Error(
+		`这张图是 ${imageFormatLabel(file)}，浏览器解不开。换成 JPG / PNG 再试（iPhone 可在「设置 → 相机 → 格式」里选「兼容性最佳」）。`,
+	);
+}
+
 /**
  * 按给定档位压一次。环境缺 `createImageBitmap` / `OffscreenCanvas` 时原样退回 ——
  * 这条路的输出体积由 `compressToDataUrl` 的闸门兜着，别在这里假设"压了就会变小"。
+ *
+ * 这里同时是**格式闸门**：选择框放开到 `image/*`（iPhone 相册里 HEIC 才选得中），
+ * 服务端只认 png / jpeg / webp / gif 的字节头。能解码就重编码成 JPEG，格式问题就地消掉；
+ * 解不开就只剩「服务端本来就认的原图」这一条路，其余当场抛可读错误（见 imageFormatError）。
  */
 async function shrink(file: File, step: CompressStep): Promise<Blob> {
 	// GIF 不走 canvas：重编码只剩第一帧，动图就没了；反正它也压不小
@@ -457,8 +535,10 @@ async function shrink(file: File, step: CompressStep): Promise<Blob> {
 	if (
 		typeof createImageBitmap !== "function" ||
 		typeof OffscreenCanvas !== "function"
-	)
-		return file;
+	) {
+		if (SERVER_IMAGE_TYPES.includes(file.type)) return file;
+		throw imageFormatError(file);
+	}
 	let bitmap: ImageBitmap | null = null;
 	try {
 		bitmap = await createImageBitmap(file);
@@ -470,7 +550,11 @@ async function shrink(file: File, step: CompressStep): Promise<Blob> {
 		const height = Math.max(1, Math.round(bitmap.height * scale));
 		const canvas = new OffscreenCanvas(width, height);
 		const ctx = canvas.getContext("2d");
-		if (!ctx) return file;
+		if (!ctx) {
+			// 拿不到 2d 上下文：同样是「解不开」，走同一条兜底
+			if (SERVER_IMAGE_TYPES.includes(file.type)) return file;
+			throw imageFormatError(file);
+		}
 		// JPEG 没有透明通道，先铺白底，否则 png 的透明区域会变黑
 		ctx.fillStyle = "#ffffff";
 		ctx.fillRect(0, 0, width, height);
@@ -480,11 +564,19 @@ async function shrink(file: File, step: CompressStep): Promise<Blob> {
 			quality: step.quality,
 		});
 		return blob.size && blob.size < file.size ? blob : file;
-	} catch {
-		return file;
+	} catch (e) {
+		// 解不开：多半是浏览器不支持的格式（HEIC 在部分浏览器上就会走到这里）。
+		// 我们已经自己抛的格式错误原样往上走，别被包成「这张图处理失败」。
+		if (e instanceof Error && e.message.includes("浏览器解不开")) throw e;
+		if (SERVER_IMAGE_TYPES.includes(file.type)) return file;
+		throw imageFormatError(file);
 	} finally {
 		bitmap?.close?.();
 	}
+}
+
+function formatMB(bytes: number): string {
+	return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
 }
 
 /**
@@ -523,15 +615,19 @@ async function addFiles(files: File[] | FileList) {
 	}
 	const accepted: File[] = [];
 	for (const file of list.slice(0, room)) {
-		if (!ACCEPTED_TYPES.includes(file.type)) {
+		// 格式不在选择框里也能从拖拽 / 粘贴进来，先挡掉明显不是图片的
+		if (!file.type.startsWith("image/")) {
 			pushNotice(
 				"warn",
-				`不支持这个格式：${file.name || file.type || "未知"}（只收 png / jpeg / webp / gif）。`,
+				`不是图片：${file.name || file.type || "未知"}。只收图片文件。`,
 			);
 			continue;
 		}
 		if (file.size > MAX_SOURCE_BYTES) {
-			pushNotice("warn", `${file.name || "这张图"} 超过 5MB，压缩后再试。`);
+			pushNotice(
+				"warn",
+				`${file.name || "这张图"} 是 ${formatMB(file.size)}，超过 5MB，压缩后再试。`,
+			);
 			continue;
 		}
 		accepted.push(file);
@@ -553,11 +649,12 @@ async function addFiles(files: File[] | FileList) {
 		attachments = [...attachments, slot];
 		return slot;
 	});
-	processing = true;
-
 	// 串行处理：三张图很快，而并行会让"整轮合计体积"这道闸门互相看不见对方
 	for (let i = 0; i < accepted.length; i++) {
 		const slot = slots[i];
+		// 计数增减而不是一次性赋值：解码这条 await 期间用户可能又选了一批图，
+		// 直接赋值会把上一批还在路上的那几张从账上抹掉
+		pendingOps += 1;
 		try {
 			const dataUrl = await compressToDataUrl(accepted[i]);
 			// 期间用户可能已经把这张删了：那就别再加回去
@@ -585,23 +682,22 @@ async function addFiles(files: File[] | FileList) {
 					: a,
 			);
 			pushNotice("warn", `图片没发出去：${message}`);
+		} finally {
+			pendingOps -= 1;
 		}
 	}
-	processing = attachments.some((a) => a.status === "processing");
 }
 
 function removeAttachment(id: string) {
 	const target = attachments.find((a) => a.id === id);
 	if (target?.preview.startsWith("blob:")) URL.revokeObjectURL(target.preview);
 	attachments = attachments.filter((a) => a.id !== id);
-	processing = attachments.some((a) => a.status === "processing");
 }
 
 function clearAttachments() {
 	for (const a of attachments)
 		if (a.preview.startsWith("blob:")) URL.revokeObjectURL(a.preview);
 	attachments = [];
-	processing = false;
 }
 
 function onPaste(e: ClipboardEvent) {
@@ -1413,7 +1509,7 @@ function dequeue(sessionId: string, id: string) {
 function submit() {
 	if (!currentId || restoring) return;
 	// 上传没完成的图先别发（排队时同理，不然排进去的是一张空图）
-	if (processing || attachments.some((a) => a.status === "processing")) return;
+	if (processing) return;
 	const q = input.trim();
 	const images = attachments
 		.filter((a) => a.status === "done" && a.dataUrl)
@@ -1596,6 +1692,7 @@ async function restore(sessionId = currentId) {
 }
 
 /**
+/**
  * 编辑态只在「那条消息还在、还在看这条会话」时成立。
  *
  * 切走、清空、或者被一次重答/截断顶掉之后，`editing` 里存的下标就指向别的东西了 ——
@@ -1616,11 +1713,18 @@ $effect(() => {
 	}
 });
 
-/** 输入框跟着内容长高，最多到 10rem */
+/**
+ * 输入框跟着内容长高，最多到 MAX_INPUT_H。
+ *
+ * 上限和 .chat-input 里的 `max-height: 160px` 是同一个数，改一个就得改另一个。
+ * 两者都写 px 是有原因的：`<html>` 在移动端是 text-[12px]，rem 会缩水到 120px，
+ * 和内联 height 对不上就会出现滚动错位。触屏字号 16px、行高 1.625 = 一行 26px，
+ * 160px 大约 6 行；超出之后由 textarea 自己滚（默认 overflow-y: auto）。
+ */
 function autoGrow() {
 	if (!inputEl) return;
 	inputEl.style.height = "auto";
-	inputEl.style.height = `${Math.min(inputEl.scrollHeight, 160)}px`;
+	inputEl.style.height = `${Math.min(inputEl.scrollHeight, MAX_INPUT_H)}px`;
 }
 
 /** 当前会话标题（索引里没有就是「新对话」） */
@@ -1630,7 +1734,6 @@ let currentTitle = $derived(
 
 let canSend = $derived(
 	!processing &&
-		!attachments.some((a) => a.status === "processing") &&
 		!!(input.trim() || attachments.some((a) => a.status === "done")),
 );
 
@@ -1786,6 +1889,59 @@ $effect(() => {
 	window.addEventListener("storage", onStorage);
 	return () => window.removeEventListener("storage", onStorage);
 });
+
+/**
+ * 软键盘补偿。
+ *
+ * 两条路子各管一半：
+ * - Android Chrome 认 `<meta name="viewport" content="... interactive-widget=resizes-content">`，
+ *   键盘弹起时布局视口（dvh）会一起缩，`.chat-shell` 自己就算对了；
+ * - **iOS Safari 至今不支持 `interactive-widget`**，键盘只缩 visual viewport，
+ *   dvh 一点不变，dock 被压在键盘底下。只能自己量 `visualViewport.height`，
+ *   写成 `--chat-visible-h` 让 Layout 里那条高度规则去 min() 取小值。
+ *
+ * 判据里带 `KEYBOARD_MIN_DELTA`：只有「可见高度比窗口矮了一大截」才认成键盘。
+ * 不这么写的话，iOS 上地址栏收放时 vv.height 也会抖，面板会跟着一起抽。
+ * 捏合缩放（scale ≠ 1）时 vv.height 是缩放后的可见高度，拿它当布局高度只会让面板莫名变窄，
+ * 这时直接不写变量、退回 100dvh。
+ */
+$effect(() => {
+	const shell = shellEl;
+	const vv = window.visualViewport;
+	if (!shell || !vv) return;
+
+	function apply() {
+		if (!shell || !vv) return;
+		const zoomed = Math.abs(vv.scale - 1) > 0.01;
+		const shrunk = window.innerHeight - vv.height > KEYBOARD_MIN_DELTA;
+		if (zoomed || !shrunk) {
+			shell.style.removeProperty("--chat-visible-h");
+			return;
+		}
+		// 量的是「面板顶边到可见视口底边」这段：光有 vv.height 不够，
+		// 面板本身还顶在导航栏下面，键盘弹起时 iOS 也会把页面往上顶一截。
+		const top = shell.getBoundingClientRect().top;
+		const bottom = vv.offsetTop + vv.height;
+		const room = Math.floor(bottom - top - VISIBLE_GAP);
+		if (room < KEYBOARD_MIN_ROOM) {
+			// 键盘把可见区挤得比一条消息还矮：与其给出一个什么都放不下的高度，不如不写
+			shell.style.removeProperty("--chat-visible-h");
+			return;
+		}
+		shell.style.setProperty("--chat-visible-h", `${room}px`);
+	}
+
+	apply();
+	vv.addEventListener("resize", apply);
+	vv.addEventListener("scroll", apply);
+	window.addEventListener("resize", apply);
+	return () => {
+		vv.removeEventListener("resize", apply);
+		vv.removeEventListener("scroll", apply);
+		window.removeEventListener("resize", apply);
+		shell.style.removeProperty("--chat-visible-h");
+	};
+});
 </script>
 
 <!-- 输入区复用在两处：空态居中一份，有对话之后沉到底部一份 -->
@@ -1821,7 +1977,7 @@ $effect(() => {
 			<input
 				bind:this={fileEl}
 				type="file"
-				accept="image/png,image/jpeg,image/webp,image/gif"
+				accept="image/*"
 				multiple
 				class="hidden"
 				onchange={onFilePick}
@@ -1836,20 +1992,30 @@ $effect(() => {
 				<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[1.25rem]" />
 			</button>
 
+			<!--
+				字号交给 .chat-input 的样式表：iOS 在 font-size < 16px 的输入框获得焦点时会
+				整页放大且不缩回，那条规则按输入方式（而不是宽度）判定。
+				enterkeyhint 跟着回车行为走：桌面上 Enter 是发送，触屏上 Enter 是换行。
+			-->
 			<textarea
 				bind:this={inputEl}
 				id="chat-page-input"
 				name="chat-message"
 				rows="1"
-				class="chat-input max-h-40 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-1 py-2 text-[0.92rem] leading-relaxed text-90 outline-none placeholder:text-black/35 dark:placeholder:text-white/35"
+				enterkeyhint={coarse ? "enter" : "send"}
+				class="chat-input min-h-9 min-w-0 flex-1 resize-none bg-transparent px-1 py-2 leading-relaxed text-90 outline-none placeholder:text-black/35 dark:placeholder:text-white/35"
 				bind:value={input}
 				placeholder={streaming
-					? "先把下一条写下来，答完自动发（Enter 排队）"
+					? coarse
+						? "先把下一条写下来，答完自动发"
+						: "先把下一条写下来，答完自动发（Enter 排队）"
 					: "问点什么…"}
 				oninput={autoGrow}
 				onpaste={onPaste}
 				onkeydown={(e) => {
-					if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+					// 触摸设备没有 Shift 键，Enter 只能用来换行，发送交给右边的按钮；
+					// 判据是 pointer: coarse 而不是屏宽 —— 桌面窄窗口的 Shift+Enter 照旧。
+					if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !coarse) {
 						e.preventDefault();
 						submit();
 					}
@@ -1878,7 +2044,7 @@ $effect(() => {
 				<button
 					class="chat-send flex h-9 w-9 shrink-0 items-center justify-center rounded-full disabled:opacity-35"
 					disabled={!canSend}
-					title="发送（Enter）"
+					title={coarse ? "发送" : "发送（Enter）"}
 					aria-label="发送"
 					onclick={submit}
 				>
@@ -1889,7 +2055,7 @@ $effect(() => {
 	</div>
 {/snippet}
 
-<div class="chat-shell relative flex h-[calc(100dvh-13rem)] min-h-[30rem] overflow-hidden rounded-[1.5rem]">
+<div bind:this={shellEl} class="chat-shell relative flex h-[calc(100dvh-13rem)] overflow-hidden rounded-[1.5rem]">
 	<ChatHistory
 		inline
 		open={historyOpen}
@@ -1907,8 +2073,13 @@ $effect(() => {
 	/>
 
 	<div class="relative flex min-w-0 flex-1 flex-col">
-		<!-- 顶栏：标题 + 能力说明 + 操作 -->
-		<header class="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
+		<!--
+			顶栏：标题 + 能力说明 + 操作。
+			320px 宽上「列表 32 + 清空 71 + 新对话 83 + 间距内边距 48」就把标题挤到 86px，
+			所以窄屏把「清空」收成纯图标（同名动作在会话抽屉里也有），并收紧间距；
+			sm 以上恢复带文字的样子。
+		-->
+		<header class="flex h-14 shrink-0 items-center gap-1.5 px-2 sm:gap-2 sm:px-4">
 			<button
 				class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-black/75 dark:text-white/45 dark:hover:bg-white/10 dark:hover:text-white/85 xl:hidden"
 				aria-label="会话列表"
@@ -1938,18 +2109,18 @@ $effect(() => {
 			</div>
 
 			<button
-				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-3 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
+				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
 				title="清空这条会话的消息，保留会话本身"
 				aria-label="清空会话消息"
 				disabled={!canMutate({ status: current.status, isCurrent: true }) || !msgs.length}
 				onclick={() => void clearCurrent(currentId)}
 			>
 				<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[1.05rem]" />
-				清空
+				<span class="hidden sm:inline">清空</span>
 			</button>
 
 			<button
-				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-3 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
+				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2.5 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
 				title="开始一段新对话（当前这条会继续在后台跑）"
 				onclick={newChat}
 			>
@@ -2382,17 +2553,23 @@ $effect(() => {
 						{@render composer()}
 					</div>
 					<p class="mt-2 text-center text-[0.66rem] text-black/30 dark:text-white/30">
-						Enter 发送 · Shift + Enter 换行 · 图片可直接粘贴或拖进来
+						{#if coarse}
+							点右下角发送 · 回车换行 · 图片可从相册选
+						{:else}
+							Enter 发送 · Shift + Enter 换行 · 图片可直接粘贴或拖进来
+						{/if}
 					</p>
 				</div>
 			{/if}
 		</div>
 	</div>
 
-	<!-- 窄屏抽屉：和常驻侧栏同一份组件，只是换成覆盖式布局 -->
+	<!-- 窄屏抽屉：和常驻侧栏同一份组件，只是换成覆盖式布局。
+	     open 用 wide 收一次口：这个节点在桌面端只是被 CSS 藏起来，逻辑上仍是「打开」，
+	     不拦一下它会去锁 body，桌面端整页就滚不动了。 -->
 	<div class="xl:hidden">
 		<ChatHistory
-			open={historyOpen}
+			open={historyOpen && !wide}
 			{conversations}
 			{currentId}
 			{statusOf}
@@ -2409,6 +2586,34 @@ $effect(() => {
 </div>
 
 <style>
+	/* ── 输入框 ───────────────────────────────────────────────────
+	   iOS Safari 在 font-size < 16px 的 input / textarea 上聚焦会整页放大，
+	   且不会自动缩回 —— 这是必现的。
+
+	   注意这里必须写 px，不能写 1rem：Layout 的 <html> 是
+	   `text-[12px] md:text-[16px]`，移动端 1rem 只有 12px，写 1rem 等于没修。
+	   判据用 pointer: coarse 而不是屏宽：iPad 竖屏 768px 也吃这条规则，
+	   桌面窄窗口则不该被放大字号。
+
+	   max-height 也写 px 并和 autoGrow() 的 MAX_INPUT_H 对齐：
+	   Tailwind 的 max-h-40 是 10rem，移动端只有 120px，而 autoGrow 上限是 160px，
+	   对不上就会出现「内联 height 被 max-height 截掉、内容却按 160px 算」的滚动错位。 */
+	.chat-input {
+		max-height: 160px;
+		font-size: 0.92rem;
+	}
+
+	@media (pointer: coarse) {
+		.chat-input {
+			font-size: 16px;
+		}
+	}
+
+	/* 滚到头别再传给外层页面：iOS 上「拉一下整页跟着弹」比没有惯性更烦人 */
+	.chat-list {
+		overscroll-behavior: contain;
+	}
+
 	.chat-shell {
 		/* 正文画布比页面底色亮一档（侧栏保持页面底色），靠明度分层而不是描边。
 		   不用 card-bg：磨砂主题下它是半透明的，两层会互相透视。 */

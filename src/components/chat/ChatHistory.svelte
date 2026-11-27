@@ -328,6 +328,23 @@ function onKeydown(e: KeyboardEvent) {
 		else close();
 	}
 }
+
+/**
+ * 抽屉盖上来时把外层页面也锁住。
+ *
+ * `overscroll-behavior` 只管「滚动容器到头了别再往祖先传」，管不了「手指按在
+ * 遮罩或抽屉头部时，根本没落在可滚容器上」——那种情况下页面照样跟着动。
+ * 所以除了给容器加 overscroll-behavior，这里再补一层 body 兜底。
+ * 只锁移动端抽屉（inline 是桌面端常驻列，不该动 body）。
+ */
+$effect(() => {
+	if (inline || !open) return;
+	const prev = document.body.style.overflow;
+	document.body.style.overflow = "hidden";
+	return () => {
+		document.body.style.overflow = prev;
+	};
+});
 </script>
 
 <svelte:window on:keydown={open || inline ? onKeydown : undefined} />
@@ -373,7 +390,7 @@ function onKeydown(e: KeyboardEvent) {
 					{#if editingId === c.id}
 						<input
 							bind:this={editEl}
-							class="w-full rounded-full border border-[var(--primary)]/50 bg-white/70 px-3 py-2 text-[0.78rem] text-90 outline-none dark:bg-black/30"
+							class="chat-history-rename w-full rounded-full border border-[var(--primary)]/50 bg-white/70 px-3 py-2 text-[0.78rem] text-90 outline-none dark:bg-black/30"
 							bind:value={editingText}
 							maxlength="60"
 							onkeydown={(e) => {
@@ -396,7 +413,7 @@ function onKeydown(e: KeyboardEvent) {
 							onclick={() => pick(c.id)}
 							title={c.title}
 						>
-							<span class="min-w-0 flex-1 truncate text-[0.78rem] {c.id === currentId ? 'font-medium' : ''}">
+							<span class="chat-history-title min-w-0 flex-1 truncate text-[0.78rem] {c.id === currentId ? 'font-medium' : ''}">
 								{c.title}
 							</span>
 							<!-- 运行态 / 未读 / 出错：三种都用一个小指示灯表示，转圈表示这条路真的在跑 -->
@@ -423,7 +440,7 @@ function onKeydown(e: KeyboardEvent) {
 								<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--primary)]" aria-label="当前会话"></span>
 							{/if}
 						</button>
-						<div class="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition focus-within:opacity-100 group-hover:opacity-100">
+						<div class="chat-history-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition">
 							<button
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-[var(--primary)] dark:text-white/40"
 								title="分享 / 导出这条会话（可能含个人信息）"
@@ -561,6 +578,55 @@ function onKeydown(e: KeyboardEvent) {
 {/if}
 
 <style>
+	/* ── 会话条目上的三个动作 ─────────────────────────────────────
+	   触摸屏没有 hover：原来那套 opacity-0 + group-hover 在手机上等于三个
+	   「看不见但能点到」的误触区。这里反过来写 —— 默认常显，只在真能 hover 的
+	   设备上收起、悬浮/聚焦时再露出来。触屏下同时给标题让出按钮的宽度，
+	   不然长了按钮会盖住标题尾巴。 */
+	.chat-history-actions {
+		opacity: 1;
+	}
+
+	/* 给三个动作按钮让位：移动端 <html> 是 text-[12px]，h-6 w-6 只有 18px，
+	   三个 18 + 两道 2px 间隙 + right-1 的 4px = 58px，取 72px 留点余量。
+	   写 px 不写 rem —— 4.75rem 在这个根字号下只有 57px，标题会钻到按钮底下。 */
+	.chat-history-title {
+		padding-right: 72px;
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.chat-history-actions {
+			opacity: 0;
+		}
+
+		.group:hover .chat-history-actions,
+		.group:focus-within .chat-history-actions {
+			opacity: 1;
+		}
+
+		.chat-history-title {
+			padding-right: 0;
+		}
+	}
+
+	/* 重命名时是行内输入框，没有按钮要让位 */
+	.group:has(.chat-history-rename) .chat-history-title {
+		padding-right: 0;
+	}
+
+	/* iOS 对 font-size < 16px 的输入框会在聚焦时整页放大且不缩回。
+	   重命名框只在会话抽屉里出现，判据和面板输入框保持一致（pointer: coarse）。
+	   必须写 px：<html> 在移动端是 text-[12px]，1rem 只有 12px。 */
+	@media (pointer: coarse) {
+		.chat-history-rename {
+			font-size: 16px;
+		}
+	}
+
+	.chat-history-list {
+		overscroll-behavior: contain;
+	}
+
 	.chat-history-mask {
 		position: absolute;
 		inset: 0;
@@ -576,12 +642,25 @@ function onKeydown(e: KeyboardEvent) {
 		z-index: 21;
 		display: flex;
 		flex-direction: column;
-		width: 17rem;
+		/* 写 px 不写 rem：<html> 在移动端是 text-[12px]，17rem 只剩 204px，
+		   比 iPad 竖屏的抽屉该有的宽度窄一大截。272px 就是 17rem 在 16px 根字号下的原尺寸。 */
+		width: 272px;
 		max-width: 86%;
 		overflow: hidden;
 		background: var(--page-bg);
 		box-shadow: 12px 0 40px -24px rgba(0, 0, 0, 0.45);
 		animation: chat-history-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	/* 小屏（≤ 480px，覆盖 375 / 320）直接铺满：留 14% 的遮罩在这点宽度上只剩
+	   40~53px，既点不准关闭，也让会话标题没地方放。
+	   注意 width 也要跟着改 —— 17rem 在移动端只有 204px（<html> 是 text-[12px]），
+	   只放 max-width 是放不宽的。 */
+	@media (max-width: 30rem) {
+		.chat-history {
+			width: 100%;
+			max-width: 100%;
+		}
 	}
 
 	@keyframes chat-mask-in {
