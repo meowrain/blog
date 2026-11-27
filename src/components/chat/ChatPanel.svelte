@@ -39,6 +39,7 @@ import {
 	buildCitationsForTexts,
 	extractWebResults,
 } from "@utils/citations";
+import { buildFollowups, hasCodeBlock } from "@utils/followups";
 import {
 	estimateCost,
 	formatCost,
@@ -948,6 +949,8 @@ async function post(
 		const err = e as Error;
 		if (err.name === "AbortError" || controller.signal.aborted) {
 			aborted = true;
+			// 中止那轮不挂追问：用户是主动不要这段回答了，再推「接着问」不合时宜
+			turn.aborted = true;
 			const text = sessionStore.turnText(turn.parts).trim();
 			if (text)
 				sessionStore.patch(sessionId, (rt) => {
@@ -1393,6 +1396,8 @@ async function restore(sessionId = currentId) {
 					}
 				: {
 						role: "assistant" as const,
+						// 回放出来的轮次不挂追问 chip（见 AssistantMsg.restored）
+						restored: true,
 						// 有片段就照着还原（卡片才能回来）；老数据没有片段，整段正文当一条 text
 						parts: t.parts.length
 							? t.parts.map((part) =>
@@ -1488,6 +1493,85 @@ let canSend = $derived(
 		!attachments.some((a) => a.status === "processing") &&
 		!!(input.trim() || attachments.some((a) => a.status === "done")),
 );
+
+// ── 追问建议 ────────────────────────────────────────────────────────────
+//
+// 一轮答完给 2–3 个能接着点的下一问。**只在最后一轮、且这条会话 idle 时**出现：
+// 历史轮次一律不挂，否则滚上去满屏都是 chip。
+// 句子来自 utils/followups.ts 的本地规则（ISSUE #39 方案 A），不走模型。
+
+/** 这一轮真正跑完的工具名 */
+function turnToolNames(turn: AssistantMsg): string[] {
+	return turn.parts
+		.filter((p): p is ToolPart => p.kind === "tool" && p.status === "done")
+		.map((p) => p.name);
+}
+
+/** 这一轮背后有没有可点的来源：联网 / 站内检索拿回了实东西 */
+function turnHasSources(turn: AssistantMsg): boolean {
+	return turn.parts.some(
+		(p) =>
+			p.kind === "tool" &&
+			p.status === "done" &&
+			!!p.content &&
+			(p.name === "web_search" || p.name === "search"),
+	);
+}
+
+/**
+ * 最后一轮的追问建议。空数组表示这轮不挂 —— 正在生成、排队中、
+ * 失败、被中止、或者这条会话看的不是最后一轮，都不算「答完了」。
+ */
+function lastTurnFollowups(): string[] {
+	if (current.status !== "idle" || current.queue.length) return [];
+	const idx = msgs.length - 1;
+	const last = msgs[idx];
+	if (!last || last.role !== "assistant" || last.aborted || last.restored)
+		return [];
+	const answer = sessionStore.turnText(last.parts);
+	if (!answer.trim()) return [];
+	// 这一轮的问题：紧挨着的那条 user 消息（中间不会有别的角色）
+	const prev = msgs[idx - 1];
+	const question = prev && prev.role === "user" ? prev.content : "";
+	return buildFollowups({
+		question,
+		answer,
+		toolNames: turnToolNames(last),
+		hasCode: hasCodeBlock(answer),
+		hasSources: turnHasSources(last),
+		used: current.usedFollowups,
+	});
+}
+
+let followupChips = $derived(lastTurnFollowups());
+
+/** 上一次点 chip 的时间 / 内容：挡住手快连点（重渲染前 chip 还在，会发两条） */
+let lastFollowup = { text: "", at: 0 };
+
+/**
+ * 点一条追问：走**现有排队路径**（`enqueue` + `flushQueue`），不碰 `input`。
+ *
+ * 为什么不调 `submit()`：它读的是输入框里的 `input`，拿来发建议要么覆盖用户
+ * 正在写的内容，要么得先塞进去再清空 —— 两条路都会弄丢草稿。
+ */
+function sendFollowup(text: string) {
+	const q = text.trim();
+	if (!currentId || !q) return;
+	// 连点：第一下已经把状态推成 streaming，但 chip 要等重渲染才消失，
+	// 这一下会走进「排队」分支，变成同一句发两次。同一句 400ms 内只认一次。
+	const now = Date.now();
+	if (lastFollowup.text === q && now - lastFollowup.at < 400) return;
+	lastFollowup = { text: q, at: now };
+
+	// 同一会话内记下来：同一条建议不再推第二遍
+	sessionStore.patch(currentId, (rt) => {
+		if (!rt.usedFollowups.includes(q)) rt.usedFollowups.push(q);
+	});
+	const resumeNow = current.status === "idle" && !current.queue.length;
+	enqueue(currentId, q, []);
+	// 已经 idle 就立刻冲；正在跑（理论上此时不显示 chip）就当排队，别抢跑
+	if (resumeNow) void flushQueue(currentId, true);
+}
 
 function toggleTool(key: string) {
 	patchCurrent((rt) => {
@@ -2032,6 +2116,24 @@ $effect(() => {
 										</p>
 									{/if}
 
+									<!-- 追问建议：只挂最后一轮，答完（idle）才出现 -->
+									{#if mi === msgs.length - 1 && followupChips.length}
+										<div class="chat-followups" aria-label="继续追问">
+											{#each followupChips as f (f)}
+												<button
+													type="button"
+													class="chat-followup"
+													title={f}
+													aria-label="继续追问：{f}"
+													onclick={() => sendFollowup(f)}
+												>
+													<span class="truncate">{f}</span>
+													<Icon icon="material-symbols:subdirectory-arrow-right-rounded" class="chat-followup-icon" />
+												</button>
+											{/each}
+										</div>
+									{/if}
+
 									<!-- 一个字段都还没来：这一轮在思考 -->
 									{#if !m.parts.length && streaming && mi === msgs.length - 1}
 										<div class="chat-thinking" role="status" aria-label="正在思考">
@@ -2235,6 +2337,72 @@ $effect(() => {
 
 	.chat-suggestion:hover {
 		transform: translateX(2px);
+	}
+
+	/* ── 追问建议 chip ───────────────────────────────────────────────
+	   和空态那组 .chat-suggestion 是两件事：那是开场固定推荐，这份按轮生成。
+	   胶囊 + 低对比边框，hover 借 --primary 的弱化色，亮暗各一套。 */
+	.chat-followups {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+		padding-top: 0.15rem;
+		animation: chat-msg-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+	}
+
+	.chat-followup {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3rem;
+		max-width: 100%;
+		/* 触屏可点区域不低于 32px，用 padding 撑出来而不是写死 height */
+		min-height: 2rem;
+		padding: 0.3rem 0.7rem;
+		border-radius: 999px;
+		border: 1px solid rgba(0, 0, 0, 0.1);
+		background: color-mix(in oklch, var(--page-bg) 70%, white);
+		color: rgba(0, 0, 0, 0.62);
+		font-size: 0.76rem;
+		line-height: 1.35;
+		transition:
+			color 0.18s ease,
+			border-color 0.18s ease,
+			background 0.18s ease,
+			transform 0.18s ease;
+	}
+
+	.chat-followup:hover {
+		color: var(--primary);
+		border-color: color-mix(in oklch, var(--primary) 45%, transparent);
+		background: color-mix(in oklch, var(--primary) 9%, transparent);
+		transform: translateY(-1px);
+	}
+
+	.chat-followup:focus-visible {
+		outline: 2px solid color-mix(in oklch, var(--primary) 60%, transparent);
+		outline-offset: 2px;
+	}
+
+	.chat-followup:active {
+		transform: translateY(0);
+	}
+
+	.chat-followup-icon {
+		flex-shrink: 0;
+		font-size: 0.9rem;
+		opacity: 0.5;
+	}
+
+	:global(:root.dark) .chat-followup {
+		border-color: rgba(255, 255, 255, 0.12);
+		background: color-mix(in oklch, var(--page-bg) 82%, white);
+		color: rgba(255, 255, 255, 0.64);
+	}
+
+	:global(:root.dark) .chat-followup:hover {
+		color: var(--primary);
+		border-color: color-mix(in oklch, var(--primary) 52%, transparent);
+		background: color-mix(in oklch, var(--primary) 14%, transparent);
 	}
 
 	.chat-list::-webkit-scrollbar {
@@ -2633,7 +2801,8 @@ $effect(() => {
 		.chat-jump,
 		.chat-suggestion,
 		.chat-tool,
-		.chat-tool-icon.is-done {
+		.chat-tool-icon.is-done,
+		.chat-followups {
 			animation: none !important;
 			transition: none !important;
 			transform: none !important;

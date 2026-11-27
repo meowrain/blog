@@ -51,9 +51,20 @@ export type UserMsg = {
 	failed?: boolean;
 };
 
+/**
+ * 一轮回答。
+ *
+ * `aborted` / `restored` 都只给界面用，判断要不要在这一轮末尾挂追问建议：
+ * - `aborted`：用户点了「停止」。状态机收尾时中止会落回 `idle`（见 `nextStatus`），
+ *   光看 status 分不清「答完了」和「被打断了」，所以这一位挂在消息自己身上；
+ * - `restored`：从 `/history` 回放出来的旧轮次。那不是「刚刚答完」，不该弹 chip
+ *   （会话里的「已推过」集合也不跨刷新保存，回放后重推一遍纯属打扰）。
+ */
 export type AssistantMsg = {
 	role: "assistant";
 	parts: Part[];
+	aborted?: boolean;
+	restored?: boolean;
 	/**
 	 * 这一轮的 token 用量。**可选**：只有 `chatConfig.usage.scope === "message"` 时才会填。
 	 * 刷新就没了 —— `/history` 不返回 usage（服务端历史里根本没存），所以别把它当数据源。
@@ -106,6 +117,11 @@ export interface SessionRuntime {
 	/** 最后一次活动时间：回收最久没动过的会话用 */
 	lastActivityAt: number;
 	/**
+	 * 这条会话里点过的追问建议：同一条不再推第二次。
+	 * 跟着会话走（而不是组件级），切走再切回来不会又冒出一模一样的 chip。
+	 */
+	usedFollowups: string[];
+	/**
 	 * 这条会话的 token 累计。每次 `usage` 事件累加一次，**不是**「最后一句的用量」。
 	 *
 	 * 语义来自 agents/_agent-loop.ts：一次问答会跑 N 轮模型调用（有工具调用就有下一轮），
@@ -131,6 +147,7 @@ function emptyRuntime(): SessionRuntime {
 		unread: false,
 		titled: false,
 		lastActivityAt: 0,
+		usedFollowups: [],
 		usage: EMPTY_USAGE,
 	};
 }
@@ -246,6 +263,7 @@ export function reset(id: string): void {
 		rt.error = "";
 		rt.expandedTools = {};
 		rt.stickToBottom = true;
+		rt.usedFollowups = [];
 		rt.usage = EMPTY_USAGE;
 	});
 }
