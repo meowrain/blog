@@ -1,6 +1,15 @@
 <script lang="ts">
 import Icon from "@iconify/svelte";
 import { canMutate, isLastRoundAnswer, isLastUserTurn } from "@utils/chat-core";
+import { hasSpeakableText } from "@utils/speech-core";
+import {
+	type NoticeFn,
+	isReadingKey,
+	isStaleReading,
+	reader,
+	startReading,
+	stopReading,
+} from "@utils/speech-reader.svelte";
 import type { Snippet } from "svelte";
 import * as sessionStore from "./chat-session.svelte";
 
@@ -22,6 +31,17 @@ import * as sessionStore from "./chat-session.svelte";
  *
  * 判定规则：只对**最后一轮**给入口。中间轮次截断会把后面的对话整段丢掉，
  * 语义说不清，干脆不给 —— 所以中间那条消息下面这块是空渲染，不占位置。
+ *
+ * ## 朗读按钮（feat/chat-read-aloud）
+ *
+ * 正文取自 `text`（上一轮的正文），按 `会话id#消息下标` 认「哪条在念」。三条硬约束
+ * 见 `utils/speech-reader.svelte.ts` 的头注释，这里只记最容易踩的一条：
+ * **点击处理函数不能写成 `async` / 不能先 `await` 点什么** —— `startReading()` 首行
+ * 就要在 click 的同步段里 `unlockSpeech()`，晚一步等音频合成回来手势就过期了，
+ * 浏览器的自动播放策略会把 `play()` 拦掉。
+ *
+ * 「内容有更新」：朗读取的是点击那一刻的正文快照，流式追加不会打断它；念的过程中
+ * 正文变长了，这里给一条可点的提示重新念最新版本。
  */
 
 /** 附加按钮能拿到的东西，省得每个新按钮自己再算一遍 */
@@ -56,11 +76,20 @@ interface Props {
 	onRegenerate?: (sessionId: string, messageIndex: number) => void;
 	/** 进入编辑态。真正的输入框在父组件的 user 气泡里，这里只负责通知 */
 	onEdit?: (sessionId: string, messageIndex: number) => void;
+	/** 往当前会话挂一条提示（朗读降级 / 被电台顶掉时用） */
+	onNotice?: NoticeFn;
 	actions?: Snippet<[MessageActionsSlot]>;
 }
 
-let { sessionId, messageIndex, source, onRegenerate, onEdit, actions }: Props =
-	$props();
+let {
+	sessionId,
+	messageIndex,
+	source,
+	onRegenerate,
+	onEdit,
+	onNotice,
+	actions,
+}: Props = $props();
 
 /**
  * 按钮的公共 class。后续加按钮（复制 / 朗读 / 导出）直接用它，
@@ -107,6 +136,43 @@ const slot: MessageActionsSlot = $derived({
 	source,
 });
 
+// ── 朗读 ──────────────────────────────────────────────────────────
+
+/** 这条回答的稳定标识（会话 + 消息下标），缓存与「哪条在念」都按它认 */
+const readKey = $derived(`${sessionId}#${messageIndex}`);
+/** 正在念的是不是这一条 */
+const active = $derived(isReadingKey(readKey));
+/** 念到一半正文又长了（还在流式生成）：给一句「可重新朗读」 */
+const stale = $derived(active && isStaleReading(readKey, text));
+/**
+ * 有没有字可念：纯代码块 / 空白的回答不给按钮。
+ *
+ * 走 `hasSpeakableText()` 的便宜判断而**不是完整切段**：流式生成时正文每来一个
+ * token 都会重算这条 derived，把切段那套正则挂在上面等于跟着 token 白跑一遍。
+ */
+const speakable = $derived(source === "assistant" && hasSpeakableText(text));
+const reading = $derived(active && reader.status === "loading");
+const progress = $derived(
+	active && reader.total > 1 ? `${reader.index + 1}/${reader.total}` : "",
+);
+
+/**
+ * 朗读 / 停止。**这里不能加 await**：`startReading()` 的首行是「停上一轮 + unlockSpeech()」，
+ * 必须留在 click 的同步执行段里（理由见文件头）。
+ */
+function toggleRead() {
+	if (active) {
+		stopReading();
+		return;
+	}
+	startReading({ key: readKey, markdown: text, onNotice });
+}
+
+/** 「内容有更新」：直接重念最新版（startReading 内部会先把旧的一轮停掉） */
+function restartRead() {
+	startReading({ key: readKey, markdown: text, onNotice });
+}
+
 /**
  * 重答前先把这条会话排队里的消息清掉。
  *
@@ -145,7 +211,7 @@ const regenerateHint = $derived(
 );
 </script>
 
-{#if canRegenerate || canEdit || actions}
+{#if canRegenerate || canEdit || speakable || actions}
 	<div class="chat-actions flex flex-wrap items-center gap-1">
 		{#if canRegenerate}
 			<button
@@ -170,6 +236,44 @@ const regenerateHint = $derived(
 			>
 				<Icon icon="material-symbols:edit-outline-rounded" class="text-[1rem]" />
 				<span class="hidden sm:inline">编辑</span>
+			</button>
+		{/if}
+
+		{#if speakable}
+			<button
+				class="{ACTION_CLASS} hover:bg-black/[0.06] hover:text-[var(--primary)] dark:hover:bg-white/10"
+				class:is-active={active}
+				aria-pressed={active}
+				title={active ? "停止朗读（切走或离开页面也会停）" : "用站内神经语音念这条回答"}
+				aria-label={active ? "停止朗读这条回答" : "朗读这条回答"}
+				onclick={toggleRead}
+			>
+				{#if reading}
+					<Icon icon="material-symbols:progress-activity" class="chat-action-spin text-[1rem]" />
+				{:else}
+					<Icon
+						icon={active
+							? "material-symbols:stop-circle-outline-rounded"
+							: "material-symbols:volume-up-outline-rounded"}
+						class="text-[1rem]"
+					/>
+				{/if}
+				<span class="hidden sm:inline">{active ? "停止" : "朗读"}</span>
+				{#if progress}
+					<span class="text-[0.62rem] opacity-60">{progress}</span>
+				{/if}
+			</button>
+		{/if}
+
+		{#if stale}
+			<button
+				class="{ACTION_CLASS} is-hint hover:bg-black/[0.06] hover:text-[var(--primary)] dark:hover:bg-white/10"
+				title="朗读的是点击那一刻的内容快照，点这里重念最新版本"
+				aria-label="重新朗读最新内容"
+				onclick={restartRead}
+			>
+				<Icon icon="material-symbols:refresh-rounded" class="text-[0.9rem]" />
+				<span class="hidden sm:inline">内容有更新，重新朗读</span>
 			</button>
 		{/if}
 
@@ -204,5 +308,31 @@ const regenerateHint = $derived(
 
 	:global(:root.dark) .chat-act {
 		color: rgba(255, 255, 255, 0.55);
+	}
+
+	/* 正在念：底色用主题色，一眼看出「这条在出声」 */
+	.chat-act.is-active {
+		background: color-mix(in oklch, var(--primary) 14%, transparent);
+		color: var(--primary);
+	}
+
+	.chat-act.is-hint {
+		color: color-mix(in oklch, var(--primary) 75%, transparent);
+	}
+
+	.chat-act :global(.chat-action-spin) {
+		animation: chat-action-spin 1.1s linear infinite;
+	}
+
+	@keyframes chat-action-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.chat-act :global(.chat-action-spin) {
+			animation: none;
+		}
 	}
 </style>

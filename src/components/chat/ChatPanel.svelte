@@ -52,6 +52,7 @@ import {
 	extractWebResults,
 } from "@utils/citations";
 import { buildFollowups, hasCodeBlock } from "@utils/followups";
+import { stopReading } from "@utils/speech-reader.svelte";
 import {
 	estimateCost,
 	formatCost,
@@ -74,7 +75,6 @@ import type {
 	Msg,
 	Part,
 	QueuedMsg,
-	TextPart,
 	ToolPart,
 } from "./chat-session.svelte";
 import { toolCategories, toolPostHits } from "./post-hits";
@@ -657,6 +657,8 @@ function selectConversation(id: string) {
 	}
 	if (!canSelect({ status: statusOf(id), isCurrent: id === currentId })) return;
 	if (id === currentId) return;
+	// 切会话 = 换一个语境：正在念的那条立刻掐掉（cancelSpeech，不是只 pause 当前段）
+	stopReading();
 	// 待发图片不按会话存（输入区只有一份），切走就按现有行为清掉，并说一声
 	if (attachments.length) {
 		pushNotice("info", "已清空未发送的图片。");
@@ -710,6 +712,8 @@ async function clearCurrent(id: string): Promise<boolean> {
 	// 手工改过的标题同样会丢，但清空本来就是「这段对话从头再来」的意思。
 	// 不动 updatedAt：清空一条旧会话不该把它顶到列表最上面（那是「最近聊过」的排序）。
 	writeIndex(renameConversation(conversations, id, "新对话"));
+	// 消息都没了，正在念的那条也没了着落
+	stopReading();
 	sessionStore.reset(id);
 	sessionStore.patch(id, (rt) => {
 		rt.titled = false;
@@ -747,6 +751,7 @@ async function removeCurrent(id: string) {
 		return;
 	}
 	writeIndex(removeConversation(conversations, id));
+	stopReading();
 	dropSession(id);
 	if (id === currentId) newChat();
 }
@@ -1483,6 +1488,8 @@ async function stopServerRun(sessionId: string) {
 function newChat() {
 	// 当前会话在跑也不停：它在后台继续，只是界面挪到一条新的
 	const previous = currentId;
+	// 离开这条会话去聊新话题：朗读跟着停，别让上一条的声音跟到新对话里
+	stopReading();
 	// 先把当前会话写回索引，再换 id —— 否则旧消息就成了没人认领的孤儿
 	if (previous) rememberCurrent();
 	clearAttachments();
@@ -1747,6 +1754,19 @@ $effect(() => {
 	}
 	window.addEventListener("beforeunload", onUnload);
 	return () => window.removeEventListener("beforeunload", onUnload);
+});
+
+/**
+ * 离开 /chat（Swup 换页会卸载这个岛）或组件被替换时，把朗读彻底掐掉。
+ *
+ * 走 `stopReading()` 里的 `cancelSpeech()`：它同时断掉未完成的合成请求、暂停并
+ * 释放共用的 <audio>、取消浏览器合成。只 pause 当前一段的话，下一段还会接着念，
+ * 而人已经不在这个页面了。
+ */
+$effect(() => {
+	return () => {
+		stopReading();
+	};
 });
 
 // 别的标签页改了列表，这里的列表跟着走（localStorage 的 storage 事件只在其它标签页触发）
@@ -2279,12 +2299,16 @@ $effect(() => {
 										</div>
 									{/if}
 
-									<!-- 只有最后一轮才真的渲染出按钮；中间轮次这块是空的，不占位置 -->
+									<!--
+										只有最后一轮才真的渲染出按钮；中间轮次这块是空的，不占位置。
+										朗读（含降级 / 被电台顶掉的提示）也在这个操作条里。
+									-->
 									<MessageActions
 										sessionId={currentId}
 										messageIndex={mi}
 										source="assistant"
 										{onRegenerate}
+										onNotice={pushNotice}
 									/>
 								</div>
 							</div>

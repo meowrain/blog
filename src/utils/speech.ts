@@ -344,3 +344,219 @@ export function cancelSpeech(): void {
 		/* 忽略 */
 	}
 }
+
+/**
+ * ── 以下是「朗读这条回答」用的增量接口 ──────────────────────────────────
+ *
+ * 电台那条路（`speak` / `cancelSpeech` / `unlockSpeech`）一个字都没改：这里只是把
+ * 「合成」和「播放」拆成两步，好让上层按条缓存合成结果 —— 云函数按 IP 每小时
+ * 只放 20 次合成（`RATE_LIMIT = 20`），一条长回答切十段就吃掉一半额度。
+ *
+ * 两件事必须继续成立：
+ * 1. 仍然受模块里同一个 `generation` 管：`cancelSpeech()` 之后正在跑的合成 / 播放
+ *    一律作废，不会「停止了又冒出一段」；
+ * 2. 仍然共用同一个 `cloudAudio` 元素：好处是永远不会有两段云语音叠在一起，
+ *    代价是电台串词与朗读天然互斥（先响的那个被后响的顶掉）。
+ */
+
+/** 合成失败时带上 HTTP 状态：429 = 被限流，上层据此提示而不是静默换音色 */
+export class SpeechSynthError extends Error {
+	readonly status: number | undefined;
+
+	constructor(message: string, status?: number) {
+		super(message);
+		this.name = "SpeechSynthError";
+		this.status = status;
+	}
+}
+
+/**
+ * 合成一段文字，返回 mp3 字节（不给浏览器播，交给调用方缓存）。
+ *
+ * 与 `speak()` 的区别：**失败就抛错**，不静默回落。朗读需要知道这次到底是
+ * 神经语音还是回落成了机械音，才好给用户一句实话。
+ */
+export async function synthesizeSpeech(
+	text: string,
+	/** 调用方自己的取消信号（切会话 / 停止朗读）：它一 abort 请求就断 */
+	signal?: AbortSignal,
+): Promise<ArrayBuffer> {
+	const content = text.replace(/\s+/g, " ").trim();
+	if (!content) throw new SpeechSynthError("没有要念的文字");
+	if (!options.useCloud || typeof fetch === "undefined")
+		throw new SpeechSynthError("云端语音未启用");
+
+	const controller = new AbortController();
+	// 只借用模块里的 activeAbort 做「取消时把在飞的请求也掐掉」；外部还有
+	// signal 时两边谁先来都算取消（下面 finally 里摘掉自己的那个，别挡着电台）
+	if (!activeAbort) activeAbort = controller;
+	if (signal) {
+		if (signal.aborted) controller.abort();
+		else
+			signal.addEventListener("abort", () => controller.abort(), {
+				once: true,
+			});
+	}
+	const timer = setTimeout(() => controller.abort(), SYNTH_TIMEOUT_MS);
+	let response: Response;
+	try {
+		response = await fetch(options.endpoint, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				text: content,
+				voice: options.voice,
+				rate: options.rate,
+				pitch: options.pitch,
+			}),
+			signal: controller.signal,
+		});
+	} catch (error) {
+		throw new SpeechSynthError(
+			error instanceof Error && error.name === "AbortError"
+				? "合成超时"
+				: "网络不给力，没合成出来",
+		);
+	} finally {
+		clearTimeout(timer);
+		if (activeAbort === controller) activeAbort = undefined;
+	}
+	if (!response.ok) {
+		throw new SpeechSynthError(
+			response.status === 429
+				? "合成太频繁了"
+				: `合成接口返回 ${response.status}`,
+			response.status,
+		);
+	}
+	const buffer = await response.arrayBuffer();
+	if (!buffer.byteLength) throw new SpeechSynthError("合成接口返回空音频");
+	return buffer;
+}
+
+/**
+ * 一段音频的处理结果。
+ *
+ * 三种情况上层要区别对待，所以不能只返回一个布尔：
+ * - `done`：念完了，念下一段；
+ * - `aborted`：被打断（用户停、或者电台把共用元素抢走了），立刻收手；
+ * - `failed`：这段放不出来（浏览器不支持这种音频 / 被自动播放策略拦了），
+ *   交给上层决定要不要退回浏览器合成，而不是当成「念完了」继续往下走。
+ */
+export type PlayOutcome = "done" | "aborted" | "failed";
+
+/**
+ * 播放一段已合成的音频。
+ *
+ * `estimateChars` 只用于兜底超时：`<audio>` 的 `ended` 正常会到，但移动端切后台
+ * 偶尔不发事件，和 `speak()` 一样留一条按字数估的上限。
+ */
+export function playSpeechBuffer(
+	buffer: ArrayBuffer,
+	estimateChars = 0,
+): Promise<PlayOutcome> {
+	if (typeof Audio === "undefined") return Promise.resolve("failed");
+	const audio = cloudAudio ?? new Audio();
+	audio.preload = "auto";
+	cloudAudio = audio;
+	if (!audio.paused) {
+		try {
+			audio.pause();
+		} catch {
+			/* 忽略 */
+		}
+	}
+
+	const mine = generation;
+	let objectUrl = "";
+	const release = () => {
+		if (!objectUrl) return;
+		URL.revokeObjectURL(objectUrl);
+		objectUrl = "";
+	};
+	try {
+		objectUrl = URL.createObjectURL(new Blob([buffer], { type: "audio/mpeg" }));
+	} catch {
+		return Promise.resolve("failed");
+	}
+	audio.src = objectUrl;
+	// 换 src 本身就会让元素抛一次 emptied（浏览器按「加载新资源」处理）。
+	// 那不是「被人抢走」，记个标记让下面那次 emptied 认出来。
+	let ownLoad = true;
+
+	return new Promise<PlayOutcome>((resolve) => {
+		let started = false;
+		let settled = false;
+		const finish = (outcome: PlayOutcome) => {
+			if (settled) return;
+			settled = true;
+			// 代次变了 = 有人（电台 / 用户）取消过：这一段就不算数了，
+			// 即便音频恰好在这一刻放完，也不该让上层接着念下一段
+			const effective: PlayOutcome =
+				outcome === "done" && mine !== generation ? "aborted" : outcome;
+			clearTimeout(timer);
+			audio.removeEventListener("playing", onPlaying);
+			audio.removeEventListener("ended", onEnded);
+			audio.removeEventListener("error", onError);
+			audio.removeEventListener("pause", onPause);
+			audio.removeEventListener("emptied", onEmptied);
+			// 代次已经变了 = 别处（电台）接管了这条通道，`speaking` 归它们管，
+			// 这里再置 false 会把人家刚亮起来的「正在念」按灭
+			if (mine === generation) speaking = false;
+			release();
+			resolve(effective);
+		};
+		const onPlaying = () => {
+			started = true;
+			ownLoad = false;
+			speaking = true;
+		};
+		// 被暂停有两种来路：cancelSpeech（取消）算 aborted；而按 HTML 规范，
+		// 播放到结尾时元素是「先 pause 再 ended」，那一支要看 audio.ended 认成 done，
+		// 否则每段念完都会被误判成「被打断」。
+		const onPause = () => finish(audio.ended ? "done" : "aborted");
+		const onEnded = () => finish("done");
+		const onError = () => finish("failed");
+		// 共用的 <audio> 被人改写了 src（电台的 unlockSpeech / speak 会这么干）：
+		// 这一段的音频已经不在元素上了，算被打断，别让兜底超时把它当成「念完了」。
+		// 自己换 src 抛的那一次要放过，见上面 ownLoad。
+		const onEmptied = () => {
+			if (ownLoad) {
+				ownLoad = false;
+				return;
+			}
+			finish("aborted");
+		};
+		const timer = setTimeout(
+			() => finish(started ? "done" : "failed"),
+			Math.max(MIN_TIMEOUT_MS, estimateChars * MS_PER_CHAR),
+		);
+		audio.addEventListener("playing", onPlaying);
+		audio.addEventListener("ended", onEnded);
+		audio.addEventListener("error", onError);
+		audio.addEventListener("pause", onPause);
+		audio.addEventListener("emptied", onEmptied);
+		// 解锁过就能直接播；没解锁（合成期间用户切走了）会被拦，按 failed 交给上层
+		void audio.play().catch(() => finish("failed"));
+		// 合成期间就被取消了（代次已经变了）：这段不必再等
+		if (mine !== generation) finish("aborted");
+	});
+}
+
+/** 代次快照：上层跑长循环时用它判断「这一轮还算不算数」 */
+export function speechGeneration(): number {
+	return generation;
+}
+
+/**
+ * 只用浏览器自带的合成器念一段（跳过云端）。
+ *
+ * 给「朗读回答」的降级用：已经明确知道云端这批请求都被限流（429）时，没必要
+ * 再为每一段发一次注定失败的请求，直接整段交给浏览器语音。
+ * 走同一个 `generation`，`cancelSpeech()` 依然能立刻掐掉它。
+ */
+export async function speakLocally(text: string): Promise<void> {
+	const content = text.replace(/\s+/g, " ").trim();
+	if (!content || !canSpeak()) return;
+	await speakViaBrowser(content);
+}
