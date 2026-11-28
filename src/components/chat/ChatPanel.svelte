@@ -45,6 +45,7 @@ import {
 	mayContainMath,
 	renderChatMarkdown,
 } from "@utils/chat-markdown";
+import { WIPE_MS, motionMs } from "@utils/chat-motion";
 import {
 	type CitationSource,
 	type WebResult,
@@ -61,6 +62,7 @@ import {
 } from "@utils/usage-cost";
 import type MarkdownIt from "markdown-it";
 import { tick, untrack } from "svelte";
+import { prefersReducedMotion } from "svelte/motion";
 import { slide } from "svelte/transition";
 import type { ChatConfig } from "../../types/config";
 import ChatHistory from "./ChatHistory.svelte";
@@ -336,6 +338,47 @@ let dragging = $state(false);
 let editing = $state<{ sessionId: string; index: number } | null>(null);
 /** 编辑框里的草稿（全局一份，和输入区同理：一次只编辑一条） */
 let editDraft = $state("");
+
+/**
+ * 消息列正在「擦除」：删 / 清空**当前**会话时，整列淡出 → 换内容 → 淡入。
+ *
+ * 只在服务端**成功之后**才置真 —— 请求一发出就开始淡出的话，Slow 3G 下输入框
+ * 会淡着好几秒。请求期间屏幕上动的是会话列表那一行的行内转圈。
+ */
+let wiping = $state(false);
+/** 顶栏「清空」正在等服务端：按钮转圈 + 禁用，防止连点 */
+let clearing = $state(false);
+/** 减少动效：JS 侧决定「等不等」，CSS 侧另有 media query */
+let reducedMotion = $derived(prefersReducedMotion.current);
+
+function waitMotion(ms: number): Promise<void> {
+	const wait = motionMs(ms, reducedMotion);
+	return wait > 0
+		? new Promise((resolve) => setTimeout(resolve, wait))
+		: Promise.resolve();
+}
+
+/**
+ * 删 / 清空之后换掉消息列的内容，中间垫一层淡出淡入。
+ *
+ * `swap` 负责真正换内容（重置 store / 切到新会话）；换完等一帧再撤掉淡出，
+ * 空态才有机会先挂上去再淡进来。`wiping` 期间不再跟随滚动。
+ */
+async function wipeColumn(swap: () => void): Promise<void> {
+	// 减少动效时整段跳过：不置 `wiping`，否则虽然 CSS 过渡被关了，
+	// 换内容那一帧仍会闪一次 opacity: 0 的空列
+	if (motionMs(WIPE_MS, reducedMotion) === 0) {
+		swap();
+		return;
+	}
+	wiping = true;
+	await waitMotion(WIPE_MS);
+	swap();
+	await tick();
+	// 等下一帧：这一帧里新内容刚挂上，仍在 opacity: 0 上，直接撤掉就没有淡入了
+	await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+	wiping = false;
+}
 
 /**
  * 正在解码 / 压缩的图片数。它们还没进 attachments，但「处理中」要算上它们，
@@ -783,12 +826,16 @@ function renameCurrent(id: string, title: string) {
  * 会话列表那边不依赖返回值 —— 失败时服务端还留着消息，下次 restore 还能拉回来。
  */
 async function clearCurrent(id: string): Promise<boolean> {
+	// 正在擦除 / 正在等另一条请求：再点一次就是对同一份数据写两遍
+	if (wiping || clearing) return false;
 	// 正在流的那一轮还没 append 完，先清服务端再落库就成了「越清越多」，直接拒绝。
 	// 判定按**该条**走：别的会话在跑不影响清空这一条。
 	if (!canMutate({ status: statusOf(id), isCurrent: id === currentId })) {
 		pushNotice("info", "这条正在回答，先点「停止」再清空。");
 		return false;
 	}
+	const isCurrent = id === currentId;
+	if (isCurrent) clearing = true;
 	try {
 		const resp = await fetch("/history", {
 			method: "POST",
@@ -802,24 +849,60 @@ async function clearCurrent(id: string): Promise<boolean> {
 	} catch (e) {
 		pushNotice("warn", `清空失败（${(e as Error).message}），消息还在。`);
 		return false;
+	} finally {
+		// 失败也要把顶栏那个转圈放掉，否则它一直转下去
+		if (isCurrent) clearing = false;
 	}
 
 	// 标题是从首条用户消息推出来的，消息清掉了它就名不副实了 —— 一并回到「新对话」。
 	// 手工改过的标题同样会丢，但清空本来就是「这段对话从头再来」的意思。
 	// 不动 updatedAt：清空一条旧会话不该把它顶到列表最上面（那是「最近聊过」的排序）。
-	writeIndex(renameConversation(conversations, id, "新对话"));
 	// 消息都没了，正在念的那条也没了着落
-	stopReading();
-	sessionStore.reset(id);
-	sessionStore.patch(id, (rt) => {
-		rt.titled = false;
-	});
-	if (id === currentId) clearAttachments();
+	const swap = () => {
+		writeIndex(renameConversation(conversations, id, "新对话"));
+		stopReading();
+		sessionStore.reset(id);
+		sessionStore.patch(id, (rt) => {
+			rt.titled = false;
+		});
+		if (isCurrent) clearAttachments();
+	};
+	if (isCurrent) {
+		// 当前这条：整列淡出 → 换内容 → 空态淡入。**先发完请求**才动消息列，
+		// 顺序反过来的话 Slow 3G 下输入框会淡着好几秒
+		await wipeColumn(swap);
+	} else {
+		swap();
+	}
 	pushNotice("info", "已清空这条会话的消息。");
 	return true;
 }
 
+/**
+ * 给会话列表用的清空入口。
+ *
+ * `clearCurrent` 返回 `Promise<boolean>`（桌面端顶栏要看成功没），而列表那一行
+ * 只需要一个「等它做完就撤掉转圈」的 promise —— 包一层把返回值吃掉，
+ * 别为了省这个包装把 props 放宽成 `Promise<unknown>`。
+ */
+async function clearForList(id: string): Promise<void> {
+	await clearCurrent(id);
+}
+
+/**
+ * 删掉一条会话（服务端 + 本地索引）。
+ *
+ * 顺序（和 issue #62 的时序要求一一对应）：
+ * 1. 先等 `/history` 返回 —— 期间只有会话列表那一行的行内转圈，消息列不动；
+ * 2. 成功之后同时做两件事：`writeIndex` 让列表行开始退场，`wiping = true` 让消息列淡出；
+ * 3. 等一个退场时长（与行的塌陷并行），再丢掉运行时、切到新会话；
+ * 4. 等一帧再撤掉 `wiping`，空态才有淡入。
+ *
+ * 失败分支**不擦除**：提示要落在**切走之后**的会话上，否则挂在被删那条的
+ * runtime 上，`newChat` 之后谁也看不见。
+ */
 async function removeCurrent(id: string) {
+	if (wiping) return;
 	// 判定按该条走：它自己在跑就不能删（服务端还在往里 append）
 	if (!canMutate({ status: statusOf(id), isCurrent: id === currentId })) {
 		pushNotice("info", "这条正在回答，先点「停止」再删除。");
@@ -838,18 +921,33 @@ async function removeCurrent(id: string) {
 		if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 	} catch (e) {
 		// 删不掉就别假装删了：从列表隐藏 + 明说，下次刷新服务端还在
+		const wasCurrent = id === currentId;
 		writeIndex(removeConversation(conversations, id));
+		// 提示必须在切走之后发（见函数注释）：先 newChat 再 pushNotice。
+		// 切走时同样不许把这条登记回去，它已经从列表里隐藏了
+		if (wasCurrent) newChat({ rememberPrevious: false });
 		pushNotice(
 			"warn",
 			`服务端删除失败（${(e as Error).message}），已从列表隐藏。`,
 		);
-		if (id === currentId) newChat();
 		return;
 	}
+
+	const wasCurrent = id === currentId;
+	// 列表行开始退场（与下面消息列的淡出并行）
 	writeIndex(removeConversation(conversations, id));
-	stopReading();
-	dropSession(id);
-	if (id === currentId) newChat();
+	if (!wasCurrent) {
+		stopReading();
+		dropSession(id);
+		return;
+	}
+	await wipeColumn(() => {
+		stopReading();
+		dropSession(id);
+		// **不登记**上一条：它已经被删了，`rememberCurrent` 会把它连同「新对话」
+		// 标题一起写回索引并顶到最上面 —— 就是「删了又冒回来」那个 bug
+		newChat({ rememberPrevious: false });
+	});
 }
 
 /**
@@ -999,6 +1097,8 @@ function nearBottom(): boolean {
 /** 新发一轮、切换会话时强制回底；流式追加时只在用户仍停在底部才跟随 */
 async function scrollToBottom(force = false) {
 	await tick();
+	// 擦除中不跟随：内容正在被换掉，这时候滚一下只会看见一段白
+	if (wiping) return;
 	if (!listEl) return;
 	if (!force && !stickToBottom) return;
 	listEl.scrollTo({ top: listEl.scrollHeight, behavior: "smooth" });
@@ -1581,13 +1681,23 @@ async function stopServerRun(sessionId: string) {
 	}).catch(() => {});
 }
 
-function newChat() {
+/**
+ * 开一条新会话。
+ *
+ * `rememberPrevious` 只在**删除**路径上传 false：那条已经被 `removeConversation`
+ * 摘掉了，再 `rememberCurrent()` 会用 `upsertConversation` 把它连同「新对话」
+ * 标题写回索引、还把 `updatedAt` 顶到最上面 —— 就是「删了又冒回来」。
+ *
+ * 不要改成在 `rememberCurrent` 里查列表判断：新建会话的第一次 `post()` 也要走
+ * `rememberCurrent()` 写标题，那时列表里本来就没有它，会被一起误伤。
+ */
+function newChat(opts: { rememberPrevious?: boolean } = {}) {
 	// 当前会话在跑也不停：它在后台继续，只是界面挪到一条新的
 	const previous = currentId;
 	// 离开这条会话去聊新话题：朗读跟着停，别让上一条的声音跟到新对话里
 	stopReading();
 	// 先把当前会话写回索引，再换 id —— 否则旧消息就成了没人认领的孤儿
-	if (previous) rememberCurrent();
+	if (previous && opts.rememberPrevious !== false) rememberCurrent();
 	clearAttachments();
 	const fresh = rotateConversationId();
 	sessionStore.ensure(fresh);
@@ -2065,7 +2175,7 @@ $effect(() => {
 		{unreadOf}
 		select={selectConversation}
 		rename={renameCurrent}
-		clear={clearCurrent}
+		clear={clearForList}
 		remove={removeCurrent}
 		exportMarkdown={(id) => void exportMarkdown(id)}
 		shareCard={(id) => void shareCard(id)}
@@ -2110,12 +2220,16 @@ $effect(() => {
 
 			<button
 				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
-				title="清空这条会话的消息，保留会话本身"
+				title={clearing ? "正在清空…" : "清空这条会话的消息，保留会话本身"}
 				aria-label="清空会话消息"
-				disabled={!canMutate({ status: current.status, isCurrent: true }) || !msgs.length}
+				disabled={clearing || !canMutate({ status: current.status, isCurrent: true }) || !msgs.length}
 				onclick={() => void clearCurrent(currentId)}
 			>
-				<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[1.05rem]" />
+				{#if clearing}
+					<span class="chat-spin h-3.5 w-3.5 rounded-full border-2 border-black/20 border-t-black/60 dark:border-white/25 dark:border-t-white/70"></span>
+				{:else}
+					<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[1.05rem]" />
+				{/if}
 				<span class="hidden sm:inline">清空</span>
 			</button>
 
@@ -2152,7 +2266,8 @@ $effect(() => {
 				class="chat-list min-h-0 flex-1 overflow-y-auto"
 			>
 				<div
-					class="mx-auto flex min-h-full w-full max-w-[47rem] flex-col px-4 pb-6 pt-2 sm:px-6"
+					class="chat-column mx-auto flex min-h-full w-full max-w-[47rem] flex-col px-4 pb-6 pt-2 sm:px-6"
+					class:is-wiping={wiping}
 				>
 					{#each notices as notice (notice.id)}
 						<div
@@ -2184,7 +2299,7 @@ $effect(() => {
 
 					{#if !msgs.length}
 						<!-- 空态：一进来先看到助手本身，然后是输入框 -->
-						<div class="chat-empty mx-auto my-auto flex w-full max-w-[38rem] flex-col items-center pb-2 pt-6 text-center sm:pt-12">
+						<div class="chat-empty chat-msg-in mx-auto my-auto flex w-full max-w-[38rem] flex-col items-center pb-2 pt-6 text-center sm:pt-12">
 							<ChatOrb size="lg" />
 							<h1 class="mt-6 text-[1.65rem] font-medium tracking-tight text-90 sm:text-[1.9rem]">
 								{#if restoring}
@@ -2576,7 +2691,7 @@ $effect(() => {
 			{unreadOf}
 			select={selectConversation}
 			rename={renameCurrent}
-			clear={clearCurrent}
+			clear={clearForList}
 			remove={removeCurrent}
 			exportMarkdown={(id) => void exportMarkdown(id)}
 			shareCard={(id) => void shareCard(id)}
@@ -2777,6 +2892,21 @@ $effect(() => {
 	.chat-list::-webkit-scrollbar-thumb {
 		background: rgba(128, 128, 128, 0.28);
 		border-radius: 3px;
+	}
+
+	/* ── 消息列擦除：删 / 清空当前会话时整列淡出再淡入 ───────────────
+	   180ms 里连输入框一起淡：不为此把 composer 从 .chat-empty 里拆出去 ——
+	   空态的居中靠 my-auto，拆了要重算高度，风险比收益大。 */
+	.chat-column {
+		transition:
+			opacity 180ms ease,
+			transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.chat-column.is-wiping {
+		opacity: 0;
+		transform: translateY(-6px);
+		pointer-events: none;
 	}
 
 	/* ── 消息入场与生成中状态 ───────────────────────────────────── */
@@ -3168,7 +3298,8 @@ $effect(() => {
 		.chat-suggestion,
 		.chat-tool,
 		.chat-tool-icon.is-done,
-		.chat-followups {
+		.chat-followups,
+		.chat-column {
 			animation: none !important;
 			transition: none !important;
 			transform: none !important;
