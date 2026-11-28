@@ -51,6 +51,13 @@ import {
 	buildCitationsForTexts,
 	extractWebResults,
 } from "@utils/citations";
+import type { SupportedLanguage } from "@utils/code-highlight";
+import {
+	codeHighlightVersion,
+	ensureCodeHighlight,
+	highlightCode,
+	mayContainCodeFence,
+} from "@utils/code-highlight-runtime.svelte";
 import { buildFollowups, hasCodeBlock } from "@utils/followups";
 import { stopReading } from "@utils/speech-reader.svelte";
 import {
@@ -243,8 +250,27 @@ function migrateLegacy(): ConversationMeta[] {
 	return seeded;
 }
 
+/**
+ * 代码块高亮：交给 shiki 运行时（`utils/code-highlight-runtime.svelte.ts`，动态 import）。
+ *
+ * 这里**先读一下就绪版本号**再转手 —— 这是本文件最容易漏的一处：气泡 HTML 来自
+ * `citedParts(m)`，它的依赖只有 `m`，光把高亮器从 null 赋成实例不会让气泡重算，
+ * 表现就是「进页面一直是灰的，切一次会话才变彩」。读一次 `$state` 就把「高亮就绪」
+ * 挂到了这段模板的依赖上，shiki 到位 / 语言包补齐时气泡自己重渲染。
+ */
+function highlightCodeForChat(
+	code: string,
+	lang: SupportedLanguage,
+): string | null {
+	codeHighlightVersion();
+	return highlightCode(code, lang);
+}
+
 // 正文里的外链一律新窗口打开（站内相对链接照旧）；公式与流式兜底见 utils/chat-markdown
-const md = createChatMarkdown({ externalLinksInNewTab: true });
+const md = createChatMarkdown({
+	externalLinksInNewTab: true,
+	highlightCode: highlightCodeForChat,
+});
 // 表格 wrap 在 createChatMarkdown 里随实例一起注册，这里不必再调（气泡与文章侧一致）
 
 /**
@@ -257,7 +283,10 @@ let mathLoading = false;
 function ensureMathMarkdown() {
 	if (mdMath || mathLoading) return;
 	mathLoading = true;
-	void loadChatMarkdownWithMath({ externalLinksInNewTab: true }).then((m) => {
+	void loadChatMarkdownWithMath({
+		externalLinksInNewTab: true,
+		highlightCode: highlightCodeForChat,
+	}).then((m) => {
 		mdMath = m;
 	});
 }
@@ -270,6 +299,8 @@ function ensureMathMarkdown() {
  */
 function renderPart(content: string, links?: Map<string, number>): string {
 	if (!mdMath && mayContainMath(content)) ensureMathMarkdown();
+	// 有代码围栏才去拉 shiki（几百 KB 的 chunk，绝大多数回答用不上）
+	if (mayContainCodeFence(content)) ensureCodeHighlight();
 	return renderChatMarkdown(mdMath ?? md, content, links);
 }
 /** 输入框里待发的那条（全局一份：切会话时清空，见 design 决策 7） */
@@ -1008,6 +1039,105 @@ async function scrollToBottom(force = false) {
 function onListScroll() {
 	setStick(nearBottom());
 }
+
+// ── 代码块一键复制 ────────────────────────────────────────────────────
+
+/**
+ * 复制按钮是 fence 规则拼出来的字符串，`{@html}` 插进来的 DOM 挂不了 Svelte 事件，
+ * 所以走**消息列表上的事件委托**（`closest(".md-code-copy")`）。
+ *
+ * 原始代码从同一个 `.md-code` 容器里的 `pre.textContent` 取 —— 不塞 `data-` 属性：
+ * 转义麻烦、体积翻倍，而且高亮后 `pre` 里那堆 `<span>` 的文本拼起来正好就是原代码
+ * （shiki 只切分不增删字符，`<span class="line">` 之间的换行也保留）。
+ */
+let copiedButton = $state<HTMLElement | null>(null);
+let copiedTimer = 0;
+
+/** 把按钮上两态留下的类清干净（复原到「可以再点一次」） */
+function resetCopyButton(button: HTMLElement) {
+	button.classList.remove("is-copied", "is-failed");
+	button.title = "复制代码";
+}
+
+/**
+ * 复制成功 / 失败的反馈：按钮换成对勾 1 秒，然后复原。
+ *
+ * 计时器是全局一份的：连点两个代码块时，前一个按钮得先复原 —— 否则它会一直挂着对勾，
+ * 下次渲染出新按钮时看起来像「复制过了」。所以复原计时器里要认准当时那个按钮。
+ */
+function markCopied(button: HTMLElement, ok: boolean) {
+	clearTimeout(copiedTimer);
+	if (copiedButton && copiedButton !== button) resetCopyButton(copiedButton);
+	copiedButton = null;
+	if (!ok) {
+		button.classList.remove("is-copied");
+		button.classList.add("is-failed");
+		button.title = "复制失败，请手动选中复制";
+		copiedTimer = window.setTimeout(() => resetCopyButton(button), 1600);
+		return;
+	}
+	button.classList.remove("is-failed");
+	button.classList.add("is-copied");
+	button.title = "已复制";
+	copiedButton = button;
+	copiedTimer = window.setTimeout(() => {
+		resetCopyButton(button);
+		copiedButton = null;
+	}, 1000);
+}
+
+/** http 域名 / 老浏览器上 clipboard API 不可用或被拒，退回 execCommand 再试一次 */
+function legacyCopy(text: string): boolean {
+	try {
+		const area = document.createElement("textarea");
+		area.value = text;
+		area.setAttribute("readonly", "");
+		area.style.position = "fixed";
+		area.style.top = "-1000px";
+		area.style.opacity = "0";
+		document.body.appendChild(area);
+		area.select();
+		const copied = document.execCommand("copy");
+		area.remove();
+		return copied;
+	} catch {
+		return false;
+	}
+}
+
+async function copyCodeText(text: string): Promise<boolean> {
+	try {
+		if (navigator.clipboard?.writeText) {
+			await navigator.clipboard.writeText(text);
+			return true;
+		}
+	} catch {
+		// 被拒（无用户手势 / 权限）时继续走 execCommand 兜底
+	}
+	return legacyCopy(text);
+}
+
+async function onListClick(e: MouseEvent) {
+	const button = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+		".md-code-copy",
+	);
+	if (!button) return;
+	const code =
+		button.closest(".md-code")?.querySelector("pre")?.textContent ?? "";
+	markCopied(button, await copyCodeText(code));
+}
+
+/**
+ * 委托挂到列表容器上。用 `$effect` 而不是模板里的 `onclick` 属性：滚动容器带 click 属性
+ * 会被 Svelte 判成「非交互元素却有交互」，得再补一堆 ARIA 才干净；而这本来就是委托，
+ * 真正可点的元素是气泡里那些 `<button>`。
+ */
+$effect(() => {
+	const el = listEl;
+	if (!el) return;
+	el.addEventListener("click", onListClick);
+	return () => el.removeEventListener("click", onListClick);
+});
 
 /**
  * 跑一轮问答。**按会话**：`sessionId` 决定这一轮的流写进谁的消息里。
@@ -3091,8 +3221,11 @@ $effect(() => {
 	.chat-md :global(li::marker) {
 		color: var(--primary);
 	}
-	/* 这里不走 expressive-code（是运行时渲染的 markdown），代码块自己给个底 */
-	.chat-md :global(pre) {
+	/* 这里不走 expressive-code（是运行时渲染的 markdown），代码块自己给个底。
+	   两个 `:not` 把围栏块排除掉：它们的外壳是 `.md-code`（下面那组规则），
+	   再给里面的 pre 刷一层底就会叠色（浅色模式下实测 pre 比外壳深一档）。
+	   缩进式代码块（4 个空格）不走 fence 规则，没有外壳，还得靠这条撑住。 */
+	.chat-md :global(pre:not(.shiki):not(.md-code-plain)) {
 		max-width: 100%;
 		overflow-x: auto;
 		margin: 0.75em 0;
@@ -3104,15 +3237,192 @@ $effect(() => {
 		line-height: 1.65;
 	}
 
-	:global(:root:not(.dark)) .chat-md :global(pre) {
+	:global(:root:not(.dark)) .chat-md :global(pre:not(.shiki):not(.md-code-plain)) {
 		background: color-mix(in oklch, var(--page-bg) 92%, black);
 		box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+	}
+
+	/* 这两种是我们自己的 pre（外壳里那个），字号行高统一在外壳上给 */
+	.chat-md :global(pre.shiki),
+	.chat-md :global(pre.md-code-plain) {
+		max-width: 100%;
+		overflow-x: auto;
+		font-size: 0.8em;
+		line-height: 1.65;
 	}
 
 	.chat-md :global(pre code) {
 		background: none;
 		padding: 0;
 		color: inherit;
+	}
+
+	/* ── 代码块：语言标签 + 复制按钮 ──────────────────────────────────
+	   外壳由 fence 规则拼成字符串（见 utils/code-highlight.ts 的 codeBlockHtml），
+	   灰色（高亮没就绪）与彩色（shiki 已就绪）共用同一个外壳，中间只换 pre 里的内容，
+	   所以颜色到位时标签和按钮不会跳位置。
+
+	   底和圆角挂在外壳上而不是 pre 上：这样标题行与代码共用一个面，边距也归外壳管
+	   —— 气泡首尾的 `.chat-md > :first-child/:last-child` 规则正好接着生效。 */
+	.chat-md :global(.md-code) {
+		max-width: 100%;
+		margin: 0.75em 0;
+		border-radius: 0.75rem;
+		background: color-mix(in oklch, var(--page-bg) 82%, black);
+		box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+		overflow: hidden;
+	}
+
+	:global(:root:not(.dark)) .chat-md :global(.md-code) {
+		background: color-mix(in oklch, var(--page-bg) 92%, black);
+		box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+	}
+
+	/* 首尾那一条必须自己让位：上面 `.chat-md > :first-child/:last-child` 的零边距规则
+	   和 `.md-code` 的 `margin: 0.75em 0` 特异度打平，谁写在后面谁赢 —— 这里再压一次，
+	   否则「一条回答最后只剩一个代码块」时气泡底部会多出 11px 的空隙。 */
+	.chat-md :global(.md-code:first-child) {
+		margin-top: 0;
+	}
+
+	.chat-md :global(.md-code:last-child) {
+		margin-bottom: 0;
+	}
+
+	/* 外壳已经是那个面了，里面的 pre 只负责滚动和排版 */
+	.chat-md :global(.md-code pre) {
+		margin: 0;
+		padding: 0 0.95em 0.7em;
+		border-radius: 0;
+		background: none;
+		box-shadow: none;
+		/* 代码块的 `.line` 是 span，站点的行号样式会给它加 ::before；对话里不要行号 */
+		tab-size: 2;
+	}
+
+	.chat-md :global(.md-code-head) {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.3rem 0.35rem 0.3rem 0.75rem;
+	}
+
+	.chat-md :global(.md-code-lang) {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-family:
+			"JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco,
+			Consolas, monospace;
+		font-size: 0.68rem;
+		letter-spacing: 0.02em;
+		color: rgba(255, 255, 255, 0.4);
+		user-select: none;
+	}
+
+	:global(:root:not(.dark)) .chat-md :global(.md-code-lang) {
+		color: rgba(0, 0, 0, 0.4);
+	}
+
+	/* 复制按钮：h-6 w-6 太小，触屏按不准；32px 起步（和 MessageActions 的口径一致） */
+	.chat-md :global(.md-code-copy) {
+		position: relative;
+		display: flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		width: 1.75rem;
+		height: 1.75rem;
+		border-radius: 0.5rem;
+		color: rgba(255, 255, 255, 0.5);
+		background: transparent;
+		cursor: pointer;
+		transition:
+			background 0.15s ease,
+			color 0.15s ease,
+			opacity 0.15s ease;
+	}
+
+	:global(:root:not(.dark)) .chat-md :global(.md-code-copy) {
+		color: rgba(0, 0, 0, 0.42);
+	}
+
+	.chat-md :global(.md-code-copy:hover) {
+		background: rgba(255, 255, 255, 0.1);
+		color: rgba(255, 255, 255, 0.85);
+	}
+
+	:global(:root:not(.dark)) .chat-md :global(.md-code-copy:hover) {
+		background: rgba(0, 0, 0, 0.07);
+		color: rgba(0, 0, 0, 0.72);
+	}
+
+	.chat-md :global(.md-code-copy:active) {
+		transform: scale(0.92);
+	}
+
+	/* 有指针设备才做「平时半透明、指上去才实」；触屏一律常亮，否则根本找不到按钮 */
+	@media (hover: hover) and (pointer: fine) {
+		.chat-md :global(.md-code-copy) {
+			opacity: 0.6;
+		}
+		.chat-md :global(.md-code:hover .md-code-copy),
+		.chat-md :global(.md-code-copy:focus-visible) {
+			opacity: 1;
+		}
+	}
+
+	.chat-md :global(.md-code-icon) {
+		width: 0.95rem;
+		height: 0.95rem;
+	}
+
+	/* 复制成功的两态：对勾常驻 1 秒，失败给一次红色抖动（失败态在 .md-code-copy 上另写） */
+	.chat-md :global(.md-code-icon-done) {
+		display: none;
+	}
+
+	.chat-md :global(.md-code-copy.is-copied) {
+		color: var(--primary);
+	}
+
+	.chat-md :global(.md-code-copy.is-copied .md-code-icon-copy) {
+		display: none;
+	}
+
+	.chat-md :global(.md-code-copy.is-copied .md-code-icon-done) {
+		display: block;
+	}
+
+	.chat-md :global(.md-code-copy.is-failed) {
+		color: rgb(248 113 113);
+	}
+
+	/* ── 语法高亮配色 ──────────────────────────────────────────────────
+	   shiki 的 `defaultColor: false` 双主题输出不给颜色，只把两套色写进
+	   `--shiki-light` / `--shiki-dark`。站点暗色是 `<html class="dark">`（见 setting-utils），
+	   不是 `data-theme`（那是 expressive-code 的主题名），所以这里按 `.dark` 挑。 */
+	.chat-md :global(.shiki span) {
+		color: var(--shiki-light);
+	}
+
+	:global(:root.dark) .chat-md :global(.shiki span) {
+		color: var(--shiki-dark);
+	}
+
+	/* 纯文本回退（没有语言标记 / 未知语言 / 高亮还没就绪）的底色沿用同一套 */
+	.chat-md :global(.md-code pre.md-code-plain) {
+		color: inherit;
+	}
+
+	/* 站点样式给 `.custom-md code span.line` 挂了行号（expressive-code 用），
+	   shiki 出来的每一行也正好是 `span.line` —— 不清掉就会凭空多出一列行号。
+	   本条要求「不加行号」，所以这里显式压掉（含它给的 `mr-4 w-4` 占位）。 */
+	.chat-md :global(.md-code span.line)::before {
+		content: none;
+		display: none;
 	}
 	.chat-md :global(code) {
 		word-break: break-word;
