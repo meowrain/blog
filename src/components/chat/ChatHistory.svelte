@@ -11,7 +11,11 @@ import {
 	clampRailWidth,
 	parseRailWidth,
 } from "@utils/chat-core";
+import { flattenGroups, groupConversations } from "@utils/chat-history-rows";
+import { FLIP_MS, ROW_OUT_MS, collapseOut, motionMs } from "@utils/chat-motion";
 import { untrack } from "svelte";
+import { flip } from "svelte/animate";
+import { prefersReducedMotion } from "svelte/motion";
 import ChatOrb from "./ChatOrb.svelte";
 
 /**
@@ -34,9 +38,10 @@ interface Props {
 	unreadOf: (id: string) => boolean;
 	select: (id: string) => void;
 	rename: (id: string, title: string) => void;
-	/** 清空服务端消息，但保留这条会话 */
-	clear: (id: string) => void;
-	remove: (id: string) => void;
+	/** 清空服务端消息，但保留这条会话。**等它 resolve** 再撤掉行内加载态 */
+	clear: (id: string) => Promise<void> | void;
+	/** 删除这条会话（服务端 + 本地索引）。同上，返回值决定行内加载态挂多久 */
+	remove: (id: string) => Promise<void> | void;
 	/** 导出这条会话的 Markdown（按会话，所以放在这一条的操作里） */
 	exportMarkdown: (id: string) => void;
 	/** 用这条会话的信息生成一张分享图 */
@@ -206,30 +211,48 @@ const CONFIRM_TEXT: Record<
 	delete: { hint: "服务端消息也会一起删掉", button: "删除" },
 };
 
-type Group = { label: string; items: ConversationMeta[] };
+/**
+ * 正在等服务端的那一行。**加载态落在这一行上**，不是点完就收掉：
+ * 请求期间确认条已经没了，这一行的四个动作全灰、对应的那个换成小转圈。
+ */
+let working = $state<{ id: string; action: "clear" | "delete" } | null>(null);
 
-/** 按「今天 / 昨天 / 近 7 天 / 更早」分组；空组不渲染 */
-function groupConversations(list: ConversationMeta[]): Group[] {
-	const start = new Date();
-	start.setHours(0, 0, 0, 0);
-	const today = start.getTime();
-	const day = 86_400_000;
-	const buckets: Group[] = [
-		{ label: "今天", items: [] },
-		{ label: "昨天", items: [] },
-		{ label: "近 7 天", items: [] },
-		{ label: "更早", items: [] },
-	];
-	for (const c of list) {
-		if (c.updatedAt >= today) buckets[0].items.push(c);
-		else if (c.updatedAt >= today - day) buckets[1].items.push(c);
-		else if (c.updatedAt >= today - 6 * day) buckets[2].items.push(c);
-		else buckets[3].items.push(c);
-	}
-	return buckets.filter((b) => b.items.length);
-}
+/** 减少动效：JS 侧决定「要不要等」，CSS 侧另有 media query */
+let reduced = $derived(prefersReducedMotion.current);
 
-let groups = $derived(groupConversations(conversations));
+/**
+ * 分组 + 拍平成一层渲染行。
+ *
+ * **只保留一层 keyed each**：两层时要靠内层条目的 out 过渡，而它所在的分组一空
+ * 就会被外层摘掉，动画被父节点一起带走；`flip` 也只补同组内的位。
+ * `Date.now()` 不是响应式依赖 —— 跨零点不会自动重组，与改造前行为一致。
+ */
+let rows = $derived(
+	flattenGroups(groupConversations(conversations, Date.now())),
+);
+
+/**
+ * 空态提示的闸门：删除请求进行中 / 退场动画还在播时，不许「还没有历史会话」出现。
+ *
+ * 最后一条从 `conversations` 里摘掉的那一刻它还在塌陷，文字在这一帧压上来就成了
+ * 「条目塌着、空态已经骑在头上」。所以计时**从行真正被摘掉那一刻**开始算，
+ * 而不是从点击或请求返回算 —— 后者在删当前会话时要多等一次消息列的擦除。
+ */
+let removing = $state(false);
+
+$effect(() => {
+	// 行还在：等它被摘掉（`rows` 是 `conversations` 的派生，这里能追到）
+	if (!removing || rows.length) return;
+	// 用定时器而不是 `onoutroend`：outro 被中途打断（同 key 的行被重新插入）时
+	// 那个事件不会派发，计数会永远漏上一笔 —— 那等于空态再也不出现
+	const timer = setTimeout(
+		() => {
+			removing = false;
+		},
+		motionMs(ROW_OUT_MS, reduced),
+	);
+	return () => clearTimeout(timer);
+});
 
 /**
  * 这条会话现在能不能改名 / 清空 / 删除。
@@ -238,11 +261,14 @@ let groups = $derived(groupConversations(conversations));
  * 一条在跑就把整列都锁上，正是本变更要拆掉的东西。
  */
 function mutableView(id: string): boolean {
+	// 请求期间这一行的动作全灰：否则删除途中还能点重命名，写的是已经删掉的会话
+	if (working?.id === id) return false;
 	return canMutate({ status: statusOf(id), isCurrent: id === currentId });
 }
 
 /** 这条能不能切过去：只有正在恢复的才拦（正在跑的可以切，切过去能看到它跑到哪） */
 function selectableView(id: string): boolean {
+	if (working?.id === id) return false;
 	return (
 		id === currentId || canSelect({ status: statusOf(id), isCurrent: false })
 	);
@@ -303,7 +329,7 @@ function runShare(id: string, action: "markdown" | "card") {
 
 /** 同一个按钮再点一次就收起确认条；换动作也要重新确认 */
 function askConfirm(id: string, action: "clear" | "delete") {
-	if (!mutableView(id)) return;
+	if (working || !mutableView(id)) return;
 	sharing = null;
 	confirming =
 		confirming?.id === id && confirming.action === action
@@ -311,12 +337,36 @@ function askConfirm(id: string, action: "clear" | "delete") {
 			: { id, action };
 }
 
-function doConfirm() {
+/**
+ * 确认条上的那一下。
+ *
+ * 顺序是有讲究的：先记下 `working`，再收掉确认条 —— 否则请求期间屏幕上什么都不剩，
+ * 就是「确认条没了，会话还杵在那儿」。`await` 父组件的 promise 而不是 fire-and-forget，
+ * 行内转圈才能跟着请求的真实长度走（Slow 3G 下一直转到请求结束）。
+ *
+ * 失败也不让确认条回来：提示由 ChatPanel 负责（`removeCurrent` 在切走之后才发）。
+ */
+async function doConfirm() {
 	const target = confirming;
+	// 防双击 / 防重入：请求没回来之前不接受第二次确认
+	if (!target || working) return;
+	working = { ...target };
 	confirming = null;
-	if (!target) return;
-	if (target.action === "clear") clear(target.id);
-	else remove(target.id);
+	sharing = null;
+	// 删除会让行退场，退场播完之前别让空态文字压上来
+	if (target.action === "delete") removing = true;
+	try {
+		await (target.action === "clear" ? clear(target.id) : remove(target.id));
+	} finally {
+		working = null;
+		// 请求被拦下 / 服务端失败但列表没动：行还在，闸门立刻放开，
+		// 否则 `removing` 会永远是 true，空态再也出不来
+		if (
+			target.action === "delete" &&
+			conversations.some((c) => c.id === target.id)
+		)
+			removing = false;
+	}
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -377,16 +427,39 @@ $effect(() => {
 	</div>
 
 	<div class="chat-history-list min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-		{#if !conversations.length}
+		<!-- 空态要等最后一条退场播完再出现，否则「条目塌着、文字已经压上来」 -->
+		{#if !rows.length && !removing}
 			<p class="mx-1 rounded-xl bg-black/[0.03] px-3 py-4 text-[0.72rem] leading-relaxed text-black/40 dark:bg-white/[0.05] dark:text-white/40">
 				还没有历史会话。聊过几轮之后，这里会按时间列出来。
 			</p>
 		{/if}
 
-		{#each groups as group (group.label)}
-			<p class="px-3 pb-1 pt-3 text-[0.68rem] font-medium text-black/35 dark:text-white/35">{group.label}</p>
-			{#each group.items as c (c.id)}
-				<div class="group relative">
+		<!--
+			**一层** keyed each：分组在 utils/chat-history-rows 里拍平成「标题行 + 会话行」。
+			两层时要靠内层条目的 out 过渡，而它所在的分组一空就被外层摘掉，动画被父节点一起带走；
+			`animate:flip` 也只能补同一组内的位，跨组补位完全不动。标题行不挂 flip（位置很碎）。
+		-->
+		{#each rows as row (row.key)}
+			<!--
+				单根 + 一层 keyed each：`animate:` 只能挂在 keyed each 的直接子元素上，
+				所以标题行和会话行共用这个 wrapper（标题行的 flip 时长给 0，位置变动很碎，不补位）。
+				会话行的三个兄弟节点（按钮 / 分享面板 / 确认条）原来直接摊在 each 里，
+				`transition:` 只作用于第一个 —— 另外两个退场时会被瞬间摘掉或残留成孤儿。
+				组合过渡只能写成一个函数（collapseOut）：两个 `out:` 后一个会覆盖前一个。
+			-->
+			<svelte:element
+				this={row.kind === "label" ? "p" : "div"}
+				class={row.kind === "label"
+					? "px-3 pb-1 pt-3 text-[0.68rem] font-medium text-black/35 dark:text-white/35"
+					: "group relative"}
+				animate:flip={{ duration: row.kind === "label" ? 0 : motionMs(FLIP_MS, reduced) }}
+				out:collapseOut={{ duration: ROW_OUT_MS, reduced }}
+			>
+				{#if row.kind === "label"}
+					{row.label}
+				{:else}
+					{@const c = row.item}
+					{@const busy = working?.id === c.id}
 					{#if editingId === c.id}
 						<input
 							bind:this={editEl}
@@ -440,12 +513,17 @@ $effect(() => {
 								<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--primary)]" aria-label="当前会话"></span>
 							{/if}
 						</button>
-						<div class="chat-history-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition">
+						<!-- 请求期间这一行整条动作条全灰，正在做的那一个换成小转圈 -->
+						<div
+							class="chat-history-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition"
+							class:is-working={busy}
+						>
 							<button
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-[var(--primary)] dark:text-white/40"
 								title="分享 / 导出这条会话（可能含个人信息）"
 								aria-label="分享或导出会话"
 								aria-expanded={sharing?.id === c.id}
+								disabled={busy}
 								onclick={() => askShare(c.id)}
 							>
 								<Icon icon="material-symbols:download-rounded" class="text-[0.9rem]" />
@@ -461,73 +539,91 @@ $effect(() => {
 							</button>
 							<button
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-amber-500 dark:text-white/40"
-								title={confirming?.id === c.id && confirming.action === "clear" ? "再点一次确认清空" : "清空消息（保留会话）"}
-								aria-label="清空会话消息"
+								title={busy && working?.action === "clear"
+									? "正在清空…"
+									: confirming?.id === c.id && confirming.action === "clear"
+										? "再点一次确认清空"
+										: "清空消息（保留会话）"}
+								aria-label={busy && working?.action === "clear" ? "正在清空" : "清空会话消息"}
 								disabled={!mutableView(c.id)}
 								onclick={() => askConfirm(c.id, "clear")}
 							>
-								<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[0.9rem]" />
+								{#if busy && working?.action === "clear"}
+									<span class="chat-history-spin h-3 w-3 rounded-full border-2 border-amber-500/25 border-t-amber-500"></span>
+								{:else}
+									<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[0.9rem]" />
+								{/if}
 							</button>
 							<button
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-red-500 dark:text-white/40"
-								title={confirming?.id === c.id && confirming.action === "delete" ? "再点一次确认删除" : "删除"}
-								aria-label="删除会话"
+								title={busy && working?.action === "delete"
+									? "正在删除…"
+									: isRunning(c.id)
+										? "这条正在回答，先点「停止」再删除"
+										: confirming?.id === c.id && confirming.action === "delete"
+											? "再点一次确认删除"
+											: "删除"}
+								aria-label={busy && working?.action === "delete" ? "正在删除" : "删除会话"}
 								disabled={!mutableView(c.id)}
 								onclick={() => askConfirm(c.id, "delete")}
 							>
-								<Icon icon="material-symbols:delete-outline-rounded" class="text-[0.9rem]" />
+								{#if busy && working?.action === "delete"}
+									<span class="chat-history-spin h-3 w-3 rounded-full border-2 border-red-500/25 border-t-red-500"></span>
+								{:else}
+									<Icon icon="material-symbols:delete-outline-rounded" class="text-[0.9rem]" />
+								{/if}
 							</button>
 						</div>
 					{/if}
-				</div>
 
-				{#if sharing?.id === c.id}
-					<!-- 按会话的分享 / 导出。先露隐私提示再给按钮：会话里可能有人名、
-					     住址、内部链接，导出去就是一份可以随便转发的文件 -->
-					<div class="chat-share-panel mx-1 mb-1 mt-1 rounded-xl px-2.5 py-2">
-						<p class="text-[0.68rem] leading-snug text-black/55 dark:text-white/60">
-							会话可能含个人信息，导出的文件由你自己保管。会话只在这台设备的浏览器里，
-							<span class="text-black/45 dark:text-white/45">没有可分享的链接</span>。
-						</p>
-						<div class="mt-1.5 flex items-center gap-1.5 text-[0.68rem]">
-							<button
-								class="flex flex-1 items-center justify-center gap-1 rounded-full bg-[var(--primary)] px-2 py-1 font-medium text-white transition hover:opacity-90 dark:text-black/70"
-								title="下载成 .md 文件（图片不导出；可能含个人信息）"
-								onclick={() => runShare(c.id, "markdown")}
-							>
-								<Icon icon="material-symbols:file-save-outline-rounded" class="text-[0.85rem]" />
-								导出 Markdown
-							</button>
-							<button
-								class="flex flex-1 items-center justify-center gap-1 rounded-full bg-black/[0.08] px-2 py-1 font-medium text-black/70 transition hover:bg-black/[0.14] dark:bg-white/[0.12] dark:text-white/75 dark:hover:bg-white/[0.18]"
-								title="用会话标题生成一张分享卡片图（卡片上只有标题、工具与日期）"
-								onclick={() => runShare(c.id, "card")}
-							>
-								<Icon icon="material-symbols:image-outline-rounded" class="text-[0.85rem]" />
-								生成分享图
-							</button>
+					{#if sharing?.id === c.id}
+						<!-- 按会话的分享 / 导出。先露隐私提示再给按钮：会话里可能有人名、
+						     住址、内部链接，导出去就是一份可以随便转发的文件 -->
+						<div class="chat-share-panel mx-1 mb-1 mt-1 rounded-xl px-2.5 py-2">
+							<p class="text-[0.68rem] leading-snug text-black/55 dark:text-white/60">
+								会话可能含个人信息，导出的文件由你自己保管。会话只在这台设备的浏览器里，
+								<span class="text-black/45 dark:text-white/45">没有可分享的链接</span>。
+							</p>
+							<div class="mt-1.5 flex items-center gap-1.5 text-[0.68rem]">
+								<button
+									class="flex flex-1 items-center justify-center gap-1 rounded-full bg-[var(--primary)] px-2 py-1 font-medium text-white transition hover:opacity-90 dark:text-black/70"
+									title="下载成 .md 文件（图片不导出；可能含个人信息）"
+									onclick={() => runShare(c.id, "markdown")}
+								>
+									<Icon icon="material-symbols:file-save-outline-rounded" class="text-[0.85rem]" />
+									导出 Markdown
+								</button>
+								<button
+									class="flex flex-1 items-center justify-center gap-1 rounded-full bg-black/[0.08] px-2 py-1 font-medium text-black/70 transition hover:bg-black/[0.14] dark:bg-white/[0.12] dark:text-white/75 dark:hover:bg-white/[0.18]"
+									title="用会话标题生成一张分享卡片图（卡片上只有标题、工具与日期）"
+									onclick={() => runShare(c.id, "card")}
+								>
+									<Icon icon="material-symbols:image-outline-rounded" class="text-[0.85rem]" />
+									生成分享图
+								</button>
+							</div>
 						</div>
-					</div>
-				{/if}
+					{/if}
 
-				{#if confirming?.id === c.id}
-					<div
-						class="mx-1 mb-1 mt-1 flex items-center gap-2 rounded-xl px-2.5 py-2 text-[0.68rem] {confirming.action === 'delete'
-							? 'bg-red-500/10 text-red-500'
-							: 'bg-amber-500/10 text-amber-700 dark:text-amber-300'}"
-					>
-						<span class="flex-1 leading-snug">{CONFIRM_TEXT[confirming.action].hint}</span>
-						<button
-							class="rounded-full px-2 py-0.5 text-white {confirming.action === 'delete' ? 'bg-red-500' : 'bg-amber-500'}"
-							onclick={doConfirm}
-						>{CONFIRM_TEXT[confirming.action].button}</button>
-						<button
-							class="rounded-full bg-black/10 px-2 py-0.5 text-black/60 dark:bg-white/15 dark:text-white/70"
-							onclick={() => (confirming = null)}
-						>取消</button>
-					</div>
+					{#if confirming?.id === c.id}
+						<div
+							class="mx-1 mb-1 mt-1 flex items-center gap-2 rounded-xl px-2.5 py-2 text-[0.68rem] {confirming.action === 'delete'
+								? 'bg-red-500/10 text-red-500'
+								: 'bg-amber-500/10 text-amber-700 dark:text-amber-300'}"
+						>
+							<span class="flex-1 leading-snug">{CONFIRM_TEXT[confirming.action].hint}</span>
+							<button
+								class="rounded-full px-2 py-0.5 text-white {confirming.action === 'delete' ? 'bg-red-500' : 'bg-amber-500'}"
+								onclick={doConfirm}
+							>{CONFIRM_TEXT[confirming.action].button}</button>
+							<button
+								class="rounded-full bg-black/10 px-2 py-0.5 text-black/60 dark:bg-white/15 dark:text-white/70"
+								onclick={() => (confirming = null)}
+							>取消</button>
+						</div>
+					{/if}
 				{/if}
-			{/each}
+			</svelte:element>
 		{/each}
 	</div>
 
@@ -607,6 +703,15 @@ $effect(() => {
 		.chat-history-title {
 			padding-right: 0;
 		}
+	}
+
+	/* 请求期间这一行整条动作条压灰 + 关掉 hover 变色：
+	   按钮各自还有 disabled，这里只是让「在忙」这件事一眼看得出来。
+	   hover 抬色是写在按钮上的 tailwind 类，靠优先级压不住，用 filter 整体压。 */
+	.chat-history-actions.is-working {
+		opacity: 0.55;
+		filter: grayscale(1);
+		pointer-events: none;
 	}
 
 	/* 重命名时是行内输入框，没有按钮要让位 */
