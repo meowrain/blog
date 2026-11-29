@@ -27,6 +27,11 @@
 import MarkdownIt from "markdown-it";
 import type Token from "markdown-it/lib/token.mjs";
 import { normalizeUrl } from "./citations.ts";
+import {
+	type SupportedLanguage,
+	codeBlockHtml,
+	normalizeCodeLang,
+} from "./code-highlight.ts";
 import { wrapMarkdownTables } from "./markdown-table.ts";
 
 /** 渲染时传进来的附加信息：脚注 href → 编号 */
@@ -38,6 +43,14 @@ export interface MarkdownEnv {
 export interface ChatMarkdownOptions {
 	/** 正文里的 http(s) 链接是否新窗口打开（/chat 要，胶囊助手保持原样） */
 	externalLinksInNewTab?: boolean;
+	/**
+	 * 代码块高亮钩子（见 `installCodeFence`）：给原始代码和归一化后的语言，返回 pre 的 HTML；
+	 * 返回 `null` 表示「这次给不了高亮」，代码块按纯文本显示。不传就完全保持改动前的行为。
+	 *
+	 * 钩子必须是**纯出 HTML** 的：`/chat` 传的是 shiki 运行时（异步就绪），
+	 * 胶囊助手不传，全站每页就不必背一份高亮器。
+	 */
+	highlightCode?: (code: string, lang: SupportedLanguage) => string | null;
 }
 
 /** href 命中脚注表吗？命中就返回编号 */
@@ -74,6 +87,37 @@ export function citationAt(
 }
 
 /**
+ * 代码块：语言标签 + 复制按钮 + （可选）语法高亮。
+ *
+ * 只在传了 `highlightCode` 时接管 fence —— 胶囊助手不传，那里保持 markdown-it
+ * 的默认输出（`<pre><code class="language-x">`），全站每页就不必背一份 shiki。
+ *
+ * 三件事必须自己做，不能指望默认规则：
+ * 1. **转义**：默认 fence 会 `escapeHtml`，接管后同样要转（见 `codeBlockHtml`），
+ *    否则 `<div>` 这类代码会被浏览器当标签吃掉；
+ * 2. **半截 fence**：流式生成时围栏可能还没收尾，markdown-it 已经把剩下的都当代码
+ *    （`token.content` 照样有值），这里不需要特判；
+ * 3. **高亮可以缺席**：钩子返回 `null`（shiki 还没到位 / 语言包在路上 / 这段太长）时
+ *    退回纯文本，外壳完全不变 —— 就绪后重渲染一次就变彩，中间不闪。
+ */
+function installCodeFence(
+	md: MarkdownIt,
+	highlightCode: NonNullable<ChatMarkdownOptions["highlightCode"]>,
+): void {
+	md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
+		const token = tokens[idx];
+		const info = token.info ? token.info.trim() : "";
+		// fence 后面的第一个词才是语言，`ts title="a.ts"` 只取 `ts`
+		const label = info.split(/\s+/)[0] ?? "";
+		const lang = normalizeCodeLang(label);
+		// 围栏正文固定以换行收尾（` ```ts\ncode\n ``` `），去掉那一个换行免得高亮多出一行空行
+		const code = token.content.replace(/\n$/, "");
+		const highlighted = lang ? highlightCode(code, lang) : null;
+		return codeBlockHtml({ lang: label, code, highlighted });
+	};
+}
+
+/**
  * 给一个实例装上「表格 wrap + 外链新窗口 + 脚注上标」三套规则。
  *
  * 三种实例（纯 Markdown / 带公式 / 单例 `md`）都从它来，规则只在这里写一次。
@@ -83,6 +127,7 @@ export function createChatMarkdown(
 ): MarkdownIt {
 	const md: MarkdownIt = new MarkdownIt({ breaks: true, linkify: true });
 	wrapMarkdownTables(md);
+	if (options.highlightCode) installCodeFence(md, options.highlightCode);
 
 	const defaultLinkOpen: NonNullable<(typeof md.renderer.rules)["link_open"]> =
 		md.renderer.rules.link_open ??
