@@ -31,6 +31,7 @@ import {
 	hasExportableContent,
 	toExportTurns,
 } from "@utils/chat-export";
+import { stepPreviewIndex } from "@utils/chat-image-preview";
 import {
 	COMPRESS_LADDER,
 	type CompressStep,
@@ -66,6 +67,7 @@ import type { ChatConfig } from "../../types/config";
 import ChatHistory from "./ChatHistory.svelte";
 import ChatOrb from "./ChatOrb.svelte";
 import ChatPostCards from "./ChatPostCards.svelte";
+import ImagePreview from "./ImagePreview.svelte";
 import MessageActions from "./MessageActions.svelte";
 import RadioCard from "./RadioCard.svelte";
 import * as sessionStore from "./chat-session.svelte";
@@ -329,6 +331,11 @@ $effect(() => {
 });
 let attachments = $state<Attachment[]>([]);
 let dragging = $state(false);
+/**
+ * 正在看的那组图。`images` 是**快照**：打开时拷一份，别直接持有响应式数组 ——
+ * `clearAttachments()` 会把 `attachments` 清空，预览会当场变空。
+ */
+let preview = $state<{ images: string[]; index: number } | null>(null);
 /**
  * 正在编辑的 user 消息。带上 `sessionId`：切走再切回来不该还停在那条上，
  * 索引也只在同一条会话里才有意义。
@@ -698,6 +705,24 @@ function clearAttachments() {
 	for (const a of attachments)
 		if (a.preview.startsWith("blob:")) URL.revokeObjectURL(a.preview);
 	attachments = [];
+	// 图都没了，预览就别开着：否则关掉时焦点还要归还给一张已经不存在的缩略图
+	preview = null;
+}
+
+/**
+ * 打开预览。`srcs` 进的是快照 —— 待发缩略图走的是 `attachments`，发送 / 清空时会被清掉，
+ * 直接持有那份响应式数组，预览会当场空掉。
+ */
+function openPreview(srcs: string[], index: number) {
+	if (!srcs.length) return;
+	preview = {
+		images: [...srcs],
+		index: stepPreviewIndex(index, 0, srcs.length),
+	};
+}
+
+function closePreview() {
+	preview = null;
 }
 
 function onPaste(e: ClipboardEvent) {
@@ -755,6 +780,8 @@ function selectConversation(id: string) {
 	if (id === currentId) return;
 	// 切会话 = 换一个语境：正在念的那条立刻掐掉（cancelSpeech，不是只 pause 当前段）
 	stopReading();
+	// 换了一条会话，手上那组图就不再是「当前语境」了，先把预览收掉
+	closePreview();
 	// 待发图片不按会话存（输入区只有一份），切走就按现有行为清掉，并说一声
 	if (attachments.length) {
 		pushNotice("info", "已清空未发送的图片。");
@@ -1949,20 +1976,29 @@ $effect(() => {
 	<div class="chat-composer">
 		{#if attachments.length}
 			<div class="flex flex-wrap gap-2 px-3 pt-3">
-				{#each attachments as a (a.id)}
-					<div class="relative h-14 w-14 overflow-hidden rounded-xl border border-black/10 dark:border-white/15">
-						<img src={a.preview} alt="待发送的图片" class="h-full w-full object-cover" />
+				{#each attachments as a, ai (a.id)}
+					<!-- 预览和删除必须是**兄弟** button：套在一起就是按钮嵌套按钮，点删除会连带打开预览 -->
+					<div class="relative h-14 w-14">
+						<button
+							type="button"
+							class="block h-full w-full cursor-zoom-in overflow-hidden rounded-xl border border-black/10 dark:border-white/15"
+							aria-label="预览第 {ai + 1} 张，共 {attachments.length} 张"
+							onclick={() => openPreview(attachments.map((x) => x.preview), ai)}
+						>
+							<img src={a.preview} alt="待发送的图片" class="h-full w-full object-cover" />
+						</button>
 						{#if a.status === "processing"}
-							<div class="absolute inset-0 flex items-center justify-center bg-black/45">
+							<div class="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/45">
 								<span class="chat-spin h-3.5 w-3.5 rounded-full border-2 border-white/35 border-t-white"></span>
 							</div>
 						{:else if a.status === "error"}
-							<div class="absolute inset-0 flex items-center justify-center bg-red-600/70 text-[0.55rem] text-white" title={a.error}>
+							<div class="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-red-600/70 text-[0.55rem] text-white" title={a.error}>
 								失败
 							</div>
 						{/if}
 						<button
-							class="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-bl-lg bg-black/55 text-white transition hover:bg-black/75"
+							type="button"
+							class="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-bl-lg rounded-tr-xl bg-black/55 text-white transition hover:bg-black/75"
 							aria-label="移除图片"
 							onclick={() => removeAttachment(a.id)}
 						>
@@ -2227,26 +2263,26 @@ $effect(() => {
 						{#if m.role === "user"}
 							<div class="chat-msg-in mb-5 flex flex-col items-end gap-1.5">
 								{#if m.images?.length}
+									<!--
+										统一进预览（原图链接挪进预览里）：缩略图本身仍是裁过的 object-cover，
+										点开才看得到完整的那张。老会话的 http 图以前是包 <a target="_blank">，
+										点了整页跳走，回退一次才能继续聊，这里一并收掉。
+									-->
 									<div class="flex max-w-[85%] flex-wrap justify-end gap-1.5">
-										{#each m.images as src}
-											<!-- data URL 点开没用（浏览器不让顶层跳转到 data:），只有老会话的外链才包一层 -->
-											{#if src.startsWith("http")}
-												<a href={src} target="_blank" rel="noopener noreferrer" class="block">
-													<img
-														{src}
-														alt="发送的图片"
-														class="max-h-44 max-w-[11rem] rounded-2xl border border-black/10 object-cover shadow-sm dark:border-white/15"
-														loading="lazy"
-													/>
-												</a>
-											{:else}
+										{#each m.images as src, si}
+											<button
+												type="button"
+												class="block cursor-zoom-in"
+												aria-label="第 {si + 1} 张，共 {m.images.length} 张"
+												onclick={() => openPreview(m.images ?? [], si)}
+											>
 												<img
 													{src}
 													alt="发送的图片"
 													class="max-h-44 max-w-[11rem] rounded-2xl border border-black/10 object-cover shadow-sm dark:border-white/15"
 													loading="lazy"
 												/>
-											{/if}
+											</button>
 										{/each}
 									</div>
 								{/if}
@@ -2583,6 +2619,20 @@ $effect(() => {
 			close={() => (historyOpen = false)}
 		/>
 	</div>
+
+	<!--
+		全屏预览。DOM 位置无所谓（`showModal()` 进 top layer），放这儿是为了让
+		「谁开的预览、谁负责关」挨着一起看。真正的父级状态只有 `preview` 这一个。
+	-->
+	<ImagePreview
+		open={preview !== null}
+		images={preview?.images ?? []}
+		index={preview?.index ?? 0}
+		onclose={closePreview}
+		onindexchange={(next) => {
+			if (preview) preview = { ...preview, index: next };
+		}}
+	/>
 </div>
 
 <style>
