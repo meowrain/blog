@@ -48,6 +48,12 @@ import {
 } from "@utils/chat-markdown";
 import { WIPE_MS, motionMs } from "@utils/chat-motion";
 import {
+	type ChatPersonaSettings,
+	limitCustomPrompt,
+	normalizeChatPersona,
+	normalizeChatPersonaSettings,
+} from "@utils/chat-persona-core";
+import {
 	type CitationSource,
 	type WebResult,
 	buildCitationsForTexts,
@@ -73,8 +79,11 @@ import { tick, untrack } from "svelte";
 import { prefersReducedMotion } from "svelte/motion";
 import { slide } from "svelte/transition";
 import type { ChatConfig } from "../../types/config";
+import AnimeCard from "../anime/AnimeCard.svelte";
+import { strayAnimeCard, toolAnimeCard } from "../anime/anime-card";
 import ChatHistory from "./ChatHistory.svelte";
 import ChatOrb from "./ChatOrb.svelte";
+import ChatPersonaPicker from "./ChatPersonaPicker.svelte";
 import ChatPostCards from "./ChatPostCards.svelte";
 import ImagePreview from "./ImagePreview.svelte";
 import MessageActions from "./MessageActions.svelte";
@@ -142,6 +151,7 @@ type Attachment = {
 
 const convKey = "eo_chat_conversation_id";
 const listKey = "eo_chat_conversations";
+const personaKey = "eo_chat_persona";
 
 /** 输入框长高的上限，必须和 .chat-input 的 `max-height: 160px` 一致（见 autoGrow） */
 const MAX_INPUT_H = 160;
@@ -165,6 +175,7 @@ const TOOL_RUNNING_TEXT: Record<string, string> = {
 	search: "正在翻站内文章…",
 	radio_tracks: "正在找歌…",
 	radio_play: "正在整理播放卡…",
+	anime_search: "正在搜种子…",
 };
 
 const TOOL_ICONS: Record<string, string> = {
@@ -172,6 +183,7 @@ const TOOL_ICONS: Record<string, string> = {
 	search: "material-symbols:menu-book-outline-rounded",
 	radio_tracks: "material-symbols:library-music-outline-rounded",
 	radio_play: "material-symbols:radio-rounded",
+	anime_search: "material-symbols:travel-explore-rounded",
 };
 
 /** 空态的建议：图标 + 一句话，点一下直接发 */
@@ -192,7 +204,33 @@ const SUGGESTIONS = [
 		icon: "material-symbols:code-rounded",
 		text: "把我丢过来的正则翻译成人话",
 	},
+	{
+		icon: "material-symbols:travel-explore-rounded",
+		text: "帮我找找《葬送的芙莉莲》的资源",
+	},
 ];
+
+function readPersonaSettings(): ChatPersonaSettings {
+	try {
+		return normalizeChatPersonaSettings(
+			JSON.parse(localStorage.getItem(personaKey) ?? "{}"),
+		);
+	} catch {
+		return { persona: "default", customPrompt: "" };
+	}
+}
+
+function savePersonaSettings(next: ChatPersonaSettings) {
+	personaSettings = {
+		persona: normalizeChatPersona(next.persona),
+		customPrompt: limitCustomPrompt(next.customPrompt),
+	};
+	try {
+		localStorage.setItem(personaKey, JSON.stringify(personaSettings));
+	} catch {
+		// 隐私模式 / 配额满时只在当前页面生效
+	}
+}
 
 function getOrCreateConversationId(): string {
 	const cached = localStorage.getItem(convKey);
@@ -313,6 +351,8 @@ let shellEl = $state<HTMLDivElement | null>(null);
 let listEl = $state<HTMLDivElement | null>(null);
 let inputEl = $state<HTMLTextAreaElement | null>(null);
 let fileEl = $state<HTMLInputElement | null>(null);
+let personaSettings = $state(readPersonaSettings());
+let personaOpen = $state(false);
 
 let conversations = $state<ConversationMeta[]>([]);
 /** 界面正在看哪条会话 —— 和「哪条在跑」无关，后者在 sessionStore 里按 id 存 */
@@ -1338,6 +1378,8 @@ async function post(
 				// 纯粹是拿请求体撞平台 6MB 上限（见 utils/chat-images.ts 的 mirrorForRequest）
 				messages: mirrorForRequest(runtime.mirror),
 				query: question || "（图片）",
+				persona: personaSettings.persona,
+				customPrompt: personaSettings.customPrompt,
 				// 电台串词要用当地时间的兜底：位置查不到时按访客自己的时区算几点
 				timezone:
 					typeof Intl !== "undefined"
@@ -2384,6 +2426,15 @@ $effect(() => {
 				</p>
 			</div>
 
+			<ChatPersonaPicker
+				settings={personaSettings}
+				open={personaOpen}
+				disabled={streaming || restoring}
+				onchange={savePersonaSettings}
+				ontoggle={() => (personaOpen = !personaOpen)}
+				onclose={() => (personaOpen = false)}
+			/>
+
 			<button
 				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
 				title={clearing ? "正在清空…" : "清空这条会话的消息，保留会话本身"}
@@ -2601,9 +2652,10 @@ $effect(() => {
 									{#each m.parts as part, pi}
 										{#if part.kind === "tool"}
 											{@const radio = toolRadioCard(part.content)}
-											{@const hits = radio ? [] : toolPostHits(part.content)}
-											{@const categories = hits.length || radio ? [] : toolCategories(part.content)}
-											{@const links = hits.length || categories.length || radio ? [] : toolLinks(part)}
+											{@const anime = radio ? null : toolAnimeCard(part.content)}
+											{@const hits = radio || anime ? [] : toolPostHits(part.content)}
+											{@const categories = hits.length || radio || anime ? [] : toolCategories(part.content)}
+											{@const links = hits.length || categories.length || radio || anime ? [] : toolLinks(part)}
 											{@const key = `${mi}-${pi}`}
 											{@const open = !!expandedTools[key]}
 											{@const running = part.status === "running"}
@@ -2631,7 +2683,7 @@ $effect(() => {
 														{running
 															? TOOL_RUNNING_TEXT[part.name] ?? "正在调用…"
 															: part.status === "error"
-																? "这次没成功"
+																? part.summary || "这次没成功"
 																: part.summary || shortArgs(part.args) || "已完成"}
 													</span>
 													<Icon
@@ -2643,6 +2695,10 @@ $effect(() => {
 												{#if radio}
 													<div class="px-2.5 pb-2.5" transition:slide={{ duration: 180 }}>
 														<RadioCard card={radio} />
+													</div>
+												{:else if anime}
+													<div class="px-2.5 pb-2.5" transition:slide={{ duration: 180 }}>
+														<AnimeCard card={anime} />
 													</div>
 												{:else if hits.length}
 													<div class="px-2.5 pb-2.5" transition:slide={{ duration: 180 }}>
@@ -2675,9 +2731,13 @@ $effect(() => {
 											</div>
 										{:else if part.content}
 											{@const stray = strayRadioCard(part.content)}
+											{@const strayAnime = stray ? null : strayAnimeCard(part.content)}
 											{#if stray}
 												<!-- 旧会话里漏进正文的曲目 JSON：就地还原成播放卡（见 radio-card.ts） -->
 												<RadioCard card={stray} />
+											{:else if strayAnime}
+												<!-- 同款兜底：模型把找番结果 JSON 写进了正文（见 anime-card.ts） -->
+												<AnimeCard card={strayAnime} />
 											{:else}
 												<div class="chat-md custom-md text-[0.92rem] leading-relaxed text-90">
 													<!-- 脚注锚点由 `link_open` 规则渲染成上标，见文件头 -->

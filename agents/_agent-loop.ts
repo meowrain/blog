@@ -6,6 +6,7 @@ import {
 	pushText,
 	pushTool,
 } from './_collector';
+import { parseToolArgs } from './_tool-args';
 import { planToolRound } from './_rounds';
 
 /**
@@ -241,6 +242,7 @@ function hasArrayContent(messages: Record<string, unknown>[]): boolean {
 export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string> {
 	const { env, system, history, tools, ctx, signal } = opts;
 	const turnModel = modelName(env);
+	// 总轮数含收尾轮：最后一轮不给工具，专门让模型把结果写成回答。
 	const maxIterations = Math.max(2, opts.maxIterations ?? 4);
 	const logger = opts.logger ?? { log() {}, error() {} };
 	const collector = opts.collector ?? createCollector();
@@ -389,6 +391,8 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 				logger.error('model call failed', err.message);
 				yield sseEvent({ type: 'error_message', content: err.message });
 			}
+			// 这一轮就到这里：已经吐出来的文字照常留给访客，
+			// 但不再补问空回答（前端已经拿到 error_message 了）
 			break;
 		}
 
@@ -490,15 +494,25 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 			try {
 				const tool = toolsByName.get(call.name);
 				if (!tool) throw new Error(`未知工具：${call.name}`);
-				const args = call.args.trim() ? JSON.parse(call.args) : {};
-				const result = await tool.run(args as Record<string, unknown>, ctx);
+				const args = parseToolArgs(call.args);
+				const result = await tool.run(args, ctx);
 				summary = result.summary;
 				content = result.content;
 			} catch (e) {
 				const msg = (e as Error).message || String(e);
 				ok = false;
 				summary = `调用失败：${msg}`;
-				content = JSON.stringify({ error: msg });
+				// 参数解析失败时把原始 args 一起回灌 —— 只说「Unexpected end of JSON input」
+				// 模型根本不知道自己漏了什么，下一轮只能盲猜。
+				content = JSON.stringify({
+					error: msg,
+					...(e instanceof SyntaxError && call.args.trim()
+						? {
+								arguments: call.args.slice(0, 2_000),
+								hint: '你的调用参数不是合法 JSON。照工具定义的 schema 重新调用一次，id 之类的值原样复制，不要截断、不要加尾逗号。',
+							}
+						: {}),
+				});
 				logger.error('tool %s failed: %s', call.name, msg);
 			}
 			// 前端看到完整结果；模型只拿到截断后的版本

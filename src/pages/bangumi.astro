@@ -148,6 +148,27 @@ const cardParams = {
       </div>
     </section>
 
+    <section id="anime-search" class="card-base bangumi-panel p-5 md:p-6">
+      <div class="flex items-start gap-3">
+        <div
+          class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--primary)] text-white dark:text-black/70"
+        >
+          <Icon name="material-symbols:travel-explore-rounded" class="text-[1.4rem]" />
+        </div>
+        <div class="min-w-0">
+          <h2 class="text-lg font-bold text-90">找资源</h2>
+          <p class="mt-1 text-sm leading-relaxed text-50">
+            搜番剧的 BT 种子，来自 Anime Garden 聚合的動漫花園 / 蜜柑计划 / 萌番组 / ANi。
+            结果带磁力链接，复制到下载器里就能用。
+          </p>
+        </div>
+      </div>
+
+      <!-- 搜索框由 src/scripts/anime-finder.ts 在每次 swup 换页后挂到这里。
+           页面在 swup 容器内，Astro 的 client:only 岛换页后不会重新水合，所以走挂载器。 -->
+      <div id="anime-finder-root" class="mt-4"></div>
+    </section>
+
     <section id="bangumi-profile" class="card-base bangumi-panel p-5 md:p-6">
       <div class="flex items-center gap-4">
         <div

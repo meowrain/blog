@@ -25,7 +25,7 @@ $:
         - name: npc go
           type: npc:go
           options:
-            model: deepseek-v4.1-flash
+            model: glm-5.3-flashx
 
   pull_request.comment@npc:
     - docker:
@@ -34,4 +34,4 @@ $:
         - name: npc go
           type: npc:go
           options:
-            model: deepseek-v4.1-flash
+            model: glm-5.3-flashx

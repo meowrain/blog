@@ -9,6 +9,7 @@ import {
 } from '../_read-page';
 import { type WsaIndustry, wsaSearch } from '../_wsa';
 import { RADIO_TOOLS, type RadioCtx } from './_radio';
+import { ANIME_TOOLS } from './_anime';
 
 /**
  * fetch / DNS 的适配层，刻意不放进 _read-page.ts：那里必须零 import。
@@ -40,7 +41,8 @@ function resolvePageHost(hostname: string): Promise<string[]> {
 }
 
 /**
- * `/assistant` 的工具注册表 —— 聊天页的两只手：联网搜（腾讯云元宝搜索）、翻站内文章。
+ * `/assistant` 的工具注册表 —— 聊天页的几只手：联网搜（腾讯云元宝搜索）、
+ * 翻站内文章、找歌（电台）、找番（Anime Garden 磁链）。
  *
  * 元宝搜索只给标题 + 摘要，所以抓正文另走一条路：read_page 用 Jina Reader / 直连
  * fetch 拿页面正文（见 agents/_read-page.ts），失败就降级回搜索摘要；不抛异常打断对话。
@@ -278,4 +280,6 @@ export const TOOLS: ToolDef[] = [
 	// 电台：radio_tracks 找歌（结果已探过可播放性），radio_play 出播放卡。
 	// 真正的播出在前端（MusicPlayerHost 的 <audio>），工具只负责挑和写串词。
 	...RADIO_TOOLS,
+	// 找番：anime_search 搜到就带卡片数据，前端直接画磁链卡。
+	...ANIME_TOOLS,
 ];

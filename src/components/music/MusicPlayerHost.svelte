@@ -5,6 +5,7 @@ import { registerShortcut } from "../../scripts/shortcuts";
 import LyricPanel from "./LyricPanel.svelte";
 import { findActiveLine } from "./lrc";
 import {
+	type PlaylistRef,
 	type SpeechConfig,
 	advance,
 	attachAudio,
@@ -30,7 +31,7 @@ let {
 	tts,
 }: {
 	apiBase: string;
-	playlists: { id: string; name?: string }[];
+	playlists: PlaylistRef[];
 	tts?: SpeechConfig;
 } = $props();
 

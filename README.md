@@ -26,7 +26,7 @@
 - 数据分享卡：歌单、追番、监控、年度报告页复用同一套 resvg 管线生成分享图
 - KaTeX 数学公式、GitHub 风格的提示块和仓库卡片
 - 图片画廊、图片放大预览和渐进图片回退
-- 音乐页：云函数代理网易云歌单接口，直接播放歌单、歌词滚动，支持私有歌单
+- 音乐页：云函数代理网易云 / QQ 音乐的歌单接口，多个歌单可切，直接播放、歌词滚动（网易云支持私有歌单）
 - RSS、Sitemap、robots.txt 和 SEO 元信息
 - 可选 NestJS 管理后台，支持文章 CRUD、分类/标签管理、图片上传和文件备份恢复
 
@@ -197,7 +197,7 @@ draft: false
 - `umamiConfig`: Umami 统计
 - `expressiveCodeConfig`: 代码高亮主题
 - `gitHubEditConfig`: 文章编辑链接
-- `musicConfig`: 音乐页要展示的网易云歌单
+- `musicConfig`: 音乐页要展示的歌单（网易云 / QQ 音乐，可多个）
 
 构建和 Markdown 处理配置位于 `astro.config.mjs`，包括重定向、Swup、Sitemap、图标、Expressive Code、KaTeX、提示块和外部链接处理。
 
@@ -228,24 +228,27 @@ pnpm gallery:index --dir ../img-bed/public/api/i
 
 ## 音乐页
 
-`/music/` 用来直接播放网易云歌单，歌单、曲目和歌词都来自网易云音乐（聊天页的 AI 电台另外还接入了 QQ 音乐，见下文）。浏览器不直接请求上游：上游不返回 CORS 头，还会按 Referer / Cookie 风控，所以统一走同源代理：
+`/music/` 用来直接播放歌单，歌单、曲目和歌词来自网易云音乐和 QQ 音乐，可以配多个歌单来回切（聊天页的 AI 电台另外也接入 QQ 音乐，见下文）。浏览器不直接请求上游：上游不返回 CORS 头，还会按 Referer / Cookie 风控，所以统一走同源代理：
 
 - 线上：`cloud-functions/api/music/[[default]].js`（EdgeOne Makers 云函数，部署时按文件路径自动生成 `^/api/music/(.*)$` 路由）
 - 本地：`src/plugins/dev-music-api.mjs` 在 `astro dev` 里复用同一个 `onRequest`，两边行为一致
 
 代理有五个动作：`/api/music/playlist?id=`、`/api/music/song?id=`、`/api/music/lyric?id=`、`/api/music/search?q=` 和 `/api/music/artist?id=|q=`。播放地址带时效（约 20 分钟），因此只在前端真要播放时才去取。歌单接口会顺手探一遍可播性，把无版权的歌滤掉；歌单详情一次只给 1000 首，更大的歌单会再按 `trackIds` 补齐（上限 2000 首）。
 
+`playlist` 也认 `source=qq`，走 QQ 音乐的歌单（见下文「第二个曲库」）。注意**两家的歌单 id 都是纯数字**，没法像歌曲 id 那样按形状分流，所以 QQ 歌单必须显式带 `source=qq`，缺省仍然是网易云。QQ 歌单只支持公开的（那条路不登录、不读 Cookie），私密或已下架的歌单会回 404，前端把它列进「没加载出来的歌单」。QQ 歌单一次最多取 1000 首再去探可播性。
+
 `search` / `artist` 是给聊天页电台用的，返回的每一首都**已经探过可播放性**（搜索结果里同名翻唱、无版权的一大堆）。`search&lyric=1` 会顺带取每首开头的两三句歌词，给模型写串词用。
 
 ### 第二个曲库：QQ 音乐
 
-`search` / `artist` / `song` / `lyric` 都额外认一个 `source` 参数：
+`playlist` / `search` / `artist` / `song` / `lyric` 都额外认一个 `source` 参数：
 
 | source | 行为 |
 | --- | --- |
 | 不传 / `netease` | 只问网易云（站内播放器、老调用方都是这个口径） |
 | `qq` | 只问 QQ 音乐，不登录、不读 Cookie |
-| `all` | 两个源都问，合并去重（电台默认） |
+
+（`search` / `artist` 另有一个 `all`，两边都问再合并去重，是电台的默认口径；`playlist` 没有 `all`，一个歌单只能属于一家。）
 
 为什么要有第二个源：两家**未登录能听的免费曲库不重合**，实测
 
@@ -256,14 +259,27 @@ QQ 整页要会员（一首拿不到）：周杰伦、许嵩、陈奕迅、林�
 
 只问一家，访客点这些歌手时助手永远「搜不到」。QQ 那边一页 24 首里约有两成能放，免费曲目和网易云是同一个量级，能补上另一边的缺口。
 
-- 上游封装在 `cloud-functions/_qqmusic.js`：搜索走 `client_search_cp`（`new_json=1` 才带 `album.mid` / `file.media_mid`），播放地址走 `musicu.fcg` 的 `vkey.GetVkeyServer`，歌词走 `fcg_query_lyric_new`。全部是网页端接口，不碰登录态。
+- 上游封装在 `cloud-functions/_qqmusic.js`：搜索走 `client_search_cp`（`new_json=1` 才带 `album.mid` / `file.media_mid`），歌单走 `fcg_ucc_getcdinfo_byids_cp`（**必须带 `Referer: https://y.qq.com/`**，否则回 `invalid referer`；一次返回整单，字段名和搜索接口完全不是一套：`songmid` / `albummid` / `strMediaMid` / `songname`），播放地址走 `musicu.fcg` 的 `vkey.GetVkeyServer`，歌词走 `fcg_query_lyric_new`。全部是网页端接口，不碰登录态。
 - `purl` 为空就是放不了（会员 / 下架 / 版权受限），和不开会员在网页版能听到的范围一致。QQ 这边**没有 30 秒试听**这种中间态，所以没有 `trial` 标记。
 - 播放地址是 `sip` + `purl` 拼出来的 https 直链，和 IP 绑定、约 2 小时过期，随用随取不缓存。上游的 `Content-Type` 是 COS 的默认值 `application/x-www-form-urlencoded`，但内容是正常音频，`<audio>` 按魔数嗅探能播。
 - 曲目 id 各自在自己的上游里有效：网易云是纯数字，QQ 是 base62 的 songmid。响应里都带 `source`；不带 `source` 时服务端按 id 形状认，所以老对话里存下的播放卡也能继续放。
 
-在 `src/config.ts` 的 `musicConfig.playlists` 里填歌单 ID 就能用，ID 就是歌单分享链接里 `id=` 后面那串数字；每一项还可以用 `name` 覆盖歌单显示名。默认放的是本人的「我喜欢的音乐」（`158197454`）。
+在 `src/config.ts` 的 `musicConfig.playlists` 里填歌单 ID 就能用，可以填多个，页面上会出一排歌单标签来回切：
 
-会员歌和私密歌单需要登录 Cookie，配到部署环境的 `NETEASE_COOKIE`（控制台环境变量）；本地调试用 `NETEASE_COOKIE="MUSIC_U=..." pnpm dev`。这个变量只从服务端读，不接受请求方传入，否则代理就成了任何人拿你的账号听歌的入口。
+```ts
+playlists: [
+  { id: "158197454", name: "我喜欢的音乐" },                 // 缺省 = 网易云
+  { id: "9808976613", name: "爱听的", source: "qq" },        // QQ 音乐要显式写 source
+]
+```
+
+- 网易云的 ID 是歌单分享链接里 `id=` 后面那串数字（`music.163.com/#/playlist?id=158197454`）。
+- QQ 音乐的 ID 是 `/playlist/` 后面那串**长数字**（`y.qq.com/n/ryqq/playlist/9808976613`）。别用旧界面里的短 dissid，那个打歌单接口会回 `80120`。
+- 每一项可以用 `name` 覆盖显示名。
+
+歌单的身份在前端按 `<source>:<id>` 认（`player.svelte.ts` 的 `playlistKey`），因为两家的 id 都是纯数字，只按 id 认会让「上次听的歌单」在刷新后跑到另一家去。默认放的是本人的「我喜欢的音乐」（`158197454`）和一个 QQ 歌单（`9808976613`）。
+
+网易云的会员歌和私密歌单需要登录 Cookie，配到部署环境的 `NETEASE_COOKIE`（控制台环境变量）；本地调试用 `NETEASE_COOKIE="MUSIC_U=..." pnpm dev`。这个变量只从服务端读，不接受请求方传入，否则代理就成了任何人拿你的账号听歌的入口。QQ 那条路不登录、也没有对等方案，所以 **QQ 只支持公开歌单**，会员曲直接放不了（不是 30 秒试听）。
 
 没配 Cookie 时，会员曲目只能拿到 30 秒试听片段：这些歌在页面上会标「试听」，曲目列表底部也会说明有多少首是这种情况。
 
@@ -298,6 +314,7 @@ GET /api/og/<slug>?type=playlist|bangumi|monitor|year
 能力与边界：
 
 - **多会话**：会话列表只存在浏览器 `localStorage`（`eo_chat_conversations`，最多 30 条，按更新时间倒序），正文才从 `/history` 拉。**不要**改成服务端列表：`store.listConversations` 是账号级的、没有 userId 维度，取出来等于把这个 EdgeOne 项目下所有访客的会话标题一起列出去。删除走 `POST /history { action: 'delete' }`，服务端真删。
+- **过期清理**：会话正文存在平台 Blob 上，**没有 TTL、周期切换也不清零**，而列表只在 localStorage —— 访客清了站点数据后，服务端那些会话就再没人访问、也没人点得到删除。`edgeone.json` 的 `schedules` 每天 03:00（Asia/Shanghai）触发 `POST /api/cron/cleanup`，把空闲超过 `CHAT_RETENTION_DAYS`（默认 15 天）的会话 `clearMessages` + `deleteConversation` 掉，顺带回收 `/api/chat-image` 超出滑动窗口的限流计数键。判据是 `lastMessageAt`（缺了退 `createdAt`），**时间戳缺失的条目一律跳过**，宁可留僵尸也不误删。单次运行限 5 页 / 20s，删不完的下一天接着来（从最旧开始，不需要持久游标）。纯逻辑在 `cloud-functions/_chat-cleanup.js`，测试在 `tests/chat-cleanup.test.ts`；`POST /api/cron/cleanup { "force": true }` 可手动跳过一小时的频率闸门。
 - **图片输入：浏览器直传 base64，不过图床**。粘贴 / 拖拽 / 文件选择三种入口，收 png / jpeg / webp / gif，单张原图 ≤5MB、单条 ≤3 张；浏览器先压到最长边 1024、JPEG q0.85（GIF 不重编码，否则只剩第一帧），再转成 data URL 塞进 `/assistant` 的请求体 —— 模型收到的本来就是 base64，中间那圈"上传图床 → 服务端再抓回来"纯属多余，而且图床 token 没配时整条路是坏的。**没有上传接口，也没有 `IMAGE_BED_*` 环境变量**。
 - **体积闸门在浏览器**（`src/utils/chat-images.ts`，纯函数、有单测）：压缩在 `createImageBitmap` / `OffscreenCanvas` 不可用时会退化成"原样返回原图"（旧 Safari、微信内置浏览器走这条），5MB 原图 base64 后 6.7MB，必撞平台 6MB 的请求体上限拿 500。所以单张 data URL 卡 1.5MB、整轮合计卡 3MB，超了就按 `COMPRESS_LADDER` 降边长 / 降质量重压（最多三档），还超就拒绝这张并明说原因，不静默发出去。服务端另有同口径的兜底（`agents/_multimodal.ts` 的 `MAX_DATA_URL_CHARS`，也是 1.5MB），只拦绕过前端直接打 `/assistant` 的调用方 —— 两边阈值必须一致，否则会出现「前端放行、服务端悄悄丢掉」。
 - **请求里只有最后一轮带图**：服务端本来就只读最新一轮（`latestImages`），`mirrorForRequest()` 会把历史轮次的 `images` 摘掉 —— 否则第 n 轮就是 n 份 base64，几轮就撞 6MB。历史文字里的图片换成 `[历史消息中的图片已省略]`，避免多轮下来撑爆 `MAX_HISTORY_TOKENS`。

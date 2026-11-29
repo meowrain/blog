@@ -4,7 +4,8 @@
  * 路由由文件路径决定：本文件是 catch-all，对应 `/api/music/*`（生成的路由是
  * `^/api/music/(.*)$`），第二个路径段就是动作名：
  *
- *   GET /api/music/playlist?id=3778678  歌单元信息 + 曲目（已滤掉播不了的）
+ *   GET /api/music/playlist?id=3778678&source=netease|qq
+ *                                       歌单元信息 + 曲目（已滤掉播不了的）
  *   GET /api/music/song?id=287398       取一首歌的播放地址（地址有时效，随用随取）
  *   GET /api/music/lyric?id=287398      歌词与翻译
  *   GET /api/music/search?q=出山&source=netease|qq|all
@@ -20,7 +21,11 @@
  *
  * 会员 / 私有歌单：把登录后的 Cookie 配到环境变量 NETEASE_COOKIE（控制台配置）。
  * 这里只读环境变量、绝不接受请求方传入的 Cookie，否则这个代理就成了
- * 「谁都能拿你的会员账号听歌」的公共入口。QQ 那边不登录、不读 Cookie。
+ * 「谁都能拿你的会员账号听歌」的公共入口。QQ 那边不登录、不读 Cookie，
+ * 所以 QQ 歌单只支持公开的。
+ *
+ * 歌单的 `id` 两家都是纯数字，**必须显式带 `source=qq`** 才能走 QQ；
+ * 缺省仍是网易云（站内播放器、老配置项都按这个口径）。
  */
 
 import {
@@ -38,9 +43,12 @@ import {
 	searchSongs,
 } from "../../_netease.js";
 import {
+	MAX_PLAYLIST_TRACKS as MAX_QQ_PLAYLIST_TRACKS,
+	isPlaylistId as qqIsPlaylistId,
 	isSongMid,
 	artistSongs as qqArtistSongs,
 	fetchLyric as qqFetchLyric,
+	fetchPlaylist as qqFetchPlaylist,
 	fetchSongUrl as qqFetchSongUrl,
 	probePlayable as qqProbePlayable,
 	searchSongs as qqSearchSongs,
@@ -143,8 +151,13 @@ export async function onRequest(context) {
 }
 
 async function playlistResponse(url, cookie) {
-	const id = numericId(url.searchParams.get("id") ?? "");
-	if (!id) return fail("缺少合法的歌单 id", 400);
+	// 歌单 id 两家都是纯数字（网易云 id= / QQ disstid），没法按形状认，
+	// 必须显式看 source。缺省仍然是网易云，老的配置项不用改。
+	const raw = (url.searchParams.get("id") ?? "").trim();
+	const source = readSource(url);
+	if (source === "qq") return qqPlaylistResponse(raw);
+	if (!numericId(raw)) return fail("缺少合法的歌单 id", 400);
+	const id = raw;
 
 	try {
 		const { meta, tracks } = await fetchPlaylist(id, { cookie });
@@ -180,6 +193,54 @@ async function playlistResponse(url, cookie) {
 	} catch (error) {
 		console.error("[music] playlist failed:", id, error?.message ?? error);
 		return fail("歌单拉取失败，稍后再试", 502);
+	}
+}
+
+/**
+ * QQ 音乐的歌单。
+ *
+ * 与网易云那条路的差别：
+ * - 不登录、无 Cookie，所以只有公开歌单能拿到；私密歌单在上游就是空结果，
+ *   这里当 404 语义报错，让前端把歌单名列进「没加载出来」的名单。
+ * - QQ 没有 30 秒试听这种中间态（vkey 拿不到 purl 就是整首放不了），
+ *   `trialIds` 恒为空，前端不会显示不存在的试听标记。
+ * - 探测失败同样不过滤（宁多勿漏），和另外几条路保持一致的取舍。
+ */
+async function qqPlaylistResponse(disstid) {
+	if (!qqIsPlaylistId(disstid)) return fail("缺少合法的 QQ 歌单 id", 400);
+
+	try {
+		const { meta, tracks } = await qqFetchPlaylist(disstid);
+		if (tracks.length === 0) {
+			return fail("歌单是空的、私密的，或者已经下架", 404);
+		}
+
+		let playable;
+		try {
+			playable = await qqProbePlayable(tracks.map((track) => track.id));
+		} catch {
+			playable = null;
+		}
+		const kept = playable
+			? tracks.filter((track) => playable.has(track.id))
+			: tracks;
+
+		return json(
+			{
+				playlist: meta,
+				tracks: kept,
+				trialIds: [],
+				filtered: tracks.length - kept.length,
+				filteredApplied: Boolean(playable),
+				truncated: meta.trackCount > tracks.length,
+				limit: MAX_QQ_PLAYLIST_TRACKS,
+			},
+			// QQ 不走 Cookie，公开数据可以进边缘缓存
+			{ cache: "public, max-age=300, s-maxage=600" },
+		);
+	} catch (error) {
+		console.error("[music] qq playlist failed:", disstid, error?.message ?? error);
+		return fail("QQ 歌单拉取失败，稍后再试", 502);
 	}
 }
 
@@ -372,6 +433,10 @@ function mergeSources(groups, limit) {
  *
  * `source=all` 会把网易云和 QQ 都问一遍再合并（见 mergeSources）：默认行为
  * 保持只问网易云，站内播放器不因为这个参数多打一次上游。
+ *
+ * `source=all` 的 502 只可能在**两个源都挂**时出现。线上出过 QQ 那边单源超时、
+ * 把整个请求拖成 502 的事（网易云的结果其实已经拿到了），所以两边的异常
+ * 都在这里分开吞掉，各报各的。
  */
 async function searchResponse(url, cookie) {
 	const query = (url.searchParams.get("q") ?? "").trim();
@@ -390,15 +455,38 @@ async function searchResponse(url, cookie) {
 		const [netease, qq] = await Promise.all([
 			source === "qq"
 				? null
-				: searchNetease(query, { limit, wantLyric, cookie }).catch(() => null),
+				: searchNetease(query, { limit, wantLyric, cookie }).catch((error) => {
+						console.error(
+							"[music] netease search failed:",
+							query,
+							error?.message ?? error,
+						);
+						return null;
+					}),
 			source === "netease"
 				? null
-				: searchQq(query, { limit, wantLyric }).catch(() => null),
+				: searchQq(query, { limit, wantLyric }).catch((error) => {
+						console.error(
+							"[music] qq search failed:",
+							query,
+							error?.message ?? error,
+						);
+						return null;
+					}),
 		]);
 
-		// 两个源都挂了才报错；单独一个挂了就把另一个的结果给出去
-		if (source !== "qq" && !netease && source !== "netease" && !qq) {
-			return fail("搜索失败，稍后再试", 502);
+		// 只问一家时，它挂了就是真挂了；source=all 时两家都挂才算失败
+		const failed =
+			source === "netease"
+				? !netease
+				: source === "qq"
+					? !qq
+					: !netease && !qq;
+		if (failed) {
+			return fail(
+				source === "qq" ? "QQ 音乐搜索失败，稍后再试" : "搜索失败，稍后再试",
+				502,
+			);
 		}
 
 		const tracks =
@@ -452,32 +540,57 @@ async function artistResponse(url, cookie) {
 			const name = query;
 			if (!name) return fail("QQ 曲库需要歌手名 q", 400);
 			if (name.length > MAX_QUERY_CHARS) return fail("歌手名过长", 400);
-			const top = await qqArtistSongs(name, { limit: Math.max(limit * 2, 12) });
-			const playable = await qqProbePlayable(
-				top.map((track) => track.id),
-			).catch(() => null);
-			const kept = (
-				playable ? top.filter((track) => playable.has(track.id)) : top
-			).slice(0, limit);
-			const qqJson = {
-				...(query ? { query } : {}),
-				source: "qq",
-				artist: null,
-				count: kept.length,
-				found: top.length,
-				results: markSameName(kept),
-			};
-			if (source === "qq")
-				return json(qqJson, { cache: "public, max-age=300" });
 
-			// source=all：两个源各取一半，凑够 limit 就停
+			// 两个源并发、各自吞掉自己的异常。原来是串行 await，QQ 那边上游一挂
+			// （线上实测 8s 超时），整个接口就 502，网易云明明拿到了也一起被扔掉，
+			// 聊天页上就只剩一张「音乐搜索失败：HTTP 502」的红卡。
 			const half = Math.max(1, Math.ceil(limit / 2));
-			const netease = await artistNetease({
-				id,
-				query,
-				limit: half,
-				cookie,
-			}).catch(() => null);
+			const [top, netease] = await Promise.all([
+				qqArtistSongs(name, { limit: Math.max(limit * 2, 12) }).catch(
+					(error) => {
+						console.error(
+							"[music] qq artist failed:",
+							name,
+							error?.message ?? error,
+						);
+						return null;
+					},
+				),
+				source === "qq"
+					? Promise.resolve(null)
+					: artistNetease({ id, query, limit: half, cookie }).catch(() => null),
+			]);
+
+			// 探测失败就不过滤（宁多勿漏），和另外几条路同一套取舍
+			const playable = top
+				? await qqProbePlayable(top.map((track) => track.id)).catch(() => null)
+				: null;
+			const kept = (
+				top ? (playable ? top.filter((track) => playable.has(track.id)) : top) : []
+			).slice(0, limit);
+
+			if (source === "qq") {
+				// 只问 QQ 时它挂了就是真的没结果，如实报错让电台换关键词
+				if (!top) return fail("QQ 歌手查询失败，稍后再试", 502);
+				return json(
+					{
+						...(query ? { query } : {}),
+						source: "qq",
+						artist: null,
+						count: kept.length,
+						found: top.length,
+						results: markSameName(kept),
+					},
+					{ cache: "public, max-age=300" },
+				);
+			}
+
+			// source=all：两个源合并，谁挂都不影响另一个
+			if (!netease && !top)
+				return json(
+					{ ...(query ? { query } : {}), artist: null, count: 0, results: [] },
+					{ cache: "public, max-age=180" },
+				);
 			const tracks = mergeSources([...(netease?.tracks ?? []), ...kept], limit);
 			return json(
 				{
@@ -485,7 +598,7 @@ async function artistResponse(url, cookie) {
 					source: "all",
 					artist: netease?.artist ?? null,
 					count: tracks.length,
-					found: (netease?.found ?? 0) + top.length,
+					found: (netease?.found ?? 0) + (top?.length ?? 0),
 					results: markSameName(tracks),
 				},
 				{ cache: "public, max-age=300" },

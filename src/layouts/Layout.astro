@@ -1650,6 +1650,15 @@ function disableAnimation() {
         import("../scripts/bangumi").then((module) => module.initBangumiPage()),
     },
     {
+      // 追番页的「找资源」搜索框：页面在 swup 容器内，岛不会自动重建，按挂载点手动 mount。
+      // 换页时 cleanupAnimeFinder 会把上一页那个实例拆掉。
+      marker: "anime-finder-root",
+      load: () =>
+        import("../scripts/anime-finder").then((module) =>
+          module.mountAnimeFinder(),
+        ),
+    },
+    {
       marker: "article-share",
       load: () =>
         import("../scripts/article-share").then((module) =>

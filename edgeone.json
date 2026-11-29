@@ -59,6 +59,15 @@
   "cloudFunctions": {
     "includeFiles": []
   },
+  "schedules": [
+    {
+      "name": "chat-history-cleanup",
+      "cron": "0 3 * * *",
+      "path": "/api/cron/cleanup",
+      "method": "POST",
+      "timezone": "Asia/Shanghai"
+    }
+  ],
   "agents": {
     "framework": "deepagents"
   },

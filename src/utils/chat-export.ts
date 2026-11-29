@@ -74,6 +74,7 @@ export const CHAT_TOOL_LABELS: Record<string, string> = {
 	radio_tracks: "找歌",
 	radio_play: "生成电台",
 	radio_ambience: "看天气",
+	anime_search: "找番",
 };
 
 /** Windows 文件名不允许的字符（含控制字符：换行、制表符也该被拍平） */

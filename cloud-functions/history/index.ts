@@ -1,4 +1,5 @@
 import { TRUNCATE_MAX_PAGES, TRUNCATE_PAGE, runTruncate } from '../_history-truncate';
+import { deleteConversationCompat } from '../_chat-cleanup.js';
 import { createLogger } from '../_logger';
 
 const logger = createLogger('history');
@@ -62,25 +63,11 @@ export async function onRequest(context: any) {
 
 		try {
 			await agent.store.clearMessages({ conversationId: targetId });
-			let dropped = false;
-			if (typeof agent.store.deleteConversation === 'function') {
-				const del = agent.store.deleteConversation.bind(agent.store) as (arg: unknown) => Promise<unknown>;
-				// 签名在两份文档里对不上：官方文档是单对象 { conversationId }，
-				// 本地 skill 参考是位置参数 deleteConversation(convId)。
-				// 先按单对象（和 clearMessages / getMessages 的写法一致）调，抛错再退位置参数。
-				// 两种都失败也只记日志：消息已经清空了，「历史为空」这个结果已经达成。
-				try {
-					await del({ conversationId: targetId });
-					dropped = true;
-				} catch {
-					try {
-						await del(targetId);
-						dropped = true;
-					} catch (e) {
-						logger.error('deleteConversation failed (object & positional)', (e as Error).message);
-					}
-				}
-			}
+			// 签名在两份文档里对不上（单对象 vs 位置参数），兼容逻辑收敛在
+			// _chat-cleanup.js，定时清理走的是同一份实现，别再各写一套。
+			// delete 失败也只记日志：消息已经清空了，「历史为空」这个结果已经达成。
+			const { dropped, error } = await deleteConversationCompat(agent.store, targetId);
+			if (!dropped) logger.error('deleteConversation failed (object & positional)', error);
 			return new Response(JSON.stringify({ ok: true, deleted: targetId, dropped }), {
 				headers: { 'Content-Type': 'application/json' },
 			});

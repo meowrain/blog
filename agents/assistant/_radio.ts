@@ -93,6 +93,13 @@ async function radioTracks(args: Record<string, unknown>, ctx: unknown): Promise
 			: DEFAULT_LIMIT;
 
 	try {
+		// 模型经常只传 artist、不传 mode（线上实测：{"artist":"洛天依"} 被当成
+		// 关键词搜索，然后报「缺少 query 参数」）。给了歌手名就等于要按歌手找。
+		const artistArg = typeof args.artist === 'string' ? args.artist.trim() : '';
+		if (mode !== 'artist' && artistArg && !query) {
+			return radioTracks({ ...args, mode: 'artist' }, ctx);
+		}
+
 		if (mode === 'artist') {
 			const name = typeof args.artist === 'string' ? args.artist.trim() : query;
 			if (!name) {
@@ -340,6 +347,17 @@ async function radioPlay(args: Record<string, unknown>, ctx: unknown): Promise<T
 	}
 
 	if (!picks.length) {
+		// 本轮一首都没搜到过（不是 id 抄错），这条提示对模型毫无帮助 ——
+		// 它会以为换个 id 就行，然后继续盲目重试直到轮次耗尽。
+		if (!state.heard.size) {
+			return {
+				summary: '还没搜过歌，出不了卡',
+				content: JSON.stringify({
+					error: '这次请求里还没有搜到任何曲目，radio_play 没有东西可放',
+					hint: '先调 radio_tracks（mode:"search" 传 query，或 mode:"artist" 传 artist）搜到歌，再用结果里的 id 出卡。',
+				}),
+			};
+		}
 		return {
 			summary: '没有可播的曲目',
 			content: JSON.stringify({

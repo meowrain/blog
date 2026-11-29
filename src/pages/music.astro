@@ -11,14 +11,15 @@ const playlists = musicConfig.playlists;
 
 // 首帧卡片先用配置里的歌单名占位；真实曲目数 / 时长要等接口返回，
 // MusicPlayer 拿到数据后会推一份新的参数过来（live）。
+const firstSource = playlists[0]?.source === "qq" ? "QQ 音乐" : "网易云音乐";
 const cardParams = {
 	title: playlists[0]?.name || "我喜欢的音乐",
-	subtitle: "来自网易云音乐",
-	badge: "网易云",
+	subtitle: `来自${firstSource}`,
+	badge: playlists[0]?.source === "qq" ? "QQ 音乐" : "网易云",
 };
 ---
 
-<MainGridLayout title="音乐" description="我喜欢的网易云歌单，在这儿直接播放。">
+<MainGridLayout title="音乐" description="我喜欢的歌单（网易云 / QQ 音乐），在这儿直接播放。">
 	<div id="music-page" class="space-y-4">
 		<header class="card-base p-6 md:p-8">
 			<div class="flex items-center justify-between gap-3">
@@ -31,7 +32,7 @@ const cardParams = {
 					<div class="min-w-0">
 						<h1 class="text-2xl font-black text-90">音乐</h1>
 						<p class="mt-1 text-sm leading-relaxed text-50">
-							我喜欢的歌单，直接在这儿播。歌单和歌词来自网易云音乐，仅供个人收听。
+							我喜欢的歌单，直接在这儿播。歌单和歌词来自网易云音乐和 QQ 音乐，仅供个人收听。
 						</p>
 					</div>
 				</div>
@@ -47,7 +48,7 @@ const cardParams = {
 			playlists.length === 0 ? (
 				<section class="card-base p-6 text-sm leading-relaxed text-75 md:p-8">
 					还没配置歌单：在 <code>src/config.ts</code> 的 <code>musicConfig.playlists</code>
-					里填上网易云歌单 ID 就能用了。
+					里填上网易云 / QQ 音乐的歌单 ID 就能用了。
 				</section>
 			) : (
 				<MusicPlayer client:only="svelte" />

@@ -18,14 +18,53 @@ import {
 import type { LyricLine } from "./lrc";
 import { parseLrc } from "./lrc";
 
-export type PlaylistRef = { id: string; name?: string };
-
-/** 曲库：id 的通行域。缺省视为网易云（站内播放器只有它）。 */
+/** 曲库：id 的通行域。缺省视为网易云。 */
 export type MusicSource = "netease" | "qq";
+
+export type PlaylistRef = {
+	id: string;
+	name?: string;
+	/** 缺省 netease。两家的歌单 id 都是纯数字，必须显式带 */
+	source?: MusicSource;
+};
+
+/**
+ * 歌单的身份键：`<source>:<id>`。
+ *
+ * 网易云歌单 id 和 QQ 的 disstid 都是纯数字，只按 id 认会串源
+ * —— localStorage 里存过一次 QQ 的 id，刷新后可能去网易云查同一个数字。
+ */
+export function playlistKey(ref: { id: string; source?: MusicSource }): string {
+	return `${ref.source === "qq" ? "qq" : "netease"}:${ref.id}`;
+}
+
+/** 来源对应的显示名与外链；写死"网易云"的地方都该走这里 */
+export function sourceMeta(source: MusicSource | undefined): {
+	/** 全称，用在「来自…」这类句子里 */
+	label: string;
+	/** 短名，用在标签、「去…看歌单」这类窄位置 */
+	short: string;
+	playlistUrl: (id: string) => string;
+} {
+	return source === "qq"
+		? {
+				label: "QQ 音乐",
+				short: "QQ 音乐",
+				playlistUrl: (id) => `https://y.qq.com/n/ryqq/playlist/${id}`,
+			}
+		: {
+				label: "网易云音乐",
+				short: "网易云",
+				playlistUrl: (id) => `https://music.163.com/#/playlist?id=${id}`,
+			};
+}
 
 export type Track = {
 	id: string;
-	/** 电台里可能混着 QQ 音乐的曲目；歌单永远是网易云，所以可以不填 */
+	/**
+	 * 曲库。缺省 netease；QQ 歌单和电台里混着 QQ 曲目时会填 "qq"。
+	 * 取播放地址、取歌词都靠它决定要不要带 `&source=qq`。
+	 */
 	source?: MusicSource;
 	name: string;
 	artists: string;
@@ -46,6 +85,8 @@ export type PlaylistMeta = {
 export type LoadedPlaylist = {
 	ref: PlaylistRef;
 	meta: PlaylistMeta;
+	/** 曲库：UI 上的文案、外链都按它切 */
+	source: MusicSource;
 	tracks: Track[];
 	trialIds: string[];
 	filtered: number;
@@ -72,6 +113,7 @@ export interface PlayerState {
 	apiBase: string;
 	playlists: PlaylistRef[];
 	library: LoadedPlaylist[];
+	/** 当前歌单的身份键，见 playlistKey() */
 	activeId: string;
 	loading: boolean;
 	loadError: string;
@@ -229,7 +271,10 @@ export function detachAudio(): void {
 }
 
 export function activePlaylist(): LoadedPlaylist | null {
-	return player.library.find((item) => item.ref.id === player.activeId) ?? null;
+	return (
+		player.library.find((item) => playlistKey(item.ref) === player.activeId) ??
+		null
+	);
 }
 
 export function tracks(): Track[] {
@@ -318,8 +363,10 @@ export async function loadLibrary(): Promise<void> {
 
 	const results = await Promise.allSettled(
 		player.playlists.map(async (ref): Promise<LoadedPlaylist> => {
+			const source: MusicSource = ref.source === "qq" ? "qq" : "netease";
+			// 歌单 id 两家同形，来源只能靠显式参数；netease 也带上，省得服务端缺省逻辑以后变化时踩坑
 			const response = await fetch(
-				`${player.apiBase}/playlist/?id=${encodeURIComponent(ref.id)}`,
+				`${player.apiBase}/playlist/?id=${encodeURIComponent(ref.id)}&source=${source}`,
 			);
 			const data = await response.json().catch(() => null);
 			if (!response.ok)
@@ -328,7 +375,9 @@ export async function loadLibrary(): Promise<void> {
 				ref: {
 					id: String(data.playlist.id),
 					name: ref.name || data.playlist.name,
+					source,
 				},
+				source,
 				meta: data.playlist as PlaylistMeta,
 				tracks: (data.tracks ?? []) as Track[],
 				trialIds: (data.trialIds ?? []) as string[],
@@ -342,9 +391,12 @@ export async function loadLibrary(): Promise<void> {
 	player.library = results.flatMap((result) =>
 		result.status === "fulfilled" ? [result.value] : [],
 	);
-	player.failedNames = player.playlists.flatMap((ref, index) =>
-		results[index].status === "rejected" ? [ref.name || ref.id] : [],
-	);
+	player.failedNames = player.playlists.flatMap((ref, index) => {
+		if (results[index].status !== "rejected") return [];
+		// 两家的 id 都是纯数字，加载失败时只报 id 分不清是谁，带上来源
+		const name = ref.name || ref.id;
+		return [ref.source === "qq" ? `${name}（QQ 音乐）` : name];
+	});
 	player.loading = false;
 
 	if (player.library.length === 0) {
@@ -358,10 +410,13 @@ function restoreSession(): void {
 	// 电台开着的时候进 /music/，不该被上次听的那首歌顶掉
 	if (player.queue) return;
 
+	// 存的是 playlistKey()（`netease:` / `qq:` 前缀）。老版本只存裸 id，
+	// 认不出来就当没存过，回落到第一个歌单。
 	const saved = storage()?.getItem(STORAGE.playlist);
 	const target =
-		player.library.find((item) => item.ref.id === saved) ?? player.library[0];
-	player.activeId = target.ref.id;
+		player.library.find((item) => playlistKey(item.ref) === saved) ??
+		player.library[0];
+	player.activeId = playlistKey(target.ref);
 
 	// 恢复上次听的歌，但绝不自作主张播放：浏览器会拦带声音的自动播放，
 	// 而且刚进页面就被塞一耳朵也不是什么好体验。
@@ -568,10 +623,10 @@ export function stopRadio(): void {
 	audio?.removeAttribute("src");
 	player.playing = false;
 	const target =
-		player.library.find((item) => item.ref.id === player.activeId) ??
+		player.library.find((item) => playlistKey(item.ref) === player.activeId) ??
 		player.library[0];
 	if (target) {
-		player.activeId = target.ref.id;
+		player.activeId = playlistKey(target.ref);
 		player.currentIndex = target.tracks.length > 0 ? 0 : -1;
 		if (player.currentIndex >= 0) void prepareTrack(player.currentIndex, false);
 	}
@@ -704,6 +759,7 @@ export function toggleLyrics(): void {
 	player.showLyrics = !player.showLyrics;
 }
 
+/** 参数是 playlistKey()：`<source>:<id>` */
 export function switchPlaylist(id: string): void {
 	// 手动换歌单 = 退出电台
 	if (player.queue) {
@@ -712,7 +768,7 @@ export function switchPlaylist(id: string): void {
 		cancelSpeech();
 	}
 	if (id === player.activeId) return;
-	const target = player.library.find((item) => item.ref.id === id);
+	const target = player.library.find((item) => playlistKey(item.ref) === id);
 	if (!target) return;
 
 	audio?.pause();

@@ -13,11 +13,13 @@ import {
 	loadLibrary,
 	lyrics,
 	player,
+	playlistKey,
 	prepareTrack,
 	progressPercent,
 	progressValue,
 	seekTo,
 	setVolume,
+	sourceMeta,
 	stopRadio,
 	switchPlaylist,
 	toggleLyrics,
@@ -33,6 +35,8 @@ import type { LoadedPlaylist } from "./player.svelte";
 const SKELETON_ROWS = [1, 2, 3, 4, 5, 6];
 
 let active = $derived(activePlaylist());
+/** 当前歌单的曲库：文案、外链、"试听"说明都按它切 */
+let source = $derived(sourceMeta(active?.source));
 let list = $derived(tracks());
 let current = $derived(currentTrack());
 let ids = $derived(trialIds());
@@ -46,7 +50,8 @@ let lines = $derived(lyrics());
  * 分享卡只是把这些数字排成图，云端不负责再请求网易云。
  */
 function publishCard(library: LoadedPlaylist[], activeId: string): void {
-	const first = library.find((item) => item.ref.id === activeId) ?? library[0];
+	const first =
+		library.find((item) => playlistKey(item.ref) === activeId) ?? library[0];
 	if (!first) return;
 	const totalTracks = library.reduce(
 		(sum, item) => sum + item.tracks.length,
@@ -69,10 +74,12 @@ function publishCard(library: LoadedPlaylist[], activeId: string): void {
 	);
 	const hours = totalMs / 3_600_000;
 
+	const firstSource = sourceMeta(first.source);
 	publishOgCardData("playlist", {
 		title: first.ref.name || first.meta.name,
-		subtitle: `${first.meta.creator ? `${first.meta.creator} · ` : ""}来自网易云音乐`,
-		badge: "网易云",
+		subtitle: `${first.meta.creator ? `${first.meta.creator} · ` : ""}来自${firstSource.label}`,
+		// badge 位置窄，用短名
+		badge: firstSource.short,
 		stats: [
 			{ label: "曲目", value: `${totalTracks} 首` },
 			{
@@ -133,12 +140,12 @@ $effect(() => {
 		{#if player.library.length > 1}
 			<section class="card-base p-2">
 				<div class="hide-scrollbar flex gap-2 overflow-x-auto">
-					{#each player.library as item (item.ref.id)}
+					{#each player.library as item (playlistKey(item.ref))}
 						<button
 							type="button"
 							class="music-tab"
-							class:is-active={item.ref.id === player.activeId}
-							onclick={() => switchPlaylist(item.ref.id)}
+							class:is-active={playlistKey(item.ref) === player.activeId}
+							onclick={() => switchPlaylist(playlistKey(item.ref))}
 						>
 							<img
 								src={item.meta.cover}
@@ -147,6 +154,7 @@ $effect(() => {
 								loading="lazy"
 							/>
 							<span class="truncate text-xs font-bold">{item.meta.name}</span>
+							<span class="music-tab-source">{sourceMeta(item.source).short}</span>
 						</button>
 					{/each}
 				</div>
@@ -189,7 +197,7 @@ $effect(() => {
 								{current?.name ?? "选一首开始播放"}
 							</h1>
 							<p class="mt-1 truncate text-sm text-50">
-								{current?.artists ?? "来自网易云歌单"}
+								{current?.artists ?? `${active?.meta.name ?? "歌单"} · 来自${source.label}`}
 								{#if current?.album}
 									<span class="with-divider">{current.album}</span>
 								{/if}
@@ -337,11 +345,11 @@ $effect(() => {
 				{:else}
 					<a
 						class="link ml-auto text-xs font-bold text-[var(--btn-content)]"
-						href={`https://music.163.com/#/playlist?id=${active?.meta.id ?? ""}`}
+						href={source.playlistUrl(active?.meta.id ?? "")}
 						target="_blank"
 						rel="noopener noreferrer"
 					>
-						去网易云看这个歌单
+						去{source.short}看这个歌单
 					</a>
 				{/if}
 			</header>
@@ -406,6 +414,12 @@ $effect(() => {
 						<p>
 							其中 {ids.size} 首是会员曲目，免费账号只能试听 30 秒；给部署环境配好
 							<code>NETEASE_COOKIE</code> 后即可完整播放。
+						</p>
+					{/if}
+					{#if active.source === "qq" && active.filteredApplied && active.filtered > 0}
+						<p>
+							QQ 音乐这边不登录，只能放公开曲库；会员曲和版权受限的整首拿不到，
+							没法像网易云那样试听 30 秒。
 						</p>
 					{/if}
 
@@ -588,6 +602,18 @@ $effect(() => {
 
 	.music-tab.is-active {
 		color: var(--primary);
+		background-color: var(--btn-regular-bg);
+	}
+
+	/* 曲库小标签：多个歌单混在一起时，光看名字分不出是网易云还是 QQ */
+	.music-tab-source {
+		flex-shrink: 0;
+		padding: 0.05rem 0.35rem;
+		border-radius: 999px;
+		font-size: 0.6rem;
+		font-weight: 700;
+		line-height: 1.4;
+		color: var(--btn-content);
 		background-color: var(--btn-regular-bg);
 	}
 

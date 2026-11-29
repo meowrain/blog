@@ -301,10 +301,13 @@ export const chatConfig: ChatConfig = {
 };
 
 export const musicConfig: MusicConfig = {
-  // 歌单 ID 就是网页版歌单地址里 id=xxxx 那串数字；私密歌单和会员歌需要在部署环境里
-  // 配 NETEASE_COOKIE 才能完整播放，见 README 的「音乐页」。
+  // 歌单 ID 取分享链接里的数字：网易云是 id=xxxx，QQ 音乐是 /playlist/<数字>（长 id）。
+  // `source` 缺省是网易云；两家都是纯数字，所以 QQ 的歌单必须显式写上。
+  // 网易云的私密歌单 / 会员歌要在部署环境配 NETEASE_COOKIE 才能完整播放；
+  // QQ 那条路不登录，只支持公开歌单。见 README 的「音乐页」。
   playlists: [
     { id: "158197454", name: "我喜欢的音乐" },
+    { id: "9808976613", name: "爱听的", source: "qq" },
   ],
   // 电台串词的语音。默认交给云函数 /api/tts 合成（Edge 朗读的晓晓），
   // 比浏览器自带合成器稳定得多；云端不可用时自动回落浏览器语音。

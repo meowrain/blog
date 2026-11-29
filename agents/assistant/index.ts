@@ -17,6 +17,11 @@ import {
 import { loadCorpus, siteOrigin, type PostRecord } from '../find/_corpus';
 import { getAgentEnv } from '../_model';
 import { createLogger, createSSEResponse, stripDsml } from '../_shared';
+import {
+	buildChatPersonaPrompt,
+	type ChatPersonaSettings,
+	normalizeChatPersonaSettings,
+} from '../../src/utils/chat-persona-core';
 import { TOOLS, type ChatCtx } from './_tools';
 
 const logger = createLogger('chat');
@@ -68,6 +73,8 @@ interface ChatRequestBody {
 	 * 只在查不到访客位置、连当地时间都没法确定时用来兜底 —— 有位置就用位置的时区。
 	 */
 	timezone?: string;
+	persona?: unknown;
+	customPrompt?: unknown;
 }
 
 /**
@@ -77,7 +84,11 @@ interface ChatRequestBody {
  */
 const visionState: { visionOk?: boolean } = {};
 
-function buildSystemPrompt(origin: string, webEnabled: boolean) {
+function buildSystemPrompt(
+	origin: string,
+	webEnabled: boolean,
+	persona: ChatPersonaSettings,
+) {
 	const lines = [
 		'你是博主 MeowRain 这个技术博客上的 AI 助手，挂在站内的 /chat 聊天页。',
 		'访客问什么就答什么：技术问题、概念解释、看代码、查资料都可以，不要刻意把话题往博客上引。',
@@ -118,7 +129,19 @@ function buildSystemPrompt(origin: string, webEnabled: boolean) {
 		'- 串词是你写的，60–120 字，电台主持人开场的语气。可以用歌名、歌手、radio_tracks 返回的歌词开头，' +
 			'**不要**声称你听过这首歌、不要评价旋律编曲好不好听 —— 你确实没听过。',
 		'- 一次 5–8 首；访客说"就一首"就只给一首。',
+		'- 拿到歌之后**不要停下来**：至少挑一首 radio_play 出卡，再写最终回答。只搜不播等于什么都没做，' +
+			'访客只会看到几张搜索结果卡和一句「这次没有回答」。',
 		'- 出卡不等于播放：访客点了播放键才会出声，不要写成"正在播放"。',
+		'- **工具调用有轮次上限**：搜歌最多来回两三次。够 5–8 首就立刻 radio_play，' +
+			'别再为「也许还能搜到更好的」多打一次搜索 —— 预算用光就没机会出卡了，访客只能看到一堆搜索结果。',
+		'',
+		'找番规则：',
+		'- 访客提到番剧名、问「在哪下载 / 有资源吗 / 出到第几集」时，直接调 anime_search，**不要先用 web_search**。',
+		'- anime_search 的结果会自己变成磁链卡片，**不要把 magnet 链接抄进正文** —— 卡片上带复制按钮。',
+		'- 回答里挑重点说：字幕组、规格（从标题里读分辨率 / 编码 / 字幕语言）、大小、哪几集；标题里没有的不要编。',
+		'- 搜不到就换写法（中文译名 / 日文原名 / 罗马音）再搜一次；字幕组筛空了就去掉 fansub 重搜；' +
+			'两三次都不行就如实说没找到，绝不编造资源或 magnet。',
+		'- 这是公开的 BT 索引，你只负责「找到并摆出来」，不要对版权或用什么软件下载下判断。',
 		'',
 		'规则：',
 		'- 需要调用工具时直接调用，调用之前不要输出任何文字说明；你的文字只出现在最终回答里。',
@@ -134,6 +157,8 @@ function buildSystemPrompt(origin: string, webEnabled: boolean) {
 		'- 用简体中文回答，Markdown 排版，篇幅克制：两句能说清的事别写三段，真正需要展开时再展开。',
 		'',
 		`当前时间：${new Date().toISOString().slice(0, 10)}。站内地址：${origin}。`,
+		'',
+		buildChatPersonaPrompt(persona),
 	);
 
 	return lines.join('\n');
@@ -202,7 +227,14 @@ export async function onRequest(context: any) {
 	const droppedNotice = droppedImages
 		? `${droppedImages} 张图片太大（单张上限 ${Math.round(MAX_DATA_URL_CHARS / 1024 / 1024)}MB），这次没发给模型，只能按文字回答。`
 		: '';
-	const system = buildSystemPrompt(origin, webEnabled);
+	const system = buildSystemPrompt(
+		origin,
+		webEnabled,
+		normalizeChatPersonaSettings({
+			persona: body.persona,
+			customPrompt: body.customPrompt,
+		}),
+	);
 
 	// 历史按预算从最新往回保留，单轮超长的输入也截断。
 	// 图片 URL 不计入字符预算（图按张算，按字符算会低估），只在最后拼装时才带上。

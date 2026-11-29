@@ -112,13 +112,20 @@ export type LicenseConfig = {
 
 export type MusicConfig = {
 	/**
-	 * 音乐页要展示的网易云歌单。id 就是歌单分享链接里 id= 后面那串数字。
-	 * 私密歌单、会员歌需要在部署环境里配 NETEASE_COOKIE，见 README 的「音乐页」。
+	 * 音乐页要展示的歌单。`id` 取分享链接里的那串数字：
+	 * 网易云是 `music.163.com/#/playlist?id=<数字>`，
+	 * QQ 音乐是 `y.qq.com/n/ryqq/playlist/<数字>`（长 id，别用短 dissid）。
+	 * `source` 缺省是网易云；两家的歌单 id 都是纯数字，所以不能靠猜。
+	 *
+	 * 私密歌单 / 会员歌：网易云需要在部署环境里配 NETEASE_COOKIE（见 README 的「音乐页」）；
+	 * QQ 那条路不登录、不读 Cookie，只支持公开歌单。
 	 */
 	playlists: {
 		id: string;
-		/** 可选：覆盖显示名；留空就用网易云返回的歌单名 */
+		/** 可选：覆盖显示名；留空就用上游返回的歌单名 */
 		name?: string;
+		/** 曲库，缺省 netease */
+		source?: "netease" | "qq";
 	}[];
 	/**
 	 * 电台串词的语音。默认走站内云函数 /api/tts（Edge 朗读的神经语音，
