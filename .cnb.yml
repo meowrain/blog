@@ -17,6 +17,12 @@ main:
 #
 # 注意：issue.comment@npc 与 pull_request.comment@npc 需分别配置，
 # 平台按事件独立合并，只配一个则另一个仍走系统默认。
+#
+# 为什么 model 之外还要显式写这四个能力参数：npc:go 的规则是
+# 「一旦指定自定义 model，就不再继承平台为默认模型配置的能力」，
+# 全部回落到内置默认值。其中 supportImage 默认 false —— 不写它，
+# 评论里贴的截图 NPC 就读不懂；其余三项与官方 CodeBuddy 对
+# glm-5.3-flashx 的取值保持一致（见 cnb.cool/npc/CodeBuddy 的 .cnb.yml）。
 $:
   issue.comment@npc:
     - docker:
@@ -26,6 +32,10 @@ $:
           type: npc:go
           options:
             model: glm-5.3-flashx
+            contextWindow: 1m
+            maxTokens: 48k
+            thinkingLevel: medium
+            supportImage: true
 
   pull_request.comment@npc:
     - docker:
@@ -35,3 +45,7 @@ $:
           type: npc:go
           options:
             model: glm-5.3-flashx
+            contextWindow: 1m
+            maxTokens: 48k
+            thinkingLevel: medium
+            supportImage: true

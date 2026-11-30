@@ -67,7 +67,27 @@ import {
 	mayContainCodeFence,
 } from "@utils/code-highlight-runtime.svelte";
 import { buildFollowups, hasCodeBlock } from "@utils/followups";
-import { stopReading } from "@utils/speech-reader.svelte";
+import {
+	SPEECH_INPUT_OPTIONS,
+	type SpeechRecognitionCtor,
+	type SpeechRecognitionErrorEventLike,
+	type SpeechRecognitionEventLike,
+	type SpeechRecognitionLike,
+	VOICE_AUTOSEND_KEY,
+	type VoiceState,
+	canUseSpeechInput,
+	flushTranscript,
+	isSilentSpeechError,
+	mergeTranscript,
+	readAutoSend,
+	readRecognitionResults,
+	rebaseDraft,
+	selectionAtEnd,
+	speechErrorNotice,
+	voiceTransition,
+	writeAutoSend,
+} from "@utils/speech-input-core";
+import { reader, stopReading } from "@utils/speech-reader.svelte";
 import {
 	estimateCost,
 	formatCost,
@@ -81,6 +101,7 @@ import { slide } from "svelte/transition";
 import type { ChatConfig } from "../../types/config";
 import AnimeCard from "../anime/AnimeCard.svelte";
 import { strayAnimeCard, toolAnimeCard } from "../anime/anime-card";
+import { player, togglePlay } from "../music/player.svelte";
 import ChatHistory from "./ChatHistory.svelte";
 import ChatOrb from "./ChatOrb.svelte";
 import ChatPersonaPicker from "./ChatPersonaPicker.svelte";
@@ -892,8 +913,10 @@ function selectConversation(id: string) {
 	}
 	if (!canSelect({ status: statusOf(id), isCurrent: id === currentId })) return;
 	if (id === currentId) return;
-	// 切会话 = 换一个语境：正在念的那条立刻掐掉（cancelSpeech，不是只 pause 当前段）
+	// 切会话 = 换一个语境：正在念的那条立刻掐掉（cancelSpeech，不是只 pause 当前段），
+	// 麦克风也一起收 —— 否则「说完自动发送」会把这一句送进刚切过去的那条会话
 	stopReading();
+	abortVoice();
 	// 换了一条会话，手上那组图就不再是「当前语境」了，先把预览收掉
 	closePreview();
 	// 待发图片不按会话存（输入区只有一份），切走就按现有行为清掉，并说一声
@@ -1809,6 +1832,10 @@ function submit() {
 	if (!currentId || restoring) return;
 	// 上传没完成的图先别发（排队时同理，不然排进去的是一张空图）
 	if (processing) return;
+	// 识别中用户点了发送：**先**收麦克风把已定稿 / 中间那半句落进输入框，再取内容。
+	// 顺序反过来的话，刚说完的那半句会被漏在本地、跟着这条消息一起留在输入框里，
+	// 用户看到的就是「发了半句、剩下半句还赖在框里」。
+	stopVoiceForSubmit();
 	const q = input.trim();
 	const images = attachments
 		.filter((a) => a.status === "done" && a.dataUrl)
@@ -1895,6 +1922,7 @@ function newChat(opts: { rememberPrevious?: boolean } = {}) {
 	const previous = currentId;
 	// 离开这条会话去聊新话题：朗读跟着停，别让上一条的声音跟到新对话里
 	stopReading();
+	abortVoice();
 	// 先把当前会话写回索引，再换 id —— 否则旧消息就成了没人认领的孤儿
 	if (previous && opts.rememberPrevious !== false) rememberCurrent();
 	clearAttachments();
@@ -2034,6 +2062,306 @@ function autoGrow() {
 	if (!inputEl) return;
 	inputEl.style.height = "auto";
 	inputEl.style.height = `${Math.min(inputEl.scrollHeight, MAX_INPUT_H)}px`;
+}
+
+// ── 语音输入（Web Speech API） ────────────────────────────────────────────
+//
+// 只做浏览器原生识别：不新增服务端 ASR、不引依赖。状态机与文本合并的纯逻辑在
+// `utils/speech-input-core.ts`，这里只做三件事：拿识别实例、把结果写进 textarea、
+// 收尾（自动发送 / 提示 / 光标归位）。
+//
+// 几个绕不开的坑，写在这儿免得下次重踩：
+// - **iOS Safari 不认 `continuous`**：一段说完就 `onend`，用户并没有要停。
+//   所以 `onend` 要按状态判断是「续听」还是「收摊」，见 voiceTransition。
+// - **`onresult` 回的是整段累积列表**，不是增量。按条数记账（readRecognitionResults）
+//   才不会把同一句拼上好几遍 —— 那就是「停止后又多出一截」的来源。
+// - **中间结果不能覆盖已输入的文字**：草稿分两层，`voiceBase` 是已定稿，中间结果
+//   只是临时叠在上面显示。
+
+/** 浏览器把构造器挂在 window 上；两个名字都得认（Safari / 老 Chrome 是 webkit 前缀） */
+function recognitionCtor(): SpeechRecognitionCtor | null {
+	const w = window as unknown as {
+		SpeechRecognition?: SpeechRecognitionCtor;
+		webkitSpeechRecognition?: SpeechRecognitionCtor;
+	};
+	return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+/** 特性检测 + 安全上下文都满足才渲染麦克风，否则连按钮都不出现（点了没反应最烦人） */
+const voiceSupported = canUseSpeechInput({
+	supported: !!recognitionCtor(),
+	secureContext: typeof window !== "undefined" && window.isSecureContext,
+});
+
+function readVoiceAutoSend(): boolean {
+	try {
+		return readAutoSend(localStorage.getItem(VOICE_AUTOSEND_KEY));
+	} catch {
+		// 隐私模式下 localStorage 直接抛：当关就行，不影响识别
+		return false;
+	}
+}
+
+let voiceState = $state<VoiceState>("idle");
+let voiceAutoSend = $state(readVoiceAutoSend());
+
+/** 识别实例；不放进 $state —— 它没有要渲染的部分 */
+let recognition: SpeechRecognitionLike | null = null;
+/** 本次识别已经结算过的定稿条数（`results` 是累积列表，见文件头注释） */
+let voiceConsumed = 0;
+/** 已定稿的草稿：中间结果只是叠在它上面显示，不写回这里 */
+let voiceBase = "";
+/** 当前显示中的中间结果（还没定稿的那截） */
+let voiceInterimShown = "";
+/** 「点了停但浏览器一直不给 onend」的兜底定时器 */
+let voiceWatchdog: ReturnType<typeof setTimeout> | undefined;
+
+/** 点了停之后等这么久还没 onend 就自己收摊，别让按钮一直红着 */
+const VOICE_STOP_TIMEOUT_MS = 1500;
+
+/** 已定稿草稿 + 中间结果 = 输入框里该显示的内容 */
+function voiceRender(): string {
+	return mergeTranscript(voiceBase, voiceInterimShown);
+}
+
+/**
+ * 写回输入框并把光标放回末尾（不然接着打字会插到中间去）。
+ *
+ * 光标和 autoGrow 都得等 `bind:value` 把新值刷进 DOM 之后再做：Svelte 的状态更新
+ * 是异步落盘的，同步改 selectionStart 量到的是上一版文本，光标会跳一下。
+ */
+function writeVoiceInput() {
+	input = voiceRender();
+	const el = inputEl;
+	if (!el) return;
+	void tick().then(() => {
+		const [start, end] = selectionAtEnd(el.value.length);
+		el.selectionStart = start;
+		el.selectionEnd = end;
+		autoGrow();
+	});
+}
+
+/**
+ * 结算前先对一次账：这期间用户有没有自己动过输入框？
+ *
+ * 动过就以他改的为准 —— 识别文本只追加，绝不能把人家手写的字冲掉。
+ * 返回 true 表示「用户改过，中间结果已经撤下来了」。
+ */
+function syncVoiceBase(): boolean {
+	const rendered = voiceRender();
+	if (input === rendered) return false;
+	voiceBase = rebaseDraft(input, voiceInterimShown.trim());
+	voiceInterimShown = "";
+	return true;
+}
+
+function clearVoiceWatchdog() {
+	if (voiceWatchdog !== undefined) {
+		clearTimeout(voiceWatchdog);
+		voiceWatchdog = undefined;
+	}
+}
+
+/**
+ * 收尾：把还在显示中的中间结果落成正文，按需自动发送，然后彻底撒手。
+ *
+ * `autosend` 只对「正常说完」为 true：报错和被打断的时候不该替用户把半句话发出去。
+ * 也不该在「用户自己点了发送」时再发一次 —— 那条路径传 false，由调用方接手。
+ */
+/**
+ * 把还在显示中的中间结果落成正文。
+ *
+ * 中间结果只是「这一句会变成什么样子」的预览，收口时不落到草稿里，用户眼睁睁
+ * 看到的那一整句就会凭空消失。先对账再追加：用户手动改过时以他改的为准，
+ * 但语音说的那半句照样补在末尾，一个字都不丢。
+ */
+function commitInterim() {
+	// 用户在识别期间动过输入框：以他写的为准，中间那截就地丢掉 ——
+	// 它很快会以「定稿」的形式再从 onresult 回来，那时按追加处理才不会重复一遍。
+	// 硬拼的话「帮我 + 看看代码」被手动补成「帮我看看代码X」时，
+	// 后半句会被拼两遍。
+	if (syncVoiceBase()) return;
+	const interim = voiceInterimShown;
+	voiceInterimShown = "";
+	if (!interim) return;
+	voiceBase = mergeTranscript(voiceBase, interim);
+	writeVoiceInput();
+}
+
+function settleVoice(autosend: boolean) {
+	commitInterim();
+	killRecognition();
+	clearVoiceWatchdog();
+	// 自动发送只在「说完」这条路上触发，且必须有内容 —— 空着发一次等于白丢一条气泡
+	if (autosend && voiceAutoSend && input.trim()) submit();
+}
+
+function handleVoiceResult(e: SpeechRecognitionEventLike) {
+	const parsed = readRecognitionResults(e.results, voiceConsumed);
+	voiceConsumed = parsed.consumedFinals;
+	// **每一条结果都先对账**，不只是定稿那一下：用户可能在听的过程中自己往输入框
+	// 里敲字，这时如果直接把中间结果写回去，他刚敲的字就被整段覆盖了。
+	const edited = syncVoiceBase();
+	if (parsed.finals.length) {
+		voiceBase = flushTranscript(voiceBase, parsed.finals);
+	}
+	// 中间结果整体替换而不是追加：它本来就是「这一句会变成什么样子」的预览
+	voiceInterimShown = parsed.interim;
+	if (!parsed.finals.length && !parsed.interim && !edited) return;
+	writeVoiceInput();
+}
+
+function handleVoiceEnd() {
+	const t = voiceTransition(voiceState, "end");
+	voiceState = t.next;
+	clearVoiceWatchdog();
+	if (t.restart) {
+		// iOS 停顿：用户没喊停，接着听。重开之前做两件事：
+		// 1) 把还没定稿的那截落进草稿 —— 新会话的 results 从空开始，
+		//    留着的中间结果会在下一次 onresult 里被整个替换掉，那句话就丢了；
+		// 2) 记账清零，不然新会话的定稿全被当成「已结算」跳过。
+		commitInterim();
+		voiceConsumed = 0;
+		try {
+			recognition?.start();
+		} catch {
+			// Safari 偶尔不让同一个实例重开：换一个新的接着听
+			killRecognition();
+			spawnRecognition();
+		}
+		return;
+	}
+	if (t.flush) settleVoice(true);
+}
+
+function handleVoiceError(e: SpeechRecognitionErrorEventLike) {
+	const t = voiceTransition(voiceState, "error");
+	voiceState = t.next;
+	// `no-speech`（没听到声音）/ `aborted`（自己掐的）是正常路径，不打扰用户
+	if (isSilentSpeechError(e.error)) {
+		settleVoice(false);
+		return;
+	}
+	const message =
+		speechErrorNotice(e.error) ??
+		`语音识别出错（${e.error}），可以继续用键盘输入。`;
+	pushNotice("warn", message);
+	settleVoice(false);
+}
+
+/** 起一个新识别会话（首次点麦克风、以及收尾之后的重新开始都走它） */
+function spawnRecognition() {
+	const Ctor = recognitionCtor();
+	if (!Ctor) {
+		voiceState = "idle";
+		pushNotice(
+			"warn",
+			speechErrorNotice("unsupported") ?? "这个浏览器不支持语音输入。",
+		);
+		return;
+	}
+	const rec = new Ctor();
+	rec.lang = SPEECH_INPUT_OPTIONS.lang;
+	rec.continuous = SPEECH_INPUT_OPTIONS.continuous;
+	rec.interimResults = SPEECH_INPUT_OPTIONS.interimResults;
+	rec.onresult = handleVoiceResult;
+	rec.onerror = handleVoiceError;
+	rec.onend = handleVoiceEnd;
+	recognition = rec;
+	voiceConsumed = 0;
+	try {
+		rec.start();
+	} catch (err) {
+		// 重复 start 会抛 InvalidStateError；这里只可能是别的原因，说一声就退
+		recognition = null;
+		voiceState = "idle";
+		pushNotice("warn", `语音输入没起来（${(err as Error).message}）。`);
+	}
+}
+
+function startVoice() {
+	if (!voiceSupported || voiceState !== "idle") return;
+	// 免提对话的前提是别自己听自己：正在朗读就掐朗读，电台在放就暂停（结束不自动恢复）
+	if (reader.status !== "idle") stopReading();
+	if (player.playing) togglePlay();
+	voiceBase = input;
+	voiceInterimShown = "";
+	voiceState = voiceTransition("idle", "start").next;
+	spawnRecognition();
+}
+
+function stopVoice() {
+	if (voiceState === "idle") return;
+	voiceState = voiceTransition(voiceState, "stop").next;
+	try {
+		recognition?.stop();
+	} catch {
+		// 已经停掉了：交给 onend / 兜底定时器收尾
+	}
+	clearVoiceWatchdog();
+	voiceWatchdog = setTimeout(() => {
+		if (voiceState !== "finalizing") return;
+		voiceState = "idle";
+		settleVoice(true);
+	}, VOICE_STOP_TIMEOUT_MS);
+}
+
+/** 麦克风是点按切换，不是按住：一下开始，再一下停 */
+function toggleVoice() {
+	if (voiceState === "idle") startVoice();
+	else stopVoice();
+}
+
+function toggleVoiceAutoSend() {
+	voiceAutoSend = !voiceAutoSend;
+	try {
+		localStorage.setItem(VOICE_AUTOSEND_KEY, writeAutoSend(voiceAutoSend));
+	} catch {
+		/* 存不了就只在这次会话里生效 */
+	}
+}
+
+/**
+ * 掐掉在飞的识别，**不**碰输入框。
+ *
+ * 先把三个回调摘掉再 abort：abort() 会派发一个 `aborted` 错误事件，
+ * 留着回调就等于让已经收过的摊再收一遍（重复提示 / 重复写光标）。
+ */
+function killRecognition() {
+	const rec = recognition;
+	recognition = null;
+	if (!rec) return;
+	rec.onresult = null;
+	rec.onerror = null;
+	rec.onend = null;
+	try {
+		rec.abort();
+	} catch {
+		// 已经停掉了，没什么可收拾的
+	}
+}
+
+/** 用户自己点了发送：先收口，保住已定稿的文本，再由 submit 接着发 */
+function stopVoiceForSubmit() {
+	if (voiceState === "idle") return;
+	killRecognition();
+	clearVoiceWatchdog();
+	voiceState = "idle";
+	settleVoice(false);
+}
+
+/**
+ * 组件卸载 / 换页 / 切会话：麦克风必须撒手，否则 Swup 换页后还在听。
+ *
+ * 中间那截照样落进草稿：`input` 是全局一份，用户回来还能接着看、接着改。
+ */
+function abortVoice() {
+	clearVoiceWatchdog();
+	killRecognition();
+	if (voiceState !== "idle") commitInterim();
+	voiceState = "idle";
+	voiceInterimShown = "";
 }
 
 /** 当前会话标题（索引里没有就是「新对话」） */
@@ -2178,6 +2506,9 @@ $effect(() => {
 $effect(() => {
 	return () => {
 		stopReading();
+		// Swup 换页只是卸载这个岛，浏览器的识别实例不会自己停 —— 不掐掉的话
+		// 人已经离开 /chat 了，麦克风还在收着音
+		abortVoice();
 	};
 });
 
@@ -2309,6 +2640,54 @@ $effect(() => {
 			>
 				<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[1.25rem]" />
 			</button>
+
+			{#if voiceSupported}
+				<!--
+					点按切换，不是按住：一下开始听，再一下停。录音中变红并脉冲（只动
+					transform / opacity，减少动效时整条停掉，见样式里的 @media）。
+					h-9 w-9 就是 36px 的触屏目标，和旁边几个按钮对齐。
+				-->
+				<button
+					type="button"
+					class="chat-mic relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition"
+					class:is-listening={voiceState !== "idle"}
+					aria-pressed={voiceState !== "idle"}
+					aria-label={voiceState === "idle" ? "语音输入" : "停止语音输入"}
+					title={voiceState === "idle"
+						? voiceAutoSend
+							? "说一句（说完自动发送）"
+							: "说一句（说完停在输入框里）"
+						: voiceState === "finalizing"
+							? "正在收尾…"
+							: "在听，再点一下停"}
+					disabled={voiceState === "finalizing"}
+					onclick={toggleVoice}
+				>
+					<Icon icon="material-symbols:mic-rounded" class="text-[1.25rem]" />
+					{#if voiceState === "listening"}
+						<span class="chat-mic-pulse" aria-hidden="true"></span>
+					{/if}
+				</button>
+
+				<!--
+					「说完自动发送」小开关就在麦克风旁，状态存 localStorage。
+					录音中不隐藏 —— 一藏一露整排按钮会跟着跳，反而更容易点错；
+					窄屏只留图标，把宽度让给输入框。
+				-->
+				<button
+					type="button"
+					class="chat-voice-auto flex h-9 shrink-0 items-center gap-1 rounded-full px-2 text-[0.7rem] font-medium transition"
+					class:is-on={voiceAutoSend}
+					aria-pressed={voiceAutoSend}
+					disabled={voiceState === "finalizing"}
+					aria-label={voiceAutoSend ? "关闭说完自动发送" : "开启说完自动发送"}
+					title={voiceAutoSend ? "说完自动发送：开" : "说完自动发送：关"}
+					onclick={toggleVoiceAutoSend}
+				>
+					<Icon icon="material-symbols:bolt-outline-rounded" class="text-[0.95rem]" />
+					<span class="hidden sm:inline">自动发送</span>
+				</button>
+			{/if}
 
 			<!--
 				字号交给 .chat-input 的样式表：iOS 在 font-size < 16px 的输入框获得焦点时会
@@ -3008,6 +3387,133 @@ $effect(() => {
 		box-shadow:
 			inset 0 0 0 1.5px color-mix(in oklch, var(--primary) 55%, transparent),
 			0 22px 50px -34px rgba(0, 0, 0, 0.55);
+	}
+
+	/* ── 语音输入 ──────────────────────────────────────────────────
+	   麦克风：平时和旁边几个圆形按钮同一档灰，录音中变红并呼吸。
+	   红色写死成 tailwind 的 red-500 一档是故意的 —— 录音中的「红」是状态语义，
+	   不跟着主题色相走；亮暗两套只调背景透明度，见下面的 :global(:root.dark)。 */
+	.chat-mic {
+		color: rgba(0, 0, 0, 0.45);
+	}
+
+	.chat-mic:hover {
+		background: rgba(0, 0, 0, 0.06);
+		color: var(--primary);
+	}
+
+	:global(:root.dark) .chat-mic {
+		color: rgba(255, 255, 255, 0.45);
+	}
+
+	:global(:root.dark) .chat-mic:hover {
+		background: rgba(255, 255, 255, 0.1);
+		color: var(--primary);
+	}
+
+	.chat-mic.is-listening,
+	.chat-mic.is-listening:hover {
+		background: rgba(239, 68, 68, 0.14);
+		color: #ef4444;
+		animation: chat-mic-breathe 1.6s ease-in-out infinite;
+	}
+
+	:global(:root.dark) .chat-mic.is-listening,
+	:global(:root.dark) .chat-mic.is-listening:hover {
+		background: rgba(248, 113, 113, 0.18);
+		color: #f87171;
+	}
+
+	/* 收尾中：红还在但不呼吸了，一眼看出「已经点了停，正在等最后一句」 */
+	.chat-mic:disabled {
+		animation: none;
+		opacity: 0.75;
+	}
+
+	/* 触屏上把麦克风与自动发送开关撑到 36px。
+	   这两处必须写 px：Layout 的 <html> 在移动端是 text-[12px]，h-9 折下来只有 27px，
+	   而语音输入是「按下就要点中」的操作，27px 太容易点空。px 不随根字号缩水。 */
+	@media (pointer: coarse) {
+		.chat-mic {
+			width: 36px;
+			height: 36px;
+		}
+
+		.chat-voice-auto {
+			min-width: 36px;
+			height: 36px;
+			justify-content: center;
+			padding-left: 0;
+			padding-right: 0;
+		}
+	}
+
+	/* 录音中的外圈脉冲：只动 transform / opacity，别碰 box-shadow（会整块重绘） */
+	.chat-mic-pulse {
+		position: absolute;
+		inset: 0;
+		border-radius: 999px;
+		border: 1.5px solid currentColor;
+		opacity: 0;
+		animation: chat-mic-pulse 1.6s ease-out infinite;
+		pointer-events: none;
+	}
+
+	@keyframes chat-mic-breathe {
+		0%,
+		100% {
+			transform: scale(1);
+		}
+		50% {
+			transform: scale(1.06);
+		}
+	}
+
+	@keyframes chat-mic-pulse {
+		0% {
+			transform: scale(1);
+			opacity: 0.45;
+		}
+		70%,
+		100% {
+			transform: scale(1.55);
+			opacity: 0;
+		}
+	}
+
+	/* 「说完自动发送」小开关：关着是低调灰，开着借 --primary 弱化色 */
+	.chat-voice-auto {
+		color: rgba(0, 0, 0, 0.4);
+	}
+
+	.chat-voice-auto:hover {
+		background: rgba(0, 0, 0, 0.06);
+		color: rgba(0, 0, 0, 0.62);
+	}
+
+	.chat-voice-auto.is-on,
+	.chat-voice-auto.is-on:hover {
+		background: color-mix(in oklch, var(--primary) 12%, transparent);
+		color: var(--primary);
+	}
+
+	:global(:root.dark) .chat-voice-auto {
+		color: rgba(255, 255, 255, 0.42);
+	}
+
+	:global(:root.dark) .chat-voice-auto:hover {
+		background: rgba(255, 255, 255, 0.1);
+		color: rgba(255, 255, 255, 0.68);
+	}
+
+	:global(:root.dark) .chat-voice-auto.is-on,
+	:global(:root.dark) .chat-voice-auto.is-on:hover {
+		background: color-mix(in oklch, var(--primary) 18%, transparent);
+		color: var(--primary);
+	}
+
+	.chat-voice-auto:disabled {
+		opacity: 0.5;
 	}
 
 	.chat-send {
@@ -3710,6 +4216,8 @@ $effect(() => {
 	}
 
 	@media (prefers-reduced-motion: reduce) {
+		.chat-mic,
+		.chat-mic-pulse,
 		.chat-msg-in,
 		.chat-thinking > span:first-child,
 		.chat-thinking-dots i,
@@ -3729,6 +4237,10 @@ $effect(() => {
 		.chat-tool.is-running .chat-tool-icon::after {
 			animation: none !important;
 			opacity: 0;
+		}
+		/* 录音中那圈脉冲是纯装饰：静态留着只会显示成一个多余的外环 */
+		.chat-mic-pulse {
+			display: none;
 		}
 		.chat-msg-in {
 			opacity: 1;
