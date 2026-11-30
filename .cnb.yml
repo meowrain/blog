@@ -21,8 +21,16 @@ main:
 # 为什么 model 之外还要显式写这四个能力参数：npc:go 的规则是
 # 「一旦指定自定义 model，就不再继承平台为默认模型配置的能力」，
 # 全部回落到内置默认值。其中 supportImage 默认 false —— 不写它，
-# 评论里贴的截图 NPC 就读不懂；其余三项与官方 CodeBuddy 对
-# glm-5.3-flashx 的取值保持一致（见 cnb.cool/npc/CodeBuddy 的 .cnb.yml）。
+# 评论里贴的截图 NPC 就读不懂；其余三项与官方 CodeBuddy 的取值一致
+# （见 cnb.cool/npc/CodeBuddy 的 .cnb.yml）。
+#
+# 为什么是 glm-5.3-flash 而不是官方清单里的 glm-5.4 / glm-5.3 / glm-5.3-flashx：
+# 官方 CodeBuddy 仓库的 .cnb/settings.yml 只是「模型 ID 清单」，不是
+# 「对当前组织可用」的保证。2026-11-30 逐个实测（api_trigger + npc:go）：
+#   glm-5.4 / glm-5.3 / glm-5.3-flashx → 启动即报
+#     `model "xxx" is not available for your organization`
+#   glm-5.3-flash / deepseek-v4.1-flash → 正常跑通
+# 换模型前先这样探一次，别只照着官方清单填，否则 NPC 会静默失败。
 $:
   issue.comment@npc:
     - docker:
@@ -31,7 +39,7 @@ $:
         - name: npc go
           type: npc:go
           options:
-            model: glm-5.3-flashx
+            model: glm-5.3-flash
             contextWindow: 1m
             maxTokens: 48k
             thinkingLevel: medium
@@ -44,7 +52,7 @@ $:
         - name: npc go
           type: npc:go
           options:
-            model: glm-5.3-flashx
+            model: glm-5.3-flash
             contextWindow: 1m
             maxTokens: 48k
             thinkingLevel: medium
