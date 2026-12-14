@@ -116,6 +116,17 @@ Custom remark/rehype plugins for Markdown processing:
 - **@astrojs/sitemap** - Automatic sitemap generation
 - **Expressive Code** - Code highlighting with GitHub dark theme, collapsible sections, line numbers
 
+### AI 助手（两个入口，一套实现）
+
+- `src/pages/chat.astro` → `src/components/chat/ChatPanel.svelte`（`/chat/` 整页）
+- `src/components/widget/FindAgent.svelte`（全站右下角悬浮面板，挂在 `Layout.astro`）
+- **两者是同一个 ChatPanel**：悬浮壳用 `<ChatPanel embedded ...>`，只负责入口按钮 / 浮层尺寸 / 收起。
+  后端统一 `POST /assistant`（`agents/assistant/`）。新增聊天功能只改 ChatPanel 与 `/assistant`，
+  两处自动同步 —— 不要再复制一份精简实现。
+- 文章页的「讲解 / 出题 / 批改」由 `src/utils/article-context.ts` 从 DOM 抽正文递给后端，
+  `read_article` 工具读取；站内工具定义在 `agents/find/_tools.ts` 的 `SITE_TOOLS` / `READ_ARTICLE_TOOL`。
+- `agents/find/`（`POST /find`）保留为独立路由，工具定义与 `/assistant` 共用。
+
 ## Code Quality
 
 - **Biome** - Primary linter and formatter (replaces ESLint/Prettier)
@@ -158,8 +169,11 @@ unlockAt: 2027-01-01T00:00:00
 title: Project Name
 description: One-liner
 url: ""                        # optional
-repo: ""                       # optional
+repo: ""                       # optional, GitHub
+cnb: ""                        # optional, CNB 镜像；卡片/详情页各留一个入口
 icon: material-symbols:rocket-launch-outline-rounded
+logo: ""                       # optional, 方形项目 logo，如 /projects/<slug>/logo.webp
+image: ""                      # optional, 1200x630 封面，卡片顶部与详情页头图
 tags: []
 status: active                 # active | wip | archived
 featured: false

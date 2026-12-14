@@ -313,6 +313,9 @@ GET /api/og/<slug>?type=playlist|bangumi|monitor|year
 
 能力与边界：
 
+- **两个入口共用一套实现**：`/chat/` 页面和全站右下角的悬浮面板是**同一个** `src/components/chat/ChatPanel.svelte`、同一个后端 `POST /assistant`、同一份会话索引。悬浮壳 `src/components/widget/FindAgent.svelte` 只负责入口按钮、浮层尺寸与「收起」，通过 `embedded` prop 把 ChatPanel 切成紧凑形态。**不要再写第二个聊天组件**：以前悬浮面板是一份独立实现，/chat/ 每加一个功能都要抄一遍，两份代码必然分叉。新能力只写一遍，两处自动一致。
+- **文章页自动带正文**：悬浮面板在文章页时，`src/utils/article-context.ts` 从 `.markdown-content` 抽出正文与按标题切好的小节（纯逻辑、有单测），随请求递给 `/assistant`；后端用 `read_article` 工具交给模型，用来「讲解 / 出题 / 批改」。`/chat/` 页面不带这一组字段。
+- **会话与站内工具**：站内工具（`search` / `read_post` / `read_notes` / `list_series` / `read_series` / `read_article`）定义在 `agents/find/_tools.ts` 的 `SITE_TOOLS` / `READ_ARTICLE_TOOL`，`/find` 与 `/assistant` 共用 —— 站内只有一套检索与阅读能力，两个 agent 不各玩一套。
 - **多会话**：会话列表只存在浏览器 `localStorage`（`eo_chat_conversations`，最多 30 条，按更新时间倒序），正文才从 `/history` 拉。**不要**改成服务端列表：`store.listConversations` 是账号级的、没有 userId 维度，取出来等于把这个 EdgeOne 项目下所有访客的会话标题一起列出去。删除走 `POST /history { action: 'delete' }`，服务端真删。
 - **过期清理**：会话正文存在平台 Blob 上，**没有 TTL、周期切换也不清零**，而列表只在 localStorage —— 访客清了站点数据后，服务端那些会话就再没人访问、也没人点得到删除。`edgeone.json` 的 `schedules` 每天 03:00（Asia/Shanghai）触发 `POST /api/cron/cleanup`，把空闲超过 `CHAT_RETENTION_DAYS`（默认 15 天）的会话 `clearMessages` + `deleteConversation` 掉，顺带回收 `/api/chat-image` 超出滑动窗口的限流计数键。判据是 `lastMessageAt`（缺了退 `createdAt`），**时间戳缺失的条目一律跳过**，宁可留僵尸也不误删。单次运行限 5 页 / 20s，删不完的下一天接着来（从最旧开始，不需要持久游标）。纯逻辑在 `cloud-functions/_chat-cleanup.js`，测试在 `tests/chat-cleanup.test.ts`；`POST /api/cron/cleanup { "force": true }` 可手动跳过一小时的频率闸门。
 - **图片输入：浏览器直传 base64，不过图床**。粘贴 / 拖拽 / 文件选择三种入口，收 png / jpeg / webp / gif，单张原图 ≤5MB、单条 ≤3 张；浏览器先压到最长边 1024、JPEG q0.85（GIF 不重编码，否则只剩第一帧），再转成 data URL 塞进 `/assistant` 的请求体 —— 模型收到的本来就是 base64，中间那圈"上传图床 → 服务端再抓回来"纯属多余，而且图床 token 没配时整条路是坏的。**没有上传接口，也没有 `IMAGE_BED_*` 环境变量**。
@@ -415,6 +418,27 @@ CNB 仓库（<https://cnb.cool/meowyyds/blog>）的 `main` 分支推送后会由
 `EDGEONE_API_TOKEN` 不写在仓库里，而是通过 `imports` 从私有密钥仓库 `meowyyds/blog-envs` 的 `envs.yml` 注入。
 
 需要注意：公开域名 `blog-edgeone.meowrain.cn` 绑定的是 GitHub 连线的另一个 EdgeOne 项目（`blog-meowrain`），由 GitHub `main` 推送自动部署；CNB 这条流水线只更新它自己的 upload 项目。
+
+#### 查询 CNB NPC 可用模型
+
+CNB 文档没有公布 NPC 模型白名单；当前最直接的来源是官方 CodeBuddy NPC 仓库：
+
+- [`.cnb/settings.yml`](https://cnb.cool/npc/CodeBuddy/-/blob/main/.cnb/settings.yml)：`npc.roles[].name` 就是可选模型 ID，`defaultRole` 是默认角色；被 `#` 注释的条目未启用。
+- [`.cnb.yml`](https://cnb.cool/npc/CodeBuddy/-/blob/main/.cnb.yml)：通过 `model: ${CNB_NPC_NAME}` 把角色名传给 `npc:go`，可验证角色名确实对应模型 ID。
+
+已登录 CNB CLI 时，也可以只提取模型清单：
+
+```bash
+curl -fsS \
+  -H "Authorization: Bearer $(jq -r '.auths["cnb.cool"].access_token' ~/.cnb/token)" \
+  -H 'Accept: application/json' \
+  'https://api.cnb.cool/npc/CodeBuddy/-/git/contents/.cnb%2Fsettings.yml?ref=main' \
+  | jq -r '.content' \
+  | base64 -d \
+  | grep -E 'defaultRole:|^[[:space:]]*(#[[:space:]]*)?-[[:space:]]*name:'
+```
+
+模型清单随平台更新，以上链接固定读取 `main` 分支。修改本仓库 NPC 模型时，同步调整 [.cnb.yml](.cnb.yml) 中 `issue.comment@npc` 和 `pull_request.comment@npc` 两处 `options.model`。
 
 ### 管理后台
 
