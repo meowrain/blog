@@ -1,6 +1,7 @@
 ---
 import License from "@components/misc/License.astro";
 import Markdown from "@components/misc/Markdown.astro";
+import CnbIcon from "@components/personal/CnbIcon.astro";
 import ProjectCard from "@components/personal/ProjectCard.astro";
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import {
@@ -43,6 +44,7 @@ const related = projects
 	title={project.data.title}
 	description={project.data.description}
 	setOGTypeArticle={true}
+	ogImage={project.data.image ? new URL(project.data.image, Astro.site).href : undefined}
 >
 	<div class="flex flex-col gap-4">
 		<nav class="flex items-center gap-2 px-1 text-sm text-50">
@@ -51,50 +53,74 @@ const related = projects
 			<span class="truncate text-75">{project.data.title}</span>
 		</nav>
 
-		<article class="card-base border border-black/10 px-6 py-6 dark:border-white/10 md:px-9 md:py-8">
-			<div class="flex items-start gap-4">
-				<div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[var(--btn-regular-bg)] text-[var(--primary)]">
-					<Icon name={project.data.icon} class="text-[1.75rem]" />
+		<article class="card-base border border-black/10 dark:border-white/10">
+			{project.data.image && (
+				<div class="relative aspect-[1200/630] w-full overflow-hidden border-b border-black/10 bg-black/5 dark:border-white/10 dark:bg-white/5">
+					<img
+						src={project.data.image}
+						alt={`${project.data.title} 截图`}
+						loading="eager"
+						decoding="async"
+						class="h-full w-full object-cover"
+					/>
 				</div>
-				<div class="min-w-0 flex-1">
-					<h1 class="text-2xl font-bold text-90 md:text-3xl">{project.data.title}</h1>
-					<div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-50">
-						<span class="inline-flex items-center gap-1 rounded-full bg-[var(--btn-regular-bg)] px-2 py-0.5">
-							<Icon name={PROJECT_STATUS_ICONS[project.data.status]} class="text-[0.875rem]" />
-							{PROJECT_STATUS_LABELS[project.data.status]}
-						</span>
-						<span>始于 {formatContentDate(project.data.published)}</span>
-					</div>
-				</div>
-			</div>
-
-			{project.data.description && (
-				<p class="mt-4 text-sm leading-relaxed text-75">{project.data.description}</p>
 			)}
 
-			<div class="mt-4 flex flex-wrap items-center gap-2">
-				{project.data.url && (
-					<a href={project.data.url} target="_blank" rel="noopener noreferrer" class="btn-regular h-9 gap-1.5 px-3 text-sm">
-						<Icon name="material-symbols:open-in-new" class="text-[1rem]" />
-						访问网站
-					</a>
+			<div class="px-6 py-6 md:px-9 md:py-8">
+				<div class="flex items-start gap-4">
+					<div class="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-[var(--btn-regular-bg)] text-[var(--primary)]">
+						{project.data.logo ? (
+							<img src={project.data.logo} alt={`${project.data.title} logo`} loading="eager" decoding="async" class="h-full w-full object-cover" />
+						) : (
+							<Icon name={project.data.icon} class="text-[1.75rem]" />
+						)}
+					</div>
+					<div class="min-w-0 flex-1">
+						<h1 class="text-2xl font-bold text-90 md:text-3xl">{project.data.title}</h1>
+						<div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-50">
+							<span class="inline-flex items-center gap-1 rounded-full bg-[var(--btn-regular-bg)] px-2 py-0.5">
+								<Icon name={PROJECT_STATUS_ICONS[project.data.status]} class="text-[0.875rem]" />
+								{PROJECT_STATUS_LABELS[project.data.status]}
+							</span>
+							<span>始于 {formatContentDate(project.data.published)}</span>
+						</div>
+					</div>
+				</div>
+
+				{project.data.description && (
+					<p class="mt-4 text-sm leading-relaxed text-75">{project.data.description}</p>
 				)}
-				{project.data.repo && (
-					<a href={project.data.repo} target="_blank" rel="noopener noreferrer" class="btn-regular h-9 gap-1.5 px-3 text-sm">
-						<Icon name="fa6-brands:github" class="text-[1rem]" />
-						源码
-					</a>
-				)}
-				{project.data.tags.map((tag) => (
-					<span class="rounded-full bg-[var(--btn-regular-bg)] px-2.5 py-1 text-xs text-50">#{tag}</span>
-				))}
+
+				<div class="mt-4 flex flex-wrap items-center gap-2">
+					{project.data.url && (
+						<a href={project.data.url} target="_blank" rel="noopener noreferrer" class="btn-regular h-9 gap-1.5 px-3 text-sm">
+							<Icon name="material-symbols:open-in-new" class="text-[1rem]" />
+							访问网站
+						</a>
+					)}
+					{project.data.repo && (
+						<a href={project.data.repo} target="_blank" rel="noopener noreferrer" class="btn-regular h-9 gap-1.5 px-3 text-sm">
+							<Icon name="fa6-brands:github" class="text-[1rem]" />
+							GitHub
+						</a>
+					)}
+					{project.data.cnb && (
+						<a href={project.data.cnb} target="_blank" rel="noopener noreferrer" class="btn-regular h-9 gap-1.5 px-3 text-sm">
+							<CnbIcon class="h-4 w-4" />
+							CNB
+						</a>
+					)}
+					{project.data.tags.map((tag) => (
+						<span class="rounded-full bg-[var(--btn-regular-bg)] px-2.5 py-1 text-xs text-50">#{tag}</span>
+					))}
+				</div>
+
+				<div class="my-6 border-t border-dashed border-[var(--line-divider)]" />
+
+				<Markdown class="mb-2">
+					<Content />
+				</Markdown>
 			</div>
-
-			<div class="my-6 border-t border-dashed border-[var(--line-divider)]" />
-
-			<Markdown class="mb-2">
-				<Content />
-			</Markdown>
 		</article>
 
 		{(prev || next) && (
@@ -136,6 +162,9 @@ const related = projects
 							status={item.data.status}
 							url={item.data.url}
 							repo={item.data.repo}
+							cnb={item.data.cnb}
+							logo={item.data.logo}
+							image={item.data.image}
 							href={`/projects/${item.slug}/`}
 						/>
 					))}

@@ -5,6 +5,7 @@ import {
 	type ProjectStatus,
 } from "@utils/personal-core";
 import { Icon } from "astro-icon/components";
+import CnbIcon from "./CnbIcon.astro";
 
 interface Props {
 	title: string;
@@ -14,6 +15,9 @@ interface Props {
 	status: ProjectStatus;
 	url?: string;
 	repo?: string;
+	cnb?: string;
+	logo?: string;
+	image?: string;
 	href?: string;
 }
 
@@ -25,11 +29,14 @@ const {
 	status,
 	url = "",
 	repo = "",
+	cnb = "",
+	logo = "",
+	image = "",
 	href = "",
 } = Astro.props;
 
 // 整张卡片可点：有详情页时跳详情页，否则跳到项目主页，再退到仓库。
-const target = href || url || repo;
+const target = href || url || repo || cnb;
 const statusLabel = PROJECT_STATUS_LABELS[status];
 const statusIcon = PROJECT_STATUS_ICONS[status];
 // 三种状态用不同色调区分。Tailwind 的 `/10` 透明度修饰符对 CSS 变量不生效，
@@ -42,47 +49,74 @@ const statusTone =
 			: "text-50 bg-black/5 dark:bg-white/10";
 ---
 
-<div class="card-base group relative flex h-full flex-col gap-3 border border-black/10 p-5 dark:border-white/10">
-	<div class="flex items-start gap-3">
-		<div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--btn-regular-bg)] text-[var(--primary)]">
-			<Icon name={icon} class="text-[1.35rem]" />
-		</div>
-		<div class="min-w-0 flex-1">
-			<h3 class="truncate font-bold text-90">
+<div class="card-base group relative flex h-full flex-col border border-black/10 dark:border-white/10">
+	{
+		image && (
+			<div class="relative aspect-[1200/630] w-full overflow-hidden border-b border-black/10 bg-black/5 dark:border-white/10 dark:bg-white/5">
+				<img
+					src={image}
+					alt={`${title} 截图`}
+					loading="lazy"
+					decoding="async"
+					class="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]"
+				/>
+			</div>
+		)
+	}
+
+	<div class="flex flex-1 flex-col gap-3 p-5">
+		<div class="flex items-start gap-3">
+			<div class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-[var(--btn-regular-bg)] text-[var(--primary)]">
 				{
-					target ? (
-						<a href={target} class="transition after:absolute after:inset-0 after:content-[''] group-hover:text-[var(--primary)]">
-							{title}
-						</a>
+					logo ? (
+						<img src={logo} alt={`${title} logo`} loading="lazy" decoding="async" class="h-full w-full object-cover" />
 					) : (
-						title
+						<Icon name={icon} class="text-[1.35rem]" />
 					)
 				}
-			</h3>
-			<div class={`mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ${statusTone}`}>
-				<Icon name={statusIcon} class="text-[0.875rem]" />
-				{statusLabel}
+			</div>
+			<div class="min-w-0 flex-1">
+				<h3 class="truncate font-bold text-90">
+					{
+						target ? (
+							<a href={target} class="transition after:absolute after:inset-0 after:content-[''] group-hover:text-[var(--primary)]">
+								{title}
+							</a>
+						) : (
+							title
+						)
+					}
+				</h3>
+				<div class={`mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ${statusTone}`}>
+					<Icon name={statusIcon} class="text-[0.875rem]" />
+					{statusLabel}
+				</div>
 			</div>
 		</div>
-	</div>
 
-	<p class="line-clamp-2 text-sm leading-relaxed text-50">{description}</p>
+		<p class="line-clamp-2 text-sm leading-relaxed text-50">{description}</p>
 
-	<div class="mt-auto flex flex-wrap items-center gap-1.5">
-		{tags.slice(0, 4).map((tag) => (
-			<span class="rounded-full bg-[var(--btn-regular-bg)] px-2 py-0.5 text-xs text-50">#{tag}</span>
-		))}
-		<div class="relative z-10 ml-auto flex items-center gap-1">
-			{repo && (
-				<a href={repo} target="_blank" rel="noopener noreferrer" aria-label={`${title} 仓库`} class="btn-plain h-7 w-7 rounded-md">
-					<Icon name="fa6-brands:github" class="text-[0.875rem]" />
-				</a>
-			)}
-			{url && (
-				<a href={url} target="_blank" rel="noopener noreferrer" aria-label={`${title} 网站`} class="btn-plain h-7 w-7 rounded-md">
-					<Icon name="material-symbols:open-in-new" class="text-[0.875rem]" />
-				</a>
-			)}
+		<div class="mt-auto flex flex-wrap items-center gap-1.5">
+			{tags.slice(0, 4).map((tag) => (
+				<span class="rounded-full bg-[var(--btn-regular-bg)] px-2 py-0.5 text-xs text-50">#{tag}</span>
+			))}
+			<div class="relative z-10 ml-auto flex items-center gap-1">
+				{repo && (
+					<a href={repo} target="_blank" rel="noopener noreferrer" aria-label={`${title} GitHub 仓库`} class="btn-plain h-7 w-7 rounded-md">
+						<Icon name="fa6-brands:github" class="text-[0.875rem]" />
+					</a>
+				)}
+				{cnb && (
+					<a href={cnb} target="_blank" rel="noopener noreferrer" aria-label={`${title} CNB 仓库`} class="btn-plain h-7 w-7 rounded-md">
+						<CnbIcon class="h-[0.9rem] w-[0.9rem]" />
+					</a>
+				)}
+				{url && (
+					<a href={url} target="_blank" rel="noopener noreferrer" aria-label={`${title} 网站`} class="btn-plain h-7 w-7 rounded-md">
+						<Icon name="material-symbols:open-in-new" class="text-[0.875rem]" />
+					</a>
+				)}
+			</div>
 		</div>
 	</div>
 </div>

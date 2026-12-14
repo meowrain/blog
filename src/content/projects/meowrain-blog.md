@@ -3,6 +3,8 @@ title: MeowRain Blog
 description: 你现在看到的这个站：Astro 静态博客，加上搜索、系列、碎碎念和站内 AI。
 url: https://blog.meowrain.cn
 repo: https://github.com/meowrain/blog
+cnb: https://cnb.cool/meowyyds/blog
+image: /projects/meowrain-blog/cover.webp
 icon: material-symbols:globe
 tags: [Astro, TypeScript, Tailwind CSS]
 status: active

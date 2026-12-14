@@ -60,17 +60,23 @@ const notesCollection = defineCollection({
 	}),
 });
 
-/** 项目：卡片里放简介和链接，详情页用 Markdown 正文补充背景。 */
+/** 项目：卡片里放封面、简介和链接，详情页用 Markdown 正文补充背景。 */
 const projectsCollection = defineCollection({
 	schema: z.object({
 		title: z.string(),
 		description: z.string().optional().default(""),
 		url: z.string().optional().default(""),
 		repo: z.string().optional().default(""),
+		// CNB 镜像仓库。和 repo 可以同时填，卡片上各留一个入口。
+		cnb: z.string().optional().default(""),
 		icon: z
 			.string()
 			.optional()
 			.default("material-symbols:rocket-launch-outline-rounded"),
+		// 项目 logo：public 下的路径或完整 URL。填了就在卡片/详情页头部替代 icon。
+		logo: z.string().optional().default(""),
+		// 卡片封面和详情页头图：public 下的路径或完整 URL。留空则卡片只显示图标。
+		image: z.string().optional().default(""),
 		tags: z.array(z.string()).optional().default([]),
 		status: z.enum(["active", "wip", "archived"]).optional().default("active"),
 		featured: z.boolean().optional().default(false),
