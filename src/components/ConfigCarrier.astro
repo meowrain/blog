@@ -6,6 +6,7 @@ import { siteConfig } from "../config";
 <div
   id="config-carrier"
   data-hue={siteConfig.themeColor.hue}
+  data-card-opacity={siteConfig.frostedGlass?.opacity ?? 0.5}
   data-bg-sources={JSON.stringify(siteConfig.background.random?.sources ?? [])}
   data-bg-timeout={siteConfig.background.random?.timeout ?? 6000}
   data-bg-max-attempts={siteConfig.background.random?.maxAttempts ?? 3}

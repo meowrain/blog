@@ -8,6 +8,8 @@ import {
 import {
 	FALLING_EFFECT_OPTIONS,
 	getBgBlur,
+	getCardOpacity,
+	getDefaultCardOpacity,
 	getDefaultHue,
 	getDevMode,
 	getDevServer,
@@ -23,6 +25,7 @@ import {
 	getStoredTheme,
 	setBgBlur,
 	setBgHueRotate,
+	setCardOpacity,
 	setDevMode,
 	setDevServer,
 	setFallingEffect,
@@ -52,6 +55,7 @@ let readingFontSize = getReadingFontSize();
 let readingLineHeight = getReadingLineHeight();
 let readingContentWidth = getReadingContentWidth();
 let readingLayout: ReadingLayout = getReadingLayout();
+let cardOpacity = getCardOpacity();
 let rootFontSize = 16;
 let animationId: number;
 let lastUpdate = 0;
@@ -69,6 +73,25 @@ $: if ((hue || hue === 0) && !isRainbowMode) {
 
 $: {
 	setBgBlur(bgBlur);
+}
+
+// 只应用不落盘：拖滑杆时 on:input 负责保存，重置按钮清掉 localStorage 后不会被这条覆盖
+$: {
+	setCardOpacity(cardOpacity, false);
+}
+
+const defaultCardOpacity = getDefaultCardOpacity();
+
+function resetCardOpacity() {
+	cardOpacity = defaultCardOpacity;
+	// 清除手动值，让下次直接走配置里的默认透明度
+	localStorage.removeItem("card-opacity");
+	setCardOpacity(cardOpacity, false);
+}
+
+function onCardOpacityChange(event: Event) {
+	const value = (event.currentTarget as HTMLInputElement).valueAsNumber;
+	if (Number.isFinite(value)) setCardOpacity(value);
 }
 
 function switchTheme(newTheme: string) {
@@ -325,6 +348,33 @@ onMount(() => {
                class="slider" step="1" style="width: 100%">
     </div>
     {/if}
+
+    <div class="flex flex-row gap-2 mb-3 mt-3 items-center justify-between">
+        <div class="flex gap-2 font-bold text-lg text-neutral-900 dark:text-neutral-100 transition relative ml-3
+            before:w-1 before:h-4 before:rounded-md before:bg-[var(--primary)]
+            before:absolute before:-left-3 before:top-[0.33rem]"
+        >
+            卡片透明度
+            <button aria-label="Reset Card Opacity" class="btn-regular w-7 h-7 rounded-md  active:scale-90"
+                    class:opacity-0={Math.abs(cardOpacity - defaultCardOpacity) < 0.005}
+                    class:pointer-events-none={Math.abs(cardOpacity - defaultCardOpacity) < 0.005}
+                    on:click={resetCardOpacity}>
+                <div class="text-[var(--btn-content)]">
+                    <Icon icon="fa6-solid:arrow-rotate-left" class="text-[0.875rem]"></Icon>
+                </div>
+            </button>
+        </div>
+        <div class="flex gap-1">
+            <div class="transition bg-[var(--btn-regular-bg)] w-12 h-7 rounded-md flex justify-center
+            font-bold text-sm items-center text-[var(--btn-content)]">
+                {Math.round(cardOpacity * 100)}%
+            </div>
+        </div>
+    </div>
+    <div class="w-full h-6 px-1 bg-[var(--btn-regular-bg)] rounded select-none mb-3">
+        <input aria-label="卡片透明度" type="range" min="0.1" max="0.95" bind:value={cardOpacity}
+               on:input={onCardOpacityChange} class="slider" step="0.01" style="width: 100%">
+    </div>
 
     <div class="flex flex-row gap-2 mb-3 mt-3 items-center justify-between">
         <div class="flex gap-2 font-bold text-lg text-neutral-900 dark:text-neutral-100 transition relative ml-3

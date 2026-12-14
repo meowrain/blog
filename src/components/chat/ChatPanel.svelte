@@ -32,6 +32,7 @@ import {
 	toExportTurns,
 } from "@utils/chat-export";
 import { stepPreviewIndex } from "@utils/chat-image-preview";
+import { readArticleContext } from "@utils/article-context";
 import {
 	COMPRESS_LADDER,
 	type CompressStep,
@@ -146,11 +147,27 @@ import { strayRadioCard, toolRadioCard } from "./radio-card";
  *   传 props 也让它能脱离站点单独渲染。
  * - `ogImageBase`：分享图所在域名（云函数部署的 Pages 域名）。同样由 chat.astro
  *   构建期传进来，和 Layout/DataShareCard 传 data-attribute 的既有做法一致。
+ * - `embedded`：全站悬浮面板形态。同一份组件、同一份后端（/assistant）、同一份会话索引，
+ *   只是换成「右下角浮层 + 紧凑头部」，不再做整屏应用页。**不要再写第二个聊天组件** ——
+ *   这一层就是为「两处功能永远一致」而加的开关。
  */
 let {
 	usage: usageCfg,
 	ogImageBase = "",
-}: { usage?: ChatConfig["usage"]; ogImageBase?: string } = $props();
+	embedded = false,
+	onclose,
+}: {
+	usage?: ChatConfig["usage"];
+	ogImageBase?: string;
+	embedded?: boolean;
+	/** 悬浮形态下点「收起」的回调（挂载它的外壳负责真正收起面板） */
+	onclose?: () => void;
+} = $props();
+
+/**
+ * 悬浮面板的「收起」：优先走 `onclose`；没传就派发一个 DOM 事件，
+ * 这样任何外壳都能用 `window.addEventListener("chat-panel-close", ...)` 接住。
+ */
 
 /** 会话累计 / 单轮两档；见 src/types/config.ts 的 ChatConfig */
 let usageScope = $derived(usageCfg?.scope ?? "session");
@@ -207,8 +224,24 @@ const TOOL_ICONS: Record<string, string> = {
 	anime_search: "material-symbols:travel-explore-rounded",
 };
 
-/** 空态的建议：图标 + 一句话，点一下直接发 */
-const SUGGESTIONS = [
+/**
+ * 当前页面是不是一篇文章（全站悬浮面板才有意义；/chat/ 页面永远是 null）。
+ *
+ * 只在**打开面板 / 换页**时重算，不在渲染里读 DOM：抽取要遍历整篇正文，
+ * 每帧跑一次会把浮层拖卡。`readArticleContext()` 不在文章页时返回 null。
+ */
+let pageArticle = $state<{ slug: string; title: string } | null>(null);
+
+/** 重新读一次当前页文章（打开面板 / Swup 换页后调） */
+function refreshPageArticle() {
+	pageArticle = embedded ? readArticleContext() : null;
+}
+
+/**
+ * 空的输入框建议。文章页换成「讲解 / 出题 / 批改」那一组 —— 悬浮面板在文章页时
+ * 这三个动作才是访客最可能想要的（和改造前的胶囊助手一致）。
+ */
+const SUGGESTIONS_DEFAULT = [
 	{
 		icon: "material-symbols:newspaper-outline-rounded",
 		text: "最近有什么值得关注的 AI 新闻？",
@@ -230,6 +263,59 @@ const SUGGESTIONS = [
 		text: "帮我找找《葬送的芙莉莲》的资源",
 	},
 ];
+
+/** 文章页的开场白：讲解 / 出题 / 批改直接摆在用户面前 */
+const SUGGESTIONS_ARTICLE = [
+	{
+		icon: "material-symbols:school-outline-rounded",
+		text: "讲解这篇",
+	},
+	{
+		icon: "material-symbols:quiz-outline-rounded",
+		text: "出题考考我",
+	},
+	{
+		icon: "material-symbols:lightbulb-outline-rounded",
+		text: "这篇文章讲了什么？",
+	},
+];
+
+let suggestions = $derived(
+	embedded && pageArticle?.title ? SUGGESTIONS_ARTICLE : SUGGESTIONS_DEFAULT,
+);
+
+/**
+ * 悬浮面板的「收起」：优先走 `onclose`；没传就派发一个 DOM 事件，
+ * 这样任何外壳都能用 `window.addEventListener("chat-panel-close", ...)` 接住。
+ */
+function dispatchEmbeddedClose() {
+	if (onclose) onclose();
+	else if (typeof window !== "undefined") {
+		window.dispatchEvent(new CustomEvent("chat-panel-close"));
+	}
+}
+
+/**
+ * 悬浮形态下，Esc 收起整个面板（捕获阶段）。
+ *
+ * 顺序：人格面板 → 会话抽屉 → 整个浮层。放在捕获阶段是为了先于抽屉自己的
+ * （window 冒泡）监听判定：抽屉开着时只收抽屉并 `preventDefault()`，
+ * 抽屉那边看到 `defaultPrevented` 就不再重复处理，浮层也不会被顺手关掉。
+ */
+function onEmbeddedKeydownCapture(e: KeyboardEvent) {
+	if (e.key !== "Escape" || e.defaultPrevented) return;
+	if (personaOpen) {
+		personaOpen = false;
+		e.preventDefault();
+		return;
+	}
+	if (historyOpen) {
+		historyOpen = false;
+		e.preventDefault();
+		return;
+	}
+	dispatchEmbeddedClose();
+}
 
 function readPersonaSettings(): ChatPersonaSettings {
 	try {
@@ -382,21 +468,27 @@ let currentId = $state("");
  * 会话列表：桌面端是常驻侧栏，窄屏是抽屉。
  * 组件是 client:only 的，初始化时就能问 matchMedia —— 不要先写 true 再在 $effect 里改，
  * 那样手机端会先闪一下抽屉再收回去。
+ *
+ * 悬浮面板（embedded）里没有「常驻侧栏」：浮层本来就只有 24rem 宽，再拆一列就放不下
+ * 消息了。列表一律走覆盖式抽屉，所以这里从 false 起步。
  */
 const XLP_QUERY = "(min-width: 1280px)";
 let historyOpen = $state(
-	typeof window !== "undefined" && window.matchMedia(XLP_QUERY).matches,
+	!embedded && typeof window !== "undefined" && window.matchMedia(XLP_QUERY).matches,
 );
 /**
  * 桌面端（xl 以上）。移动端那份抽屉在 DOM 里一直存在、只是被 `xl:hidden` 藏掉，
  * 它照样会收到 open 并去锁 body —— 桌面端 page 就滚不动了。所以宽度这层要单独判一次：
  * 宽屏时把移动端抽屉的 open 直接压成 false。
+ *
+ * 悬浮面板不适用：它没有 xl 常驻列，抽屉在浮层里任何宽度都该能开。
  */
 let wide = $state(
-	typeof window !== "undefined" && window.matchMedia(XLP_QUERY).matches,
+	!embedded && typeof window !== "undefined" && window.matchMedia(XLP_QUERY).matches,
 );
 
 $effect(() => {
+	if (embedded) return; // 悬浮面板没有常驻侧栏，宽度不影响列表形态
 	const mq = window.matchMedia(XLP_QUERY);
 	function onChange(e: MediaQueryListEvent) {
 		wide = e.matches;
@@ -931,8 +1023,9 @@ function selectConversation(id: string) {
 	// 已经有内容（后台跑着 / 刚才看过）就不覆盖，只有空壳才去拉历史
 	if (!sessionStore.get(id).msgs.length) void restore(id);
 	void scrollToBottom(true);
-	// 窄屏上抽屉收起来，把位置让给正文；桌面端侧栏常驻，不动它
-	if (!window.matchMedia("(min-width: 1280px)").matches) historyOpen = false;
+	// 窄屏上抽屉收起来，把位置让给正文；桌面端侧栏常驻，不动它。
+	// 悬浮面板没有常驻列（任何宽度都是抽屉），选完会话一律收起抽屉。
+	if (embedded || !window.matchMedia("(min-width: 1280px)").matches) historyOpen = false;
 }
 
 function renameCurrent(id: string, title: string) {
@@ -1390,6 +1483,9 @@ async function post(
 	const isCurrent = () => sessionId === currentId;
 
 	try {
+		// 悬浮面板在文章页时把正文一起递上去：read_article 工具只有这一条路能拿到正文。
+		// 每次都重新抽（用户可能刚滚到别的文章 / Swup 刚换页），不在渲染期读 DOM。
+		const article = embedded ? readArticleContext() : null;
 		const resp = await fetch("/assistant", {
 			method: "POST",
 			headers: {
@@ -1408,6 +1504,15 @@ async function post(
 					typeof Intl !== "undefined"
 						? Intl.DateTimeFormat().resolvedOptions().timeZone
 						: undefined,
+				// /chat/ 页面不带这一组字段（article 为 null，整个展开就是空的）
+				...(article
+					? {
+							slug: article.slug,
+							title: article.title || pageArticle?.title || "",
+							article: article.text,
+							sections: article.sections,
+						}
+					: {}),
 			}),
 			signal: controller.signal,
 		});
@@ -2531,6 +2636,26 @@ $effect(() => {
 });
 
 /**
+ * 悬浮面板跟着页面走：挂载时读一次，Swup 换页后再读一次。
+ *
+ * 只在 embedded 下需要 —— /chat/ 页面本身不是文章页，`pageArticle` 永远是 null。
+ * 真正发给后端的是 `post()` 里现抽的那份，这里只负责空态提示文案（「这一页是《…》」）。
+ */
+$effect(() => {
+	if (!embedded) return;
+	refreshPageArticle();
+	const swup = (
+		window as unknown as {
+			swup?: { hooks?: { on: (event: string, cb: () => void) => void } };
+		}
+	).swup;
+	if (!swup?.hooks) return;
+	swup.hooks.on("page:view", refreshPageArticle);
+	// Swup 的 hooks 没有 off 语义（它是全局单例），这里不复用闭包状态就够安全：
+	// 回调只写一个组件级 $state，组件卸载后写入也是无害的
+});
+
+/**
  * 软键盘补偿。
  *
  * 两条路子各管一半：
@@ -2583,6 +2708,8 @@ $effect(() => {
 	};
 });
 </script>
+
+<svelte:window onkeydowncapture={embedded ? onEmbeddedKeydownCapture : undefined} />
 
 <!-- 输入区复用在两处：空态居中一份，有对话之后沉到底部一份 -->
 {#snippet composer()}
@@ -2752,22 +2879,28 @@ $effect(() => {
 	</div>
 {/snippet}
 
-<div bind:this={shellEl} class="chat-shell relative flex h-[calc(100dvh-13rem)] overflow-hidden rounded-[1.5rem]">
-	<ChatHistory
-		inline
-		open={historyOpen}
-		{conversations}
-		{currentId}
-		{statusOf}
-		{unreadOf}
-		select={selectConversation}
-		rename={renameCurrent}
-		clear={clearForList}
-		remove={removeCurrent}
-		exportMarkdown={(id) => void exportMarkdown(id)}
-		shareCard={(id) => void shareCard(id)}
-		close={() => (historyOpen = false)}
-	/>
+<div
+	bind:this={shellEl}
+	class="chat-shell relative flex h-[calc(100dvh-13rem)] overflow-hidden rounded-[1.5rem]"
+	class:is-embedded={embedded}
+>
+	{#if !embedded}
+		<ChatHistory
+			inline
+			open={historyOpen}
+			{conversations}
+			{currentId}
+			{statusOf}
+			{unreadOf}
+			select={selectConversation}
+			rename={renameCurrent}
+			clear={clearForList}
+			remove={removeCurrent}
+			exportMarkdown={(id) => void exportMarkdown(id)}
+			shareCard={(id) => void shareCard(id)}
+			close={() => (historyOpen = false)}
+		/>
+	{/if}
 
 	<div class="relative flex min-w-0 flex-1 flex-col">
 		<!--
@@ -2786,7 +2919,7 @@ $effect(() => {
 				<Icon icon="material-symbols:left-panel-open-outline-rounded" class="text-[1.15rem]" />
 			</button>
 			<!-- 桌面端把侧栏收起来之后，这里得留一个重新打开的入口 -->
-			{#if !historyOpen}
+			{#if !embedded && !historyOpen}
 				<button
 					class="hidden h-8 w-8 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-black/75 dark:text-white/45 dark:hover:bg-white/10 dark:hover:text-white/85 xl:flex"
 					aria-label="展开会话列表"
@@ -2801,7 +2934,13 @@ $effect(() => {
 			<div class="min-w-0 flex-1">
 				<h2 class="truncate text-[0.9rem] font-medium text-90">{currentTitle}</h2>
 				<p class="truncate text-[0.68rem] text-black/40 dark:text-white/40">
-					联网搜 · 翻站内文章 · 看图回答
+					{#if embedded && pageArticle?.title}
+						当前文章：{pageArticle.title}
+					{:else if embedded}
+						描述你想看的，它在站内自己搜 · 也能联网
+					{:else}
+						联网搜 · 翻站内文章 · 看图回答
+					{/if}
 				</p>
 			</div>
 
@@ -2832,11 +2971,23 @@ $effect(() => {
 			<button
 				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2.5 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
 				title="开始一段新对话（当前这条会继续在后台跑）"
-				onclick={newChat}
+				onclick={() => newChat()}
 			>
 				<Icon icon="material-symbols:add-rounded" class="text-[1.05rem]" />
 				新对话
 			</button>
+
+			{#if embedded}
+				<button
+					class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
+					title="收起助手面板"
+					aria-label="收起助手面板"
+					onclick={() => dispatchEmbeddedClose()}
+				>
+					<Icon icon="material-symbols:keyboard-arrow-down-rounded" class="text-[1.1rem]" />
+					收起
+				</button>
+			{/if}
 		</header>
 
 		<div
@@ -2895,18 +3046,24 @@ $effect(() => {
 
 					{#if !msgs.length}
 						<!-- 空态：一进来先看到助手本身，然后是输入框 -->
-						<div class="chat-empty chat-msg-in mx-auto my-auto flex w-full max-w-[38rem] flex-col items-center pb-2 pt-6 text-center sm:pt-12">
-							<ChatOrb size="lg" />
+						<div class="chat-empty chat-msg-in mx-auto my-auto flex w-full max-w-[38rem] flex-col items-center pb-2 pt-6 text-center {embedded ? 'sm:pt-8' : 'sm:pt-12'}">
+							<ChatOrb size={embedded ? "md" : "lg"} />
 							<h1 class="mt-6 text-[1.65rem] font-medium tracking-tight text-90 sm:text-[1.9rem]">
 								{#if restoring}
 									正在恢复上次的对话…
+								{:else if embedded && pageArticle?.title}
+									这一页是《{pageArticle.title}》
 								{:else}
 									今天想聊点什么？
 								{/if}
 							</h1>
 							<p class="mt-2 max-w-[26rem] text-[0.82rem] leading-relaxed text-black/45 dark:text-white/45">
-								技术问题、概念解释、写段代码都行。涉及事实和时效的问题我会先查再答，
-								也可以直接贴张图让我看图说话。
+								{#if embedded && pageArticle?.title}
+									想让我讲解、出题，还是批改你的答案？也可以问技术问题，或者让我在站内找别的文章。
+								{:else}
+									技术问题、概念解释、写段代码都行。涉及事实和时效的问题我会先查再答，
+									也可以直接贴张图让我看图说话。
+								{/if}
 							</p>
 
 							<div class="mt-6 w-full">
@@ -2914,7 +3071,7 @@ $effect(() => {
 							</div>
 
 							<div class="mt-5 flex w-full flex-col items-start">
-								{#each SUGGESTIONS as s}
+								{#each suggestions as s}
 									<button
 										class="chat-suggestion flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-[0.82rem] text-black/60 transition hover:bg-black/[0.04] hover:text-90 dark:text-white/60 dark:hover:bg-white/[0.06]"
 										onclick={() => {
@@ -3286,10 +3443,11 @@ $effect(() => {
 
 	<!-- 窄屏抽屉：和常驻侧栏同一份组件，只是换成覆盖式布局。
 	     open 用 wide 收一次口：这个节点在桌面端只是被 CSS 藏起来，逻辑上仍是「打开」，
-	     不拦一下它会去锁 body，桌面端整页就滚不动了。 -->
+	     不拦一下它会去锁 body，桌面端整页就滚不动了。
+	     悬浮面板没有 xl 常驻列，抽屉在浮层里任何宽度都该能开 —— 所以 !embedded 才收这一口。 -->
 	<div class="xl:hidden">
 		<ChatHistory
-			open={historyOpen && !wide}
+			open={historyOpen && (embedded || !wide)}
 			{conversations}
 			{currentId}
 			{statusOf}
@@ -3362,6 +3520,38 @@ $effect(() => {
 		box-shadow:
 			inset 0 0 0 1px rgba(255, 255, 255, 0.07),
 			0 40px 90px -60px rgba(0, 0, 0, 0.9);
+	}
+
+	/* ── 悬浮面板形态（embedded）─────────────────────────────────────
+	   同一份组件顶到右下角的浮层里：高度交给外壳（h-full），这里只管
+	   贴边、收圆角和滚到底按钮的位置。页面级高度规则
+	   `body:has(#chat-page) .chat-shell` 不会命中，互不干扰。 */
+	.chat-shell.is-embedded {
+		height: 100%;
+		border-radius: 0;
+		box-shadow: none;
+	}
+
+	/* 浮层自己已经有阴影 + 圆角，内层别再叠一层描边 */
+	:global(:root.dark) .chat-shell.is-embedded {
+		box-shadow: none;
+	}
+
+	/* 滚到底的按钮：浮层底部有输入区，比整屏应用页再抬高一点 */
+	.chat-shell.is-embedded .chat-jump {
+		bottom: 0.5rem;
+	}
+
+	/* 悬浮面板的顶栏窄一半：人格按钮只留图标，给标题和「收起」让位 */
+	@media (max-width: 767px) {
+		.chat-shell.is-embedded :global(.chat-persona-trigger) {
+			max-width: 2rem;
+			padding-inline: 0;
+			justify-content: center;
+		}
+		.chat-shell.is-embedded :global(.chat-persona-trigger span) {
+			display: none;
+		}
 	}
 
 	/* ── 输入区 ─────────────────────────────────────────────────── */

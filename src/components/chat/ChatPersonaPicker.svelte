@@ -49,11 +49,12 @@ function onKeydown(event: KeyboardEvent) {
 
 <svelte:window onkeydowncapture={onKeydown} />
 
+<!-- 悬浮面板（FindAgent）里会把这段文字收起来，只留图标 —— 它按 .chat-persona-trigger 找 -->
 <div class="relative shrink-0">
 	<button
 		bind:this={triggerEl}
 		type="button"
-		class="flex h-8 max-w-[8.5rem] items-center gap-1.5 rounded-full bg-black/[0.05] px-2.5 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14] sm:px-3"
+		class="chat-persona-trigger flex h-8 max-w-[8.5rem] items-center gap-1.5 rounded-full bg-black/[0.05] px-2.5 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14] sm:px-3"
 		title="切换助手人格或设置自定义提示词"
 		aria-label={`助手人格：${selected.label}`}
 		aria-expanded={open}

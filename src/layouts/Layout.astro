@@ -250,6 +250,7 @@ const bannerOffset =
         BANNER_HEIGHT_EXTEND,
         PAGE_WIDTH,
         configHue,
+        glassEnabled,
         forceDarkMode: siteConfig.themeColor.forceDarkMode,
       }}
     >
@@ -298,6 +299,13 @@ const bannerOffset =
       const readingLayout = localStorage.getItem("reading-layout");
       if (readingLayout === "wide" || readingLayout === "focus") {
         document.documentElement.setAttribute("data-reading-layout", readingLayout);
+      }
+
+      // 访客手动调过的卡片透明度：覆盖构建时注入的默认值，避免刷新后先闪一下默认值
+      const cardOpacity = Number.parseFloat(localStorage.getItem("card-opacity") || "");
+      if (glassEnabled && Number.isFinite(cardOpacity)) {
+        document.documentElement.style.setProperty("--glass-card-opacity", String(cardOpacity));
+        document.documentElement.style.setProperty("--glass-card-opacity-dark", String(cardOpacity));
       }
 
       // calculate the --banner-height-extend, which needs to be a multiple of 4 to avoid blurry text

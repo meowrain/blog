@@ -22,6 +22,39 @@ export function getHue(): number {
 	return stored ? Number.parseInt(stored) : getDefaultHue();
 }
 
+/** 未设置时的默认卡片透明度；构建时由 Layout 写进 data 属性，读不到就回落到 0.5。 */
+export function getDefaultCardOpacity(): number {
+	const configCarrier = document.getElementById("config-carrier");
+	const value = Number.parseFloat(configCarrier?.dataset.cardOpacity || "0.5");
+	return Number.isFinite(value) ? value : 0.5;
+}
+
+export function getCardOpacity(): number {
+	const stored = localStorage.getItem("card-opacity");
+	if (stored === null) return getDefaultCardOpacity();
+	const value = Number.parseFloat(stored);
+	return Number.isFinite(value) ? value : getDefaultCardOpacity();
+}
+
+/**
+ * 卡片透明度只覆写 --glass-card-opacity / --glass-card-opacity-dark 两个变量，
+ * 卡片背景和磨砂浮层的颜色都引用它们，所以一处改动处处生效。
+ * 设置面板的滑杆在亮暗模式下共用同一个值，避免来回切主题还要调两遍。
+ */
+export function setCardOpacity(opacity: number, save = true): void {
+	if (save) {
+		localStorage.setItem("card-opacity", String(opacity));
+	}
+	document.documentElement.style.setProperty(
+		"--glass-card-opacity",
+		String(opacity),
+	);
+	document.documentElement.style.setProperty(
+		"--glass-card-opacity-dark",
+		String(opacity),
+	);
+}
+
 export function setHue(hue: number, save = true): void {
 	if (save) {
 		localStorage.setItem("hue", String(hue));

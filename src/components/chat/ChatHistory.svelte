@@ -397,7 +397,7 @@ $effect(() => {
 });
 </script>
 
-<svelte:window on:keydown={open || inline ? onKeydown : undefined} />
+<svelte:window onkeydown={open || inline ? onKeydown : undefined} />
 
 {#snippet body()}
 	<div class="flex h-11 shrink-0 items-center gap-2 px-3">
