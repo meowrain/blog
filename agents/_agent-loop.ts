@@ -272,6 +272,8 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 	let emptyRetried = false;
 	/** 下一轮是否无视轮次强行把工具递回去（空转补问专用） */
 	let forceTools = false;
+	/** 已经要求过模型收尾后仍超限：不再无限补问，直接给访客兜底说明 */
+	let toolBudgetExhausted = false;
 
 	for (const notice of opts.notices ?? []) {
 		yield sseEvent({ type: 'notice', level: notice.level, code: notice.code, message: notice.message });
@@ -280,7 +282,7 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 	for (let round = 0; round < maxIterations + extraBudget; round++) {
 		// 最后一轮不给工具，保证用户一定拿到一句最终回答；空转补问的那一轮例外 ——
 		// 空转通常正是因为该调的没调（搜到歌没出卡），不把工具递回去它还是动不了。
-		const allowTools = forceTools || round < maxIterations - 1;
+		const allowTools = !toolBudgetExhausted && (forceTools || round < maxIterations - 1);
 		forceTools = false;
 		rounds = round + 1;
 
@@ -418,6 +420,15 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 		}
 
 		if (action === 'suppress') {
+			if (toolBudgetExhausted) {
+				const fallback = '工具调用次数已用完，没能生成完整回答。请根据已显示的搜索结果重新提问，或换个问法再试。';
+				logger.log('tool budget still exhausted after final request, returning fallback');
+				yield sseEvent({ type: 'ai_response', content: fallback });
+				collector.text += fallback;
+				pushText(collector, fallback);
+				break;
+			}
+			toolBudgetExhausted = true;
 			// 补执行那次用完了还在要工具：只能丢，但不能「静默」地丢 ——
 			// 一句提示 + 如实声明调用（否则下一轮上游会因 tool 消息指向未声明的 id 报 400）。
 			logger.log('tool calls suppressed on round %d (%d call(s))', rounds, pending.length);
@@ -425,7 +436,7 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 				type: 'notice',
 				level: 'warn',
 				code: 'tool_suppressed',
-				message: '这一轮的工具次数用完了，卡片没能生成，再问一次通常就好了。',
+				message: '这一轮的工具次数用完了，将根据已经获取的信息继续回答。',
 			});
 			messages.push({
 				role: 'assistant',
@@ -456,7 +467,13 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 				});
 				toolMessages.push({ index: messages.length - 1, cap: MAX_TOOL_RESULT_CHARS });
 			}
-			break;
+			// 超限不是结束：把「没执行」如实回灌后，必须再给模型一次不带工具的收尾请求，
+			// 否则用户只看到失败卡片，拿不到基于已有搜索结果的回答。
+			messages.push({
+				role: 'system',
+				content: '工具调用次数已用完，不要再调用任何工具。请根据对话和已经收到的工具结果，直接给出最终回答；信息不足的部分如实说明。',
+			});
+			continue;
 		}
 
 		// action === 'run'。收尾轮里还有调用：这次是补执行（只此一次），
