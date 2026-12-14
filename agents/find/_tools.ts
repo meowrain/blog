@@ -78,11 +78,20 @@ export interface SearchCtx {
 	seen: Set<string>;
 }
 
-export interface FindCtx extends SearchCtx {
-	/** 访客当前正在阅读的文章（前端从页面 DOM 抽好随请求递上来）；不在文章页时为 null */
-	article: ArticleCtx | null;
+/**
+ * 碎碎念 + 系列工具需要的 ctx：`/find` 的 FindCtx 与 `/assistant` 的 ChatCtx 都满足。
+ *
+ * 拆出来是因为 `/assistant` 也要能回答「博主最近在干嘛」「JUC 该从哪篇读起」，
+ * 但它没有 read_article —— 那一个要携带文章上下文，单独挂。
+ */
+export interface SiteToolsCtx extends SearchCtx {
 	/** 碎碎念索引（`/notes-index.json`，封存中的时间胶囊已被端点滤掉） */
 	loadNotes: () => Promise<NoteCorpus>;
+}
+
+export interface FindCtx extends SiteToolsCtx {
+	/** 访客当前正在阅读的文章（前端从页面 DOM 抽好随请求递上来）；不在文章页时为 null */
+	article: ArticleCtx | null;
 }
 
 /** 文章按标题切出来的小节（前端切好递上来，服务端不解析 Markdown） */
@@ -874,82 +883,74 @@ export const SEARCH_TOOL: ToolDef = {
 	run: searchSite,
 };
 
-export const TOOLS: ToolDef[] = [
-	{
-		name: 'read_article',
-		description:
-			'读取访客当前正在阅读的这篇文章的正文（纯文本）。' +
-			'讲解、出题、批改，以及任何涉及文章内容的回答，都必须先调用它拿到正文，不要凭标题猜文章讲了什么。' +
-			'正文过长时结果会被截断，同时返回 outline（小节标题列表），可以用 section 参数按小节标题补读剩下的部分。' +
-			'访客不在文章页时它会返回错误说明。',
-		parameters: {
-			type: 'object',
-			properties: {
-				section: {
-					type: 'string',
-					description: '只读某一小节时传它的标题（或标题片段、outline 里的序号）；省略则读全文',
-				},
+const NOTES_TOOL: ToolDef = {
+	name: 'read_notes',
+	description:
+		'读博主的碎碎念（`/notes/` 时间线里的短笔记）：生活小事、随手记、当下心情和去过的地方。' +
+		'用户问「最近在干嘛」「最近心情怎么样」「去过哪」「最近有什么新鲜事」这类关于博主本人的问题时用它，' +
+		'不要去搜文章 —— 这些内容不在文章里。' +
+		'返回日期、标题（没写标题时是正文首句）、摘要、心情、地点、标签和站内链接。' +
+		'封存中的时间胶囊不会出现在结果里：只能告诉用户「有 N 条还在封存中」，绝不能猜测或编造它们的内容。',
+	parameters: {
+		type: 'object',
+		properties: {
+			limit: {
+				type: 'integer',
+				description: `返回条数，默认 ${DEFAULT_NOTE_LIMIT}，最多 ${MAX_NOTE_LIMIT}`,
+			},
+			tag: { type: 'string', description: '只看带这个标签的（如「生活」「踩坑」）' },
+			mood: { type: 'string', description: '按心情关键词模糊筛选（如「平静」「累」）' },
+			location: { type: 'string', description: '按地点关键词模糊筛选（如「南京」「家」）' },
+			since: { type: 'string', description: '只看这个日期之后（含）的，格式 YYYY-MM-DD' },
+		},
+	},
+	run: readNotes,
+};
+
+const LIST_SERIES_TOOL: ToolDef = {
+	name: 'list_series',
+	description:
+		'列出站内所有系列（成套的连载，如 JUC、Spring、MySQL）以及各自的篇数和高频标签。' +
+		'访客问「都有哪些系列」「有没有成套的笔记」「某某专题有几篇」时用它。' +
+		'系列有先后顺序，要看某一系列的具体章节和阅读顺序，用 read_series。',
+	parameters: {
+		type: 'object',
+		properties: {},
+	},
+	run: listSeries,
+};
+
+const READ_SERIES_TOOL: ToolDef = {
+	name: 'read_series',
+	description:
+		'读一个系列的章节表：按站内 /series/ 页面的顺序列出每一章的序号、标题、链接和发布日期。' +
+		'访客问「JUC 该从哪篇读起」「这个系列有几章」「下一章是什么」时用它，' +
+		'系列名先用 list_series 查准，不要凭印象编。' +
+		'系列名匹配到多个时会把候选列出来，此时从候选里挑一个再调用，不要自己猜。',
+	parameters: {
+		type: 'object',
+		properties: {
+			name: {
+				type: 'string',
+				description: '系列名，例如「JUC」「Spring」「Python 面向对象」',
 			},
 		},
-		maxResultChars: ARTICLE_RESULT_CHARS,
-		run: readArticle,
+		required: ['name'],
 	},
+	run: readSeriesTool,
+};
+
+/**
+ * 不依赖「当前文章」的站内工具（碎碎念 / 系列 / 任意文章正文）。
+ *
+ * `/find` 与 `/assistant` 共用这一份；`read_article`（读访客正开着的那篇）
+ * 形状不同，单独导出，由需要文章上下文的调用方自己拼。
+ */
+export const SITE_TOOLS: ToolDef[] = [
 	SEARCH_TOOL,
-	{
-		name: 'read_notes',
-		description:
-			'读博主的碎碎念（`/notes/` 时间线里的短笔记）：生活小事、随手记、当下心情和去过的地方。' +
-			'用户问「最近在干嘛」「最近心情怎么样」「去过哪」「最近有什么新鲜事」这类关于博主本人的问题时用它，' +
-			'不要去搜文章 —— 这些内容不在文章里。' +
-			'返回日期、标题（没写标题时是正文首句）、摘要、心情、地点、标签和站内链接。' +
-			'封存中的时间胶囊不会出现在结果里：只能告诉用户「有 N 条还在封存中」，绝不能猜测或编造它们的内容。',
-		parameters: {
-			type: 'object',
-			properties: {
-				limit: {
-					type: 'integer',
-					description: `返回条数，默认 ${DEFAULT_NOTE_LIMIT}，最多 ${MAX_NOTE_LIMIT}`,
-				},
-				tag: { type: 'string', description: '只看带这个标签的（如「生活」「踩坑」）' },
-				mood: { type: 'string', description: '按心情关键词模糊筛选（如「平静」「累」）' },
-				location: { type: 'string', description: '按地点关键词模糊筛选（如「南京」「家」）' },
-				since: { type: 'string', description: '只看这个日期之后（含）的，格式 YYYY-MM-DD' },
-			},
-		},
-		run: readNotes,
-	},
-	{
-		name: 'list_series',
-		description:
-			'列出站内所有系列（成套的连载，如 JUC、Spring、MySQL）以及各自的篇数和高频标签。' +
-			'访客问「都有哪些系列」「有没有成套的笔记」「某某专题有几篇」时用它。' +
-			'系列有先后顺序，要看某一系列的具体章节和阅读顺序，用 read_series。',
-		parameters: {
-			type: 'object',
-			properties: {},
-		},
-		run: listSeries,
-	},
-	{
-		name: 'read_series',
-		description:
-			'读一个系列的章节表：按站内 /series/ 页面的顺序列出每一章的序号、标题、链接和发布日期。' +
-			'访客问「JUC 该从哪篇读起」「这个系列有几章」「下一章是什么」时用它，' +
-			'系列名先用 list_series 查准，不要凭印象编。' +
-			'系列名匹配到多个时会把候选列出来，此时从候选里挑一个再调用，不要自己猜。',
-		parameters: {
-			type: 'object',
-			properties: {
-				name: {
-					type: 'string',
-					description: '系列名，例如「JUC」「Spring」「Python 面向对象」',
-				},
-			},
-			required: ['name'],
-		},
-		run: readSeriesTool,
-	},
-	// 追加在末尾（不是插到中间）：多条分支同时往 TOOLS 加工具，末尾追加最不容易撞车
+	NOTES_TOOL,
+	LIST_SERIES_TOOL,
+	READ_SERIES_TOOL,
 	{
 		name: 'read_post',
 		description:
@@ -973,3 +974,32 @@ export const TOOLS: ToolDef[] = [
 		run: readPost,
 	},
 ];
+
+/** 读访客当前正在阅读的文章。只有手里有文章上下文的调用方能挂它 */
+export const READ_ARTICLE_TOOL: ToolDef = {
+	name: 'read_article',
+	description:
+		'读取访客当前正在阅读的这篇文章的正文（纯文本）。' +
+		'讲解、出题、批改，以及任何涉及文章内容的回答，都必须先调用它拿到正文，不要凭标题猜文章讲了什么。' +
+		'正文过长时结果会被截断，同时返回 outline（小节标题列表），可以用 section 参数按小节标题补读剩下的部分。' +
+		'访客不在文章页时它会返回错误说明。',
+	parameters: {
+		type: 'object',
+		properties: {
+			section: {
+				type: 'string',
+				description: '只读某一小节时传它的标题（或标题片段、outline 里的序号）；省略则读全文',
+			},
+		},
+	},
+	maxResultChars: ARTICLE_RESULT_CHARS,
+	run: readArticle,
+};
+
+/**
+ * `/find` 的全量工具：当前文章 + 站内检索。
+ *
+ * 顺序保持「read_article 在前」—— 学习助手的三个动作（讲解 / 出题 / 批改）
+ * 永远从读正文开始，模型更容易先想到它。
+ */
+export const TOOLS: ToolDef[] = [READ_ARTICLE_TOOL, ...SITE_TOOLS];

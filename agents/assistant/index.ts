@@ -14,7 +14,14 @@ import {
 	normalizeIncomingImages,
 	stripImagesFromText,
 } from '../_multimodal';
-import { loadCorpus, siteOrigin, type PostRecord } from '../find/_corpus';
+import {
+	loadCorpus,
+	loadNotes,
+	siteOrigin,
+	type NoteCorpus,
+	type PostRecord,
+} from '../find/_corpus';
+import type { ArticleCtx } from '../find/_tools';
 import { getAgentEnv } from '../_model';
 import { createLogger, createSSEResponse, stripDsml } from '../_shared';
 import {
@@ -46,6 +53,15 @@ const MAX_HISTORY_TOKENS = 8_000;
 const MAX_USER_TURN_CHARS = 2_000;
 /** 单条消息最多带几张图（前端也限 3 张，这里是兜底） */
 const MAX_IMAGES_PER_TURN = 3;
+/** 前端递上来的正文长度上限（请求体保护；真正的预算裁剪在 read_article 里做） */
+const MAX_ARTICLE_CHARS = 60_000;
+const MAX_ARTICLE_SECTIONS = 200;
+/**
+ * 带上文章时工具结果累计进上下文的字符上限要放宽 —— read_article 得装得下一篇正文。
+ * 与 /find 用的是同一组数字（见 agents/find/index.ts）。
+ */
+const MAX_TOOL_CONTEXT_CHARS_WITH_ARTICLE = 24_000;
+const MAX_TOOL_CONTEXT_CHARS_PLAIN = 22_000;
 
 /**
  * 图片进正文的占位文本。
@@ -75,6 +91,34 @@ interface ChatRequestBody {
 	timezone?: string;
 	persona?: unknown;
 	customPrompt?: unknown;
+	/** —— 以下几项只有全站悬浮面板在文章页会带：访客正在读的那篇文章 —— */
+	slug?: string;
+	title?: string;
+	article?: string;
+	sections?: { heading?: string; level?: number; text?: string }[];
+}
+
+/**
+ * 把前端递上来的文章整成工具用的 ctx；拿不到正文就没有文章上下文。
+ * 与 agents/find/index.ts 的 buildArticleCtx 保持同一套裁剪规则。
+ */
+function buildArticleCtx(body: ChatRequestBody): ArticleCtx | null {
+	const text = typeof body.article === 'string' ? body.article.slice(0, MAX_ARTICLE_CHARS).trim() : '';
+	const sections = (Array.isArray(body.sections) ? body.sections : [])
+		.slice(0, MAX_ARTICLE_SECTIONS)
+		.map((section) => ({
+			heading: (typeof section?.heading === 'string' ? section.heading : '').trim().slice(0, 120),
+			level: Number.isFinite(section?.level) ? Number(section?.level) : 0,
+			text: typeof section?.text === 'string' ? section.text.trim() : '',
+		}))
+		.filter((section) => section.heading && section.text);
+	if (!text && !sections.length) return null;
+	return {
+		slug: (typeof body.slug === 'string' ? body.slug : '').trim().replace(/^\/+|\/+$/g, '').slice(0, 200),
+		title: (typeof body.title === 'string' ? body.title : '').trim().slice(0, 120),
+		text,
+		sections,
+	};
 }
 
 /**
@@ -88,9 +132,10 @@ function buildSystemPrompt(
 	origin: string,
 	webEnabled: boolean,
 	persona: ChatPersonaSettings,
+	article: ArticleCtx | null,
 ) {
 	const lines = [
-		'你是博主 MeowRain 这个技术博客上的 AI 助手，挂在站内的 /chat 聊天页。',
+		'你是博主 MeowRain 这个技术博客上的 AI 助手，挂在站内的 /chat 聊天页，也挂在全站右下角的悬浮面板上。',
 		'访客问什么就答什么：技术问题、概念解释、看代码、查资料都可以，不要刻意把话题往博客上引。',
 		'',
 	];
@@ -104,6 +149,9 @@ function buildSystemPrompt(
 				'读不到会返回错误说明，这时改用搜索摘要回答，并如实告诉访客你没读到原文。同一轮最多读 3 个网页。',
 			'- search：在博客站内索引里找文章。访客问「你写过关于 XX 的吗」这类站内问题时用它，站内的事不要用 web_search。',
 			'  search({query}) 按关键词搜；search({mode:"categories"}) 看站内分类与篇数；search({mode:"recent"}) 看最新文章。',
+			'- read_post：读站内任意一篇文章的正文（search 只给标题和摘要，要讲细节时读全文）。',
+			'- read_notes：读博主的碎碎念。问博主本人的事（最近在干嘛、心情、去过哪）用它，不要搜文章。',
+			'- list_series / read_series：看站内系列和章节顺序。访客问「JUC 从哪读起」时用它们。',
 			'',
 		);
 	} else {
@@ -116,6 +164,14 @@ function buildSystemPrompt(
 	}
 
 	lines.push(
+		'学习助手（访客正在看一篇文章时）：',
+		'- 访客在文章页时，任何涉及「这篇文章」的回答都必须先调用 read_article 拿到正文，不要凭标题猜。',
+		'- 讲解：循序渐进讲透正文里的知识点，举浅显的例子，点出容易混淆的地方；' +
+			'讲每个知识点时说明它出现在文章的哪一节，并在讲解中穿插小问题检验他是否真懂了。',
+		'- 出题：出一套 5 道题（3 道选择题 + 2 道简答题），先一次性给出全部题目，等他作答后再逐题批改。',
+		'- 批改：他提交答案后，逐题判断对错、给出正确答案与解析，最后按 0~100 分打分并指出薄弱知识点。',
+		'- 正文之外补充的知识要和正文区分开说；正文被截断时，涉及后面的内容要如实说明，或先按小节补读。',
+		'',
 		'你还能当电台 DJ：访客说想听点什么，就用 radio_tracks 找歌、radio_play 出播放卡。',
 		'',
 		'电台规则：',
@@ -157,6 +213,11 @@ function buildSystemPrompt(
 		'- 用简体中文回答，Markdown 排版，篇幅克制：两句能说清的事别写三段，真正需要展开时再展开。',
 		'',
 		`当前时间：${new Date().toISOString().slice(0, 10)}。站内地址：${origin}。`,
+		'',
+		article
+			? '访客现在正在阅读：《' + (article.title || '当前文章') + '》' + (article.slug ? '/posts/' + article.slug + '/' : '') +
+				'。只要问题跟这篇有关，先调 read_article 读正文再答。'
+			: '访客现在不在文章页；涉及的站内文章用 search / read_post 去读。',
 		'',
 		buildChatPersonaPrompt(persona),
 	);
@@ -227,6 +288,8 @@ export async function onRequest(context: any) {
 	const droppedNotice = droppedImages
 		? `${droppedImages} 张图片太大（单张上限 ${Math.round(MAX_DATA_URL_CHARS / 1024 / 1024)}MB），这次没发给模型，只能按文字回答。`
 		: '';
+	// 全站悬浮面板在文章页会把正文递上来；/chat/ 页面不带，所以这里通常是 null
+	const article = buildArticleCtx(body);
 	const system = buildSystemPrompt(
 		origin,
 		webEnabled,
@@ -234,6 +297,7 @@ export async function onRequest(context: any) {
 			persona: body.persona,
 			customPrompt: body.customPrompt,
 		}),
+		article,
 	);
 
 	// 历史按预算从最新往回保留，单轮超长的输入也截断。
@@ -262,9 +326,10 @@ export async function onRequest(context: any) {
 	const visionOk = visionState.visionOk !== false;
 
 	logger.log(
-		'POST /assistant conv=%s web=%s turns=%d(kept %d) images=%d vision=%s latest=%s',
+		'POST /assistant conv=%s web=%s article=%s turns=%d(kept %d) images=%d vision=%s latest=%s',
 		conversationId,
 		webEnabled ? 'on' : 'off',
+		article ? article.slug || '-' : 'none',
 		clean.length,
 		keptBase.length,
 		latestImages.length,
@@ -283,6 +348,8 @@ export async function onRequest(context: any) {
 			wsaSecretKey,
 			origin,
 			loadPosts: (): Promise<PostRecord[]> => loadCorpus(origin),
+			loadNotes: (): Promise<NoteCorpus> => loadNotes(origin),
+			article,
 			seen: new Set<string>(),
 			// 同一 URL 在这轮里只抓一次：Promise 一起缓存，重复调用共享同一份结果（参考电台 heard 的写法）
 			readPages: new Map(),
@@ -389,6 +456,8 @@ export async function onRequest(context: any) {
 				// 默认 4（只能调 3 轮工具）正好卡在第 4 次上，原先那里静默丢弃、播放卡出不来。
 				// 6 = 4 次工具 + 1 轮收尾 + 1 格余量（模型有时会多绕一次搜索）。
 				maxIterations: 6,
+				// 带文章时 read_article 得装得下一整篇正文，累计上限要跟 /find 一样放宽
+				maxToolContextChars: article ? MAX_TOOL_CONTEXT_CHARS_WITH_ARTICLE : MAX_TOOL_CONTEXT_CHARS_PLAIN,
 				onVisionUnsupported: () => {
 					visionState.visionOk = false;
 				},

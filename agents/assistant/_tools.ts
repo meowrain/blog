@@ -1,6 +1,6 @@
 import type { ToolDef, ToolResult } from '../_agent-loop';
-import type { PostRecord } from '../find/_corpus';
-import { SEARCH_TOOL } from '../find/_tools';
+import type { NoteCorpus, PostRecord } from '../find/_corpus';
+import { type ArticleCtx, READ_ARTICLE_TOOL, SITE_TOOLS } from '../find/_tools';
 import {
 	type PageFailure,
 	READ_PAGE_RESULT_CHARS,
@@ -73,12 +73,19 @@ export interface ChatCtx extends RadioCtx {
 	wsaSecretId: string;
 	wsaSecretKey: string;
 	loadPosts: () => Promise<PostRecord[]>;
+	/** 碎碎念索引：站内「博主最近在干嘛」这类问题要用它 */
+	loadNotes: () => Promise<NoteCorpus>;
 	/** 本次请求里已经给过的文章（复用 search 的去重） */
 	seen: Set<string>;
 	/** 本次请求里已经抓过的网页：同一 URL 只抓一次（参考电台 heard 的写法） */
 	readPages: Map<string, Promise<Awaited<ReturnType<typeof readPage>>>>;
 	/** 本次请求里 read_page 已经发起的次数 */
 	readPageCalls: number;
+	/**
+	 * 访客当前正在阅读的文章（前端从页面 DOM 抽好递上来）。
+	 * 只有全站悬浮面板在文章页会带；不在文章页 / 走 /chat/ 页面时为 null。
+	 */
+	article: ArticleCtx | null;
 }
 
 const NO_KEY = JSON.stringify({
@@ -274,9 +281,12 @@ export const TOOLS: ToolDef[] = [
 		maxResultChars: READ_PAGE_RESULT_CHARS,
 		run: readPageTool,
 	},
-	// 站内检索与 /find 用的是同一份定义（含 categories / recent 两个模式）。
-	// 访客问「你写过关于 XX 的吗」这类站内问题时用它 —— 站内的事不要用 web_search 去搜。
-	SEARCH_TOOL,
+	// 站内那一套与 /find 共用同一份定义：检索（含 categories / recent 两个模式）、
+	// 碎碎念、系列、任意文章正文，外加「读访客正开着的这篇」。
+	// 访客问「你写过关于 XX 的吗」「JUC 从哪读起」「最近在干嘛」这类站内问题时用它，
+	// 站内的事不要用 web_search 去搜。
+	READ_ARTICLE_TOOL,
+	...SITE_TOOLS,
 	// 电台：radio_tracks 找歌（结果已探过可播放性），radio_play 出播放卡。
 	// 真正的播出在前端（MusicPlayerHost 的 <audio>），工具只负责挑和写串词。
 	...RADIO_TOOLS,
