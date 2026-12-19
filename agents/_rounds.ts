@@ -65,3 +65,32 @@ export function planToolRound(state: ToolRoundState): ToolRoundAction {
 	if (state.said) return 'finish';
 	return state.emptyRetried ? 'finish' : 'retry';
 }
+
+/**
+ * 剩余可调用工具的轮次（含本轮）。
+ *
+ * - 本轮不给工具：0
+ * - 正常给工具的轮次：`maxIterations - 1 - round`（最后一格永远是收尾轮，不给工具），最少 1
+ *   （空转补问把工具强行递回来的轮次可能落在收尾轮位置，那一次仍算 1 轮）
+ */
+export function remainingToolRounds(round: number, maxIterations: number, allowTools: boolean): number {
+	if (!allowTools) return 0;
+	return Math.max(1, maxIterations - 1 - round);
+}
+
+/**
+ * 每轮追加在 system 末尾的轮次提示（round 从 0 开始，文案里写「第 N 轮」是 1 起）。
+ *
+ * 让模型知道自己处在第几轮、还剩几轮能调工具，避免「还有调用没做完就开始写答案」
+ * 或者「最后一轮还在发工具调用」。收尾轮明确说明本轮及下一轮都不再提供工具。
+ */
+export function buildRoundHint(round: number, maxIterations: number, allowTools: boolean): string {
+	const remaining = remainingToolRounds(round, maxIterations, allowTools);
+	let hint = `\n\n[工具轮次：第 ${round + 1} 轮，剩余可调用工具的轮次：${remaining}]`;
+	if (!allowTools) {
+		hint += '\n本轮不提供工具，下一轮也不会再提供工具，请直接基于已有信息给出最终回答。';
+	} else if (remaining === 1) {
+		hint += '\n下一轮将不再提供工具，请尽量在本轮完成所有需要的调用。';
+	}
+	return hint;
+}
