@@ -255,10 +255,6 @@ const SUGGESTIONS_DEFAULT = [
 		text: "用大白话解释一下 CAP 定理",
 	},
 	{
-		icon: "material-symbols:code-rounded",
-		text: "把我丢过来的正则翻译成人话",
-	},
-	{
 		icon: "material-symbols:travel-explore-rounded",
 		text: "帮我找找《葬送的芙莉莲》的资源",
 	},
@@ -618,6 +614,8 @@ let usageTotals = $derived(current.usage);
 let usageCost = $derived(estimateCost(usageTotals, usagePricing));
 /** 全 0 不显示：上游没开 `include_usage` 时事件里就是三个 0，别写「0 tokens」 */
 let showUsage = $derived(usageOn && hasUsage(usageTotals));
+/** token 用量条默认折叠成一个小徽标，点开才看明细（常驻一行太吵） */
+let usageOpen = $state(false);
 
 /** 列表里某条会话的状态（ChatHistory 按条判定用） */
 function statusOf(id: string): SessionStatus {
@@ -2577,6 +2575,22 @@ $effect(() => {
 });
 
 /**
+ * 悬浮面板（embedded）打开 / 首次挂载时把焦点放回输入框。
+ *
+ * 外壳 FindAgent 挂载 ChatPanel 后只在打开时发 `chat-panel-open`；
+ * 输入框获得焦点后用户能直接打字，不用再点一下输入区。
+ */
+$effect(() => {
+	if (!embedded) return;
+	function focusInput() {
+		void tick().then(() => inputEl?.focus({ preventScroll: true }));
+	}
+	focusInput();
+	window.addEventListener("chat-panel-open", focusInput);
+	return () => window.removeEventListener("chat-panel-open", focusInput);
+});
+
+/**
  * 关页面时给每条还在跑的会话补一枪 `/stop`，别让服务端白跑完再落库。
  *
  * `sendBeacon` 带不了自定义头 —— 正好，`/stop` 本来就只认 body 里的
@@ -2674,13 +2688,18 @@ $effect(() => {
 	const shell = shellEl;
 	const vv = window.visualViewport;
 	if (!shell || !vv) return;
+	// 悬浮形态的高度在外层 .find-panel 上（bottom sheet），变量要写在它身上
+	// 才能被 max-height 读到；/chat/ 整页写回 .chat-shell（Layout 的高度规则在用它）。
+	const target = embedded
+		? (shell.closest(".find-panel") ?? shell)
+		: shell;
 
 	function apply() {
-		if (!shell || !vv) return;
+		if (!vv) return;
 		const zoomed = Math.abs(vv.scale - 1) > 0.01;
 		const shrunk = window.innerHeight - vv.height > KEYBOARD_MIN_DELTA;
 		if (zoomed || !shrunk) {
-			shell.style.removeProperty("--chat-visible-h");
+			target.style.removeProperty("--chat-visible-h");
 			return;
 		}
 		// 量的是「面板顶边到可见视口底边」这段：光有 vv.height 不够，
@@ -2690,10 +2709,10 @@ $effect(() => {
 		const room = Math.floor(bottom - top - VISIBLE_GAP);
 		if (room < KEYBOARD_MIN_ROOM) {
 			// 键盘把可见区挤得比一条消息还矮：与其给出一个什么都放不下的高度，不如不写
-			shell.style.removeProperty("--chat-visible-h");
+			target.style.removeProperty("--chat-visible-h");
 			return;
 		}
-		shell.style.setProperty("--chat-visible-h", `${room}px`);
+		target.style.setProperty("--chat-visible-h", `${room}px`);
 	}
 
 	apply();
@@ -2704,7 +2723,7 @@ $effect(() => {
 		vv.removeEventListener("resize", apply);
 		vv.removeEventListener("scroll", apply);
 		window.removeEventListener("resize", apply);
-		shell.style.removeProperty("--chat-visible-h");
+		target.style.removeProperty("--chat-visible-h");
 	};
 });
 </script>
@@ -2732,7 +2751,7 @@ $effect(() => {
 								<span class="chat-spin h-3.5 w-3.5 rounded-full border-2 border-white/35 border-t-white"></span>
 							</div>
 						{:else if a.status === "error"}
-							<div class="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-red-600/70 text-[0.55rem] text-white" title={a.error}>
+							<div class="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-red-600/70 text-[length:var(--chat-fs-caption,0.55rem)] text-white" title={a.error}>
 								失败
 							</div>
 						{/if}
@@ -2742,7 +2761,7 @@ $effect(() => {
 							aria-label="移除图片"
 							onclick={() => removeAttachment(a.id)}
 						>
-							<Icon icon="material-symbols:close-rounded" class="text-[0.7rem]" />
+							<Icon icon="material-symbols:close-rounded" class="text-[length:var(--chat-fs-icon-sm,0.7rem)]" />
 						</button>
 					</div>
 				{/each}
@@ -2759,13 +2778,13 @@ $effect(() => {
 				onchange={onFilePick}
 			/>
 			<button
-				class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-[var(--primary)] disabled:opacity-35 dark:text-white/45 dark:hover:bg-white/10"
+				class="chat-add-image flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-[var(--primary)] disabled:opacity-35 dark:text-white/45 dark:hover:bg-white/10"
 				title="添加图片（也可以直接粘贴或拖进来）"
 				aria-label="添加图片"
 				disabled={attachments.length >= MAX_IMAGES_PER_TURN}
 				onclick={() => fileEl?.click()}
 			>
-				<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[1.25rem]" />
+				<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[length:var(--chat-fs-icon-xl,1.25rem)]" />
 			</button>
 
 			{#if voiceSupported}
@@ -2790,7 +2809,7 @@ $effect(() => {
 					disabled={voiceState === "finalizing"}
 					onclick={toggleVoice}
 				>
-					<Icon icon="material-symbols:mic-rounded" class="text-[1.25rem]" />
+					<Icon icon="material-symbols:mic-rounded" class="text-[length:var(--chat-fs-icon-xl,1.25rem)]" />
 					{#if voiceState === "listening"}
 						<span class="chat-mic-pulse" aria-hidden="true"></span>
 					{/if}
@@ -2803,7 +2822,7 @@ $effect(() => {
 				-->
 				<button
 					type="button"
-					class="chat-voice-auto flex h-9 shrink-0 items-center gap-1 rounded-full px-2 text-[0.7rem] font-medium transition"
+					class="chat-voice-auto flex h-9 shrink-0 items-center gap-1 rounded-full px-2 text-[length:var(--chat-fs-meta,0.7rem)] font-medium transition"
 					class:is-on={voiceAutoSend}
 					aria-pressed={voiceAutoSend}
 					disabled={voiceState === "finalizing"}
@@ -2811,7 +2830,7 @@ $effect(() => {
 					title={voiceAutoSend ? "说完自动发送：开" : "说完自动发送：关"}
 					onclick={toggleVoiceAutoSend}
 				>
-					<Icon icon="material-symbols:bolt-outline-rounded" class="text-[0.95rem]" />
+					<Icon icon="material-symbols:bolt-outline-rounded" class="text-[length:var(--chat-fs-icon-sm,0.95rem)]" />
 					<span class="hidden sm:inline">自动发送</span>
 				</button>
 			{/if}
@@ -2848,21 +2867,21 @@ $effect(() => {
 
 			{#if streaming}
 				<button
-					class="flex h-9 shrink-0 items-center gap-1 rounded-full bg-[var(--primary)]/12 px-3 text-[0.78rem] font-medium text-[var(--primary)] transition hover:bg-[var(--primary)]/20 disabled:opacity-40"
+					class="chat-queue-btn flex h-9 shrink-0 items-center gap-1 rounded-full bg-[var(--primary)]/12 px-3 text-[length:var(--chat-fs-ui,0.78rem)] font-medium text-[var(--primary)] transition hover:bg-[var(--primary)]/20 disabled:opacity-40"
 					disabled={!canSend}
 					title="先排队，等这一轮答完自动发送"
 					onclick={submit}
 				>
-					<Icon icon="material-symbols:schedule-send-rounded" class="text-[1rem]" />
+					<Icon icon="material-symbols:schedule-send-rounded" class="text-[length:var(--chat-fs-icon,1rem)]" />
 					排队
 				</button>
 				<button
-					class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-500/10 text-red-500 transition hover:bg-red-500/20"
+					class="chat-stop-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-500/10 text-red-500 transition hover:bg-red-500/20"
 					title="停止生成"
 					aria-label="停止生成"
 					onclick={stop}
 				>
-					<Icon icon="material-symbols:stop-rounded" class="text-[1.15rem]" />
+					<Icon icon="material-symbols:stop-rounded" class="text-[length:var(--chat-fs-icon-lg,1.15rem)]" />
 				</button>
 			{:else}
 				<button
@@ -2872,7 +2891,7 @@ $effect(() => {
 					aria-label="发送"
 					onclick={submit}
 				>
-					<Icon icon="material-symbols:arrow-upward-rounded" class="text-[1.2rem]" />
+					<Icon icon="material-symbols:arrow-upward-rounded" class="text-[length:var(--chat-fs-icon-lg,1.2rem)]" />
 				</button>
 			{/if}
 		</div>
@@ -2905,18 +2924,18 @@ $effect(() => {
 	<div class="relative flex min-w-0 flex-1 flex-col">
 		<!--
 			顶栏：标题 + 能力说明 + 操作。
-			320px 宽上「列表 32 + 清空 71 + 新对话 83 + 间距内边距 48」就把标题挤到 86px，
-			所以窄屏把「清空」收成纯图标（同名动作在会话抽屉里也有），并收紧间距；
-			sm 以上恢复带文字的样子。
+			悬浮面板只有 ~25rem 宽：带文字的按钮一多，会话标题就只剩十几像素。
+			所以 embedded 下操作一律收成纯图标（title / aria-label 说清楚），
+			副标题也不占行，把整行宽度让给会话标题；/chat/ 全宽页则保持带字的样子。
 		-->
-		<header class="flex h-14 shrink-0 items-center gap-1.5 px-2 sm:gap-2 sm:px-4">
+		<header class="chat-header flex h-14 shrink-0 items-center gap-1.5 px-2 sm:gap-2 sm:px-4" class:is-embedded={embedded}>
 			<button
-				class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-black/75 dark:text-white/45 dark:hover:bg-white/10 dark:hover:text-white/85 xl:hidden"
+				class="chat-header-list flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-black/45 transition hover:bg-black/[0.06] hover:text-black/75 dark:text-white/45 dark:hover:bg-white/10 dark:hover:text-white/85 {embedded ? '' : 'xl:hidden'}"
 				aria-label="会话列表"
 				title="会话列表"
 				onclick={() => (historyOpen = true)}
 			>
-				<Icon icon="material-symbols:left-panel-open-outline-rounded" class="text-[1.15rem]" />
+				<Icon icon="material-symbols:left-panel-open-outline-rounded" class="text-[length:var(--chat-fs-icon-lg,1.15rem)]" />
 			</button>
 			<!-- 桌面端把侧栏收起来之后，这里得留一个重新打开的入口 -->
 			{#if !embedded && !historyOpen}
@@ -2926,22 +2945,22 @@ $effect(() => {
 					title="展开会话列表"
 					onclick={() => (historyOpen = true)}
 				>
-					<Icon icon="material-symbols:left-panel-open-outline-rounded" class="text-[1.15rem]" />
+					<Icon icon="material-symbols:left-panel-open-outline-rounded" class="text-[length:var(--chat-fs-icon-lg,1.15rem)]" />
 				</button>
 			{/if}
 
 			<!-- 侧栏展开时它已经写着会话标题，这里让位；收起来之后顶栏补回来 -->
 			<div class="min-w-0 flex-1">
-				<h2 class="truncate text-[0.9rem] font-medium text-90">{currentTitle}</h2>
-				<p class="truncate text-[0.68rem] text-black/40 dark:text-white/40">
-					{#if embedded && pageArticle?.title}
-						当前文章：{pageArticle.title}
-					{:else if embedded}
-						描述你想看的，它在站内自己搜 · 也能联网
-					{:else}
-						联网搜 · 翻站内文章 · 看图回答
-					{/if}
-				</p>
+				<h2 class="truncate text-[length:var(--chat-fs-body,0.9rem)] font-medium text-90">{currentTitle}</h2>
+				{#if !embedded || pageArticle?.title}
+					<p class="chat-header-sub truncate text-[length:var(--chat-fs-caption,0.68rem)] text-black/40 dark:text-white/40">
+						{#if embedded}
+							当前文章：{pageArticle?.title}
+						{:else}
+							联网搜 · 翻站内文章 · 看图回答
+						{/if}
+					</p>
+				{/if}
 			</div>
 
 			<ChatPersonaPicker
@@ -2951,41 +2970,43 @@ $effect(() => {
 				onchange={savePersonaSettings}
 				ontoggle={() => (personaOpen = !personaOpen)}
 				onclose={() => (personaOpen = false)}
+				iconOnly={embedded}
 			/>
 
 			<button
-				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
+				class="chat-header-act flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2 text-[length:var(--chat-fs-ui,0.75rem)] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
 				title={clearing ? "正在清空…" : "清空这条会话的消息，保留会话本身"}
 				aria-label="清空会话消息"
+				aria-disabled={clearing || !canMutate({ status: current.status, isCurrent: true }) || !msgs.length ? "true" : undefined}
 				disabled={clearing || !canMutate({ status: current.status, isCurrent: true }) || !msgs.length}
 				onclick={() => void clearCurrent(currentId)}
 			>
 				{#if clearing}
 					<span class="chat-spin h-3.5 w-3.5 rounded-full border-2 border-black/20 border-t-black/60 dark:border-white/25 dark:border-t-white/70"></span>
 				{:else}
-					<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[1.05rem]" />
+					<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[length:var(--chat-fs-icon,1.05rem)]" />
 				{/if}
-				<span class="hidden sm:inline">清空</span>
+				<span class="chat-header-act-label hidden sm:inline">清空</span>
 			</button>
 
 			<button
-				class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2.5 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
+				class="chat-header-act flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2.5 text-[length:var(--chat-fs-ui,0.75rem)] font-medium text-black/65 transition hover:bg-black/[0.09] disabled:opacity-40 sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
 				title="开始一段新对话（当前这条会继续在后台跑）"
+				aria-label="新对话"
 				onclick={() => newChat()}
 			>
-				<Icon icon="material-symbols:add-rounded" class="text-[1.05rem]" />
-				新对话
+				<Icon icon="material-symbols:add-rounded" class="text-[length:var(--chat-fs-icon,1.05rem)]" />
+				<span class="chat-header-act-label hidden sm:inline">新对话</span>
 			</button>
 
 			{#if embedded}
 				<button
-					class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/[0.05] px-2 text-[0.75rem] font-medium text-black/65 transition hover:bg-black/[0.09] sm:px-3 dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
+					class="chat-collapse-btn flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/[0.05] text-black/65 transition hover:bg-black/[0.09] dark:bg-white/[0.08] dark:text-white/65 dark:hover:bg-white/[0.14]"
 					title="收起助手面板"
 					aria-label="收起助手面板"
 					onclick={() => dispatchEmbeddedClose()}
 				>
-					<Icon icon="material-symbols:keyboard-arrow-down-rounded" class="text-[1.1rem]" />
-					收起
+					<Icon icon="material-symbols:keyboard-arrow-down-rounded" class="text-[length:var(--chat-fs-icon-lg,1.1rem)]" />
 				</button>
 			{/if}
 		</header>
@@ -3002,7 +3023,7 @@ $effect(() => {
 		>
 			{#if dragging}
 				<div class="pointer-events-none absolute inset-3 z-20 flex flex-col items-center justify-center gap-2 rounded-[1.25rem] border-2 border-dashed border-[var(--primary)]/50 bg-[var(--primary)]/[0.07] text-sm font-medium text-[var(--primary)] backdrop-blur-sm">
-					<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[1.8rem]" />
+					<Icon icon="material-symbols:add-photo-alternate-outline-rounded" class="text-[length:var(--chat-fs-icon-xl,1.8rem)]" />
 					松手，把图片加进这条消息
 				</div>
 			{/if}
@@ -3018,13 +3039,13 @@ $effect(() => {
 				>
 					{#each notices as notice (notice.id)}
 						<div
-							class="chat-msg-in mb-2.5 flex items-start gap-2 rounded-2xl px-3 py-2 text-[0.72rem] {notice.level === 'warn'
+							class="chat-msg-in mb-2.5 flex items-start gap-2 rounded-2xl px-3 py-2 text-[length:var(--chat-fs-meta,0.72rem)] {notice.level === 'warn'
 								? 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
 								: 'bg-black/[0.04] text-black/55 dark:bg-white/[0.06] dark:text-white/60'}"
 						>
 							<Icon
 								icon={notice.level === "warn" ? "material-symbols:warning-outline-rounded" : "material-symbols:info-outline-rounded"}
-								class="mt-px shrink-0 text-[0.95rem]"
+								class="mt-px shrink-0 text-[length:var(--chat-fs-body,0.95rem)]"
 							/>
 							{#if notice.sessionId}
 								<!-- 后台会话答完 / 失败的提示：点正文就切过去，看的是哪条一目了然 -->
@@ -3039,16 +3060,17 @@ $effect(() => {
 								<span class="min-w-0 flex-1 leading-relaxed">{notice.message}</span>
 							{/if}
 							<button class="shrink-0 opacity-50 transition hover:opacity-100" aria-label="关闭提示" onclick={() => dropNotice(notice.id)}>
-								<Icon icon="material-symbols:close-rounded" class="text-[0.9rem]" />
+								<Icon icon="material-symbols:close-rounded" class="text-[length:var(--chat-fs-icon-sm,0.9rem)]" />
 							</button>
 						</div>
 					{/each}
 
 					{#if !msgs.length}
-						<!-- 空态：一进来先看到助手本身，然后是输入框 -->
-						<div class="chat-empty chat-msg-in mx-auto my-auto flex w-full max-w-[38rem] flex-col items-center pb-2 pt-6 text-center {embedded ? 'sm:pt-8' : 'sm:pt-12'}">
+						<!-- 空态：一进来先看到助手本身，然后是输入框。建议只留 4 条、排得更紧，
+						     悬浮面板里也不过是「助手 + 输入框 + 四条能点的开头」。 -->
+						<div class="chat-empty chat-msg-in mx-auto my-auto flex w-full max-w-[38rem] flex-col items-center pb-2 pt-5 text-center {embedded ? 'sm:pt-6' : 'sm:pt-10'}">
 							<ChatOrb size={embedded ? "md" : "lg"} />
-							<h1 class="mt-6 text-[1.65rem] font-medium tracking-tight text-90 sm:text-[1.9rem]">
+							<h1 class="mt-4 text-[length:var(--chat-fs-h1,1.65rem)] font-medium tracking-tight text-90 sm:text-[length:var(--chat-fs-h1-lg,1.9rem)]">
 								{#if restoring}
 									正在恢复上次的对话…
 								{:else if embedded && pageArticle?.title}
@@ -3057,7 +3079,7 @@ $effect(() => {
 									今天想聊点什么？
 								{/if}
 							</h1>
-							<p class="mt-2 max-w-[26rem] text-[0.82rem] leading-relaxed text-black/45 dark:text-white/45">
+							<p class="mt-1.5 max-w-[26rem] text-[length:var(--chat-fs-lead,0.82rem)] leading-relaxed text-black/55 dark:text-white/55">
 								{#if embedded && pageArticle?.title}
 									想让我讲解、出题，还是批改你的答案？也可以问技术问题，或者让我在站内找别的文章。
 								{:else}
@@ -3066,14 +3088,14 @@ $effect(() => {
 								{/if}
 							</p>
 
-							<div class="mt-6 w-full">
+							<div class="mt-4 w-full">
 								{@render composer()}
 							</div>
 
-							<div class="mt-5 flex w-full flex-col items-start">
+							<div class="chat-suggestions mt-3.5 w-full">
 								{#each suggestions as s}
 									<button
-										class="chat-suggestion flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-[0.82rem] text-black/60 transition hover:bg-black/[0.04] hover:text-90 dark:text-white/60 dark:hover:bg-white/[0.06]"
+										class="chat-suggestion flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[length:var(--chat-fs-lead,0.82rem)] text-black/65 transition hover:bg-black/[0.05] hover:text-90 dark:text-white/65 dark:hover:bg-white/[0.07]"
 										onclick={() => {
 											// 输入框里已经有字就别覆盖，直接把建议排进队列
 											if (input.trim()) enqueue(currentId, s.text, []);
@@ -3083,7 +3105,7 @@ $effect(() => {
 											}
 										}}
 									>
-										<Icon icon={s.icon} class="shrink-0 text-[1.15rem] text-[var(--primary)]/80" />
+										<Icon icon={s.icon} class="shrink-0 text-[length:var(--chat-fs-icon-lg,1.15rem)] text-[var(--primary)]/85" />
 										<span class="min-w-0 flex-1 truncate">{s.text}</span>
 									</button>
 								{/each}
@@ -3126,7 +3148,7 @@ $effect(() => {
 												id="chat-edit-input"
 												name="chat-edit-message"
 												rows="2"
-												class="chat-input max-h-40 w-full resize-none bg-transparent px-1 py-1 text-[0.92rem] leading-relaxed text-90 outline-none"
+												class="chat-input max-h-40 w-full resize-none bg-transparent px-1 py-1 text-[length:var(--chat-fs-body,0.92rem)] leading-relaxed text-90 outline-none"
 												bind:value={editDraft}
 												onkeydown={(e) => {
 													if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -3139,18 +3161,18 @@ $effect(() => {
 										</div>
 										<div class="mt-1.5 flex items-center justify-end gap-1.5">
 											<button
-												class="flex h-8 items-center gap-1 rounded-full px-2.5 text-[0.72rem] text-black/55 transition hover:bg-black/[0.06] dark:text-white/55 dark:hover:bg-white/10"
+												class="flex h-8 items-center gap-1 rounded-full px-2.5 text-[length:var(--chat-fs-meta,0.72rem)] text-black/55 transition hover:bg-black/[0.06] dark:text-white/55 dark:hover:bg-white/10"
 												onclick={cancelEdit}
 											>
 												取消
 											</button>
 											<button
-												class="flex h-8 items-center gap-1 rounded-full bg-[var(--primary)] px-3 text-[0.72rem] font-medium text-white transition hover:brightness-105 dark:text-black/80"
+												class="flex h-8 items-center gap-1 rounded-full bg-[var(--primary)] px-3 text-[length:var(--chat-fs-meta,0.72rem)] font-medium text-white transition hover:brightness-105 dark:text-black/80"
 												disabled={streaming || restoring}
 												title="改完重发（这一轮及之后的对话会重新生成）"
 												onclick={() => void submitEdit()}
 											>
-												<Icon icon="material-symbols:check-rounded" class="text-[1rem]" />
+												<Icon icon="material-symbols:check-rounded" class="text-[length:var(--chat-fs-icon,1rem)]" />
 												重新发送
 											</button>
 										</div>
@@ -3158,7 +3180,7 @@ $effect(() => {
 								{:else}
 									{#if m.content}
 										<div
-											class="max-w-[85%] whitespace-pre-wrap rounded-[1.35rem] bg-black/[0.055] px-4 py-2.5 text-[0.92rem] leading-relaxed text-90 dark:bg-white/[0.09] {m.failed
+											class="max-w-[85%] whitespace-pre-wrap rounded-[1.35rem] bg-black/[0.055] px-4 py-2.5 text-[length:var(--chat-fs-body,0.92rem)] leading-relaxed text-90 dark:bg-white/[0.09] {m.failed
 												? 'line-through opacity-60'
 												: ''}"
 										>
@@ -3205,14 +3227,14 @@ $effect(() => {
 														class="chat-tool-icon {part.status === 'error' ? 'is-error' : ''} {part.status === 'done' ? 'is-done' : ''}"
 													>
 														{#if running}
-															<Icon icon="material-symbols:progress-activity" class="chat-spin text-[1rem]" />
+															<Icon icon="material-symbols:progress-activity" class="chat-spin text-[length:var(--chat-fs-icon,1rem)]" />
 														{:else if part.status === "error"}
-															<Icon icon="material-symbols:error-outline-rounded" class="text-[1rem]" />
+															<Icon icon="material-symbols:error-outline-rounded" class="text-[length:var(--chat-fs-icon,1rem)]" />
 														{:else}
-															<Icon icon={TOOL_ICONS[part.name] ?? "material-symbols:build-outline-rounded"} class="text-[1rem]" />
+															<Icon icon={TOOL_ICONS[part.name] ?? "material-symbols:build-outline-rounded"} class="text-[length:var(--chat-fs-icon,1rem)]" />
 														{/if}
 													</span>
-													<span class="shrink-0 text-[0.78rem] font-medium text-black/70 dark:text-white/70">
+													<span class="shrink-0 text-[length:var(--chat-fs-ui,0.78rem)] font-medium text-black/70 dark:text-white/70">
 														{TOOL_LABELS[part.name] ?? part.name}
 													</span>
 													<span class="chat-tool-status truncate {running ? 'is-running' : ''}">
@@ -3224,7 +3246,7 @@ $effect(() => {
 													</span>
 													<Icon
 														icon="material-symbols:keyboard-arrow-down-rounded"
-														class="ml-auto shrink-0 text-[1rem] text-black/30 transition dark:text-white/30 {open ? 'rotate-180' : ''}"
+														class="ml-auto shrink-0 text-[length:var(--chat-fs-icon,1rem)] text-black/30 transition dark:text-white/30 {open ? 'rotate-180' : ''}"
 													/>
 												</button>
 
@@ -3243,13 +3265,13 @@ $effect(() => {
 												{:else if categories.length}
 													<div class="flex flex-wrap gap-1.5 px-3 pb-2.5" transition:slide={{ duration: 180 }}>
 														{#each categories as c}
-															<span class="rounded-full bg-black/[0.045] px-2 py-0.5 text-[0.68rem] text-black/55 dark:bg-white/[0.08] dark:text-white/55">{c}</span>
+															<span class="rounded-full bg-black/[0.045] px-2 py-0.5 text-[length:var(--chat-fs-caption,0.68rem)] text-black/55 dark:bg-white/[0.08] dark:text-white/55">{c}</span>
 														{/each}
 													</div>
 												{:else if links.length}
 													<ul class="space-y-1 px-3 pb-2.5" transition:slide={{ duration: 180 }}>
 														{#each links as link}
-															<li class="truncate text-[0.72rem]">
+															<li class="truncate text-[length:var(--chat-fs-meta,0.72rem)]">
 																<a
 																	href={link.url}
 																	target={link.url.startsWith("http") ? "_blank" : undefined}
@@ -3275,7 +3297,7 @@ $effect(() => {
 												<!-- 同款兜底：模型把找番结果 JSON 写进了正文（见 anime-card.ts） -->
 												<AnimeCard card={strayAnime} />
 											{:else}
-												<div class="chat-md custom-md text-[0.92rem] leading-relaxed text-90">
+												<div class="chat-md custom-md text-[length:var(--chat-fs-body,0.92rem)] leading-relaxed text-90">
 													<!-- 脚注锚点由 `link_open` 规则渲染成上标，见文件头 -->
 													{@html cited.htmls[pi]}
 												</div>
@@ -3313,7 +3335,7 @@ $effect(() => {
 											所以这是「刚看完这一轮」的补充，不是能回看的数据。
 										-->
 										{@const turnCost = formatCost(estimateCost(m.usage, usagePricing))}
-										<p class="chat-turn-usage text-[0.66rem] text-black/35 dark:text-white/35">
+										<p class="chat-turn-usage text-[length:var(--chat-fs-caption,0.66rem)] text-black/35 dark:text-white/35">
 											这一轮累计（含工具调用）：{formatTokens(m.usage?.input ?? 0)} 输入 · {formatTokens(m.usage?.output ?? 0)} 输出
 											{#if turnCost}· ≈ {turnCost}{/if}
 										</p>
@@ -3364,8 +3386,8 @@ $effect(() => {
 					{/each}
 
 					{#if error}
-						<div class="chat-msg-in flex items-start gap-2 rounded-2xl bg-red-500/10 px-3 py-2 text-[0.78rem] leading-relaxed text-red-500">
-							<Icon icon="material-symbols:error-outline-rounded" class="mt-px shrink-0 text-[1rem]" />
+						<div class="chat-msg-in flex items-start gap-2 rounded-2xl bg-red-500/10 px-3 py-2 text-[length:var(--chat-fs-ui,0.78rem)] leading-relaxed text-red-500">
+							<Icon icon="material-symbols:error-outline-rounded" class="mt-px shrink-0 text-[length:var(--chat-fs-icon,1rem)]" />
 							<span>{error}</span>
 						</div>
 					{/if}
@@ -3379,7 +3401,7 @@ $effect(() => {
 					title="回到最新消息"
 					onclick={() => void scrollToBottom(true)}
 				>
-					<Icon icon="material-symbols:arrow-downward-rounded" class="text-[1.1rem]" />
+					<Icon icon="material-symbols:arrow-downward-rounded" class="text-[length:var(--chat-fs-icon-lg,1.1rem)]" />
 				</button>
 			{/if}
 
@@ -3388,31 +3410,57 @@ $effect(() => {
 				<div class="chat-dock shrink-0 px-3 pb-3 sm:px-5 sm:pb-4">
 					{#if showUsage}
 						<!--
-							会话维度的常驻条：一条会话从进页面起到现在所有问答的累计。
+							会话用量：一条会话从进页面起到现在所有问答的累计。
+							默认只留一枚可点的小徽标（合计 tokens），点开才看输入 / 输出 / 费用明细 ——
+							常驻一行数字在输入框上方是噪音。
 							「含工具调用」这几个字不能省 —— 数字是整轮 tool loop 的累计，
 							不是最后那句回答的价签（见 agents/_agent-loop.ts:324）。
 						-->
-						<div class="chat-usage mx-auto mb-2 flex max-w-[47rem] flex-wrap items-center gap-x-2 gap-y-1 px-1 text-[0.68rem] text-black/45 dark:text-white/45">
-							<Icon icon="material-symbols:toll-outline-rounded" class="shrink-0 text-[0.9rem] opacity-70" />
-							<span class="shrink-0 font-medium text-black/55 dark:text-white/55">本轮累计（含工具调用）</span>
-							<span class="shrink-0 tabular-nums">
-								输入 {formatTokens(usageTotals.input)} · 输出 {formatTokens(usageTotals.output)} · 合计 {formatTokens(usageTotals.total)} tokens
-							</span>
-							{#if usageCost}
-								<span class="shrink-0 tabular-nums opacity-80">≈ {formatCost(usageCost)}</span>
+						<div class="chat-usage mx-auto mb-2 max-w-[47rem] px-1">
+							<button
+								type="button"
+								class="chat-usage-toggle inline-flex items-center gap-1 rounded-full bg-black/[0.04] px-2 py-0.5 text-[length:var(--chat-fs-caption,0.68rem)] font-medium text-black/50 transition hover:bg-black/[0.07] hover:text-black/70 dark:bg-white/[0.06] dark:text-white/50 dark:hover:bg-white/10 dark:hover:text-white/75"
+								aria-expanded={usageOpen}
+								aria-controls="chat-usage-detail"
+								title={usageOpen ? "收起用量明细" : "查看本轮 token 用量（含工具调用）"}
+								onclick={() => (usageOpen = !usageOpen)}
+							>
+								<Icon icon="material-symbols:toll-outline-rounded" class="shrink-0 text-[length:var(--chat-fs-icon-sm,0.9rem)] opacity-70" />
+								<span class="tabular-nums">本轮 {formatTokens(usageTotals.total)} tokens</span>
+								{#if usageCost}
+									<span class="tabular-nums opacity-75">≈ {formatCost(usageCost)}</span>
+								{/if}
+								<Icon
+									icon="material-symbols:keyboard-arrow-down-rounded"
+									class="shrink-0 text-[length:var(--chat-fs-icon-sm,0.9rem)] transition {usageOpen ? 'rotate-180' : ''}"
+								/>
+							</button>
+							{#if usageOpen}
+								<div
+									id="chat-usage-detail"
+									class="chat-usage-detail mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xl bg-black/[0.035] px-2.5 py-1 text-[length:var(--chat-fs-caption,0.68rem)] text-black/50 dark:bg-white/[0.05] dark:text-white/50"
+								>
+									<span class="shrink-0 font-medium text-black/60 dark:text-white/60">本轮累计（含工具调用）</span>
+									<span class="shrink-0 tabular-nums">
+										输入 {formatTokens(usageTotals.input)} · 输出 {formatTokens(usageTotals.output)} · 合计 {formatTokens(usageTotals.total)} tokens
+									</span>
+									{#if usageCost}
+										<span class="shrink-0 tabular-nums opacity-80">≈ {formatCost(usageCost)}</span>
+									{/if}
+								</div>
 							{/if}
 						</div>
 					{/if}
 					{#if queue.length}
 						<div class="mx-auto mb-2 max-w-[47rem] space-y-1">
-							<p class="px-1 text-[0.68rem] text-black/45 dark:text-white/45">
+							<p class="px-1 text-[length:var(--chat-fs-caption,0.68rem)] text-black/45 dark:text-white/45">
 								{streaming ? "答完这一轮，会按顺序接着发：" : "准备发送："}
 							</p>
 							{#each queue as q (q.id)}
-								<div class="chat-msg-in flex items-center gap-2 rounded-full bg-[var(--primary)]/[0.08] px-3 py-1.5 text-[0.75rem] text-90">
-									<Icon icon="material-symbols:schedule-send-rounded" class="shrink-0 text-[0.95rem] text-[var(--primary)]" />
+								<div class="chat-msg-in flex items-center gap-2 rounded-full bg-[var(--primary)]/[0.08] px-3 py-1.5 text-[length:var(--chat-fs-ui,0.75rem)] text-90">
+									<Icon icon="material-symbols:schedule-send-rounded" class="shrink-0 text-[length:var(--chat-fs-icon-sm,0.95rem)] text-[var(--primary)]" />
 									{#if q.images.length}
-										<Icon icon="material-symbols:image-outline-rounded" class="shrink-0 text-[0.95rem] text-black/45 dark:text-white/45" />
+										<Icon icon="material-symbols:image-outline-rounded" class="shrink-0 text-[length:var(--chat-fs-icon-sm,0.95rem)] text-black/45 dark:text-white/45" />
 									{/if}
 									<span class="min-w-0 flex-1 truncate">{q.content || "（图片）"}</span>
 									<button
@@ -3420,7 +3468,7 @@ $effect(() => {
 										aria-label="取消这条"
 										onclick={() => dequeue(currentId, q.id)}
 									>
-										<Icon icon="material-symbols:close-rounded" class="text-[0.9rem]" />
+										<Icon icon="material-symbols:close-rounded" class="text-[length:var(--chat-fs-icon-sm,0.9rem)]" />
 									</button>
 								</div>
 							{/each}
@@ -3429,7 +3477,7 @@ $effect(() => {
 					<div class="mx-auto max-w-[47rem]">
 						{@render composer()}
 					</div>
-					<p class="mt-2 text-center text-[0.66rem] text-black/30 dark:text-white/30">
+					<p class="mt-2 text-center text-[length:var(--chat-fs-caption,0.66rem)] text-black/30 dark:text-white/30">
 						{#if coarse}
 							点右下角发送 · 回车换行 · 图片可从相册选
 						{:else}
@@ -3445,7 +3493,7 @@ $effect(() => {
 	     open 用 wide 收一次口：这个节点在桌面端只是被 CSS 藏起来，逻辑上仍是「打开」，
 	     不拦一下它会去锁 body，桌面端整页就滚不动了。
 	     悬浮面板没有 xl 常驻列，抽屉在浮层里任何宽度都该能开 —— 所以 !embedded 才收这一口。 -->
-	<div class="xl:hidden">
+	<div class="chat-drawer-host {embedded ? '' : 'xl:hidden'}">
 		<ChatHistory
 			open={historyOpen && (embedded || !wide)}
 			{conversations}
@@ -3478,6 +3526,128 @@ $effect(() => {
 </div>
 
 <style>
+	/* ── 面板自己的字号基准 ─────────────────────────────────────
+	   Layout 的 <html> 在 md 以下是 text-[12px]，整个站点的 rem 都缩水一截；
+	   聊天面板是「读回答」的地方，正文 / 次要文字 / 按钮文字都不能跟着缩到
+	   9–11px。所以在这里把面板用到的字号统一成 CSS 变量：
+	   - 桌面（16px 根）：保留原来的 rem 值，观感不变；
+	   - 触屏（pointer: coarse，含 iPad 竖屏）与窄屏：用 px 钉死，
+	     正文 15–16px、次要文字不低于 12px。icon-* 变量是图标尺寸，随字号略放大。
+	   组件里的 text-[length:var(--chat-fs-*)] 都带原值兜底，脱离面板也能显示。 */
+	.chat-shell {
+		--chat-fs-body: 0.92rem;
+		--chat-fs-lead: 0.82rem;
+		--chat-fs-title: 0.85rem;
+		--chat-fs-ui: 0.78rem;
+		--chat-fs-meta: 0.72rem;
+		--chat-fs-caption: 0.68rem;
+		--chat-fs-h1: 1.65rem;
+		--chat-fs-h1-lg: 1.9rem;
+		--chat-fs-icon-sm: 0.9rem;
+		--chat-fs-icon: 1rem;
+		--chat-fs-icon-lg: 1.15rem;
+		--chat-fs-icon-xl: 1.25rem;
+	}
+
+	/* 窄屏（手机 / 小平板）：整块面板放大到可读，正文 15px、最小 12px */
+	@media (max-width: 767px) {
+		.chat-shell {
+			--chat-fs-body: 15px;
+			--chat-fs-lead: 14px;
+			--chat-fs-title: 14px;
+			--chat-fs-ui: 13px;
+			--chat-fs-meta: 12.5px;
+			--chat-fs-caption: 12px;
+			--chat-fs-h1: 1.35rem;
+			--chat-fs-h1-lg: 1.5rem;
+			--chat-fs-icon-sm: 1rem;
+			--chat-fs-icon: 1.15rem;
+			--chat-fs-icon-lg: 1.25rem;
+			--chat-fs-icon-xl: 1.4rem;
+		}
+	}
+
+	/* 触屏（不按屏宽）：iPad 竖屏 768px 也吃这一套，保证手指可读可点 */
+	@media (pointer: coarse) {
+		.chat-shell {
+			--chat-fs-body: 15px;
+			--chat-fs-lead: 14px;
+			--chat-fs-title: 14px;
+			--chat-fs-ui: 13px;
+			--chat-fs-meta: 12.5px;
+			--chat-fs-caption: 12px;
+			--chat-fs-h1: 1.35rem;
+			--chat-fs-h1-lg: 1.5rem;
+			--chat-fs-icon-sm: 1rem;
+			--chat-fs-icon: 1.15rem;
+			--chat-fs-icon-lg: 1.25rem;
+			--chat-fs-icon-xl: 1.4rem;
+		}
+	}
+
+	/* 触屏上关键可点目标统一到 36–40px：发送 / 添加图片 / 麦克风 / 排队 / 停止 /
+	   顶栏动作 / 消息操作条 / 滚到底按钮 / 会话抽屉行内按钮。
+	   写 px 是因为 h-8/h-9 在 12px 根字号下只有 24–27px。 */
+	@media (pointer: coarse) {
+		.chat-shell :global(.chat-send),
+		.chat-shell :global(.chat-mic),
+		.chat-shell :global(.chat-stop-btn),
+		.chat-shell :global(.chat-header-act),
+		.chat-shell :global(.chat-jump),
+		.chat-shell :global(.chat-header-list),
+		.chat-shell :global(.chat-collapse-btn) {
+			width: 38px;
+			height: 38px;
+		}
+
+		.chat-shell :global(.chat-header-act) {
+			width: auto;
+			min-width: 38px;
+			padding-inline: 10px;
+		}
+
+		/* 悬浮面板的顶栏动作在桌面端按 2rem 收窄（见下面 .chat-header.is-embedded），
+		   触屏上仍需 38px 的方形目标 */
+		.chat-shell :global(.chat-header.is-embedded .chat-header-act) {
+			width: 38px;
+			min-width: 38px;
+			padding-inline: 0;
+		}
+
+		.chat-shell :global(.chat-header-act-label) {
+			display: none;
+		}
+
+		.chat-shell :global(.chat-queue-btn) {
+			height: 38px;
+			padding-inline: 12px;
+		}
+
+		.chat-shell .chat-add-image {
+			width: 38px;
+			height: 38px;
+		}
+
+		/* 消息操作条（MessageActions）里的按钮与图标：≥ 38px 高、38px 宽 */
+		.chat-shell :global(.chat-act) {
+			min-height: 38px;
+			min-width: 38px;
+			font-size: 13px;
+		}
+
+		/* 空态建议项 / 追问 chip 在触屏上整行可点，高度提到 44 / 40px */
+		.chat-shell :global(.chat-suggestion) {
+			min-height: 44px;
+		}
+
+		.chat-shell :global(.chat-followup) {
+			min-height: 40px;
+		}
+
+		/* 会话抽屉行内按钮的触屏尺寸在 ChatHistory.svelte 自己身上
+		   （它不在本组件的 scope 里，写在这里匹配不到）。 */
+	}
+
 	/* ── 输入框 ───────────────────────────────────────────────────
 	   iOS Safari 在 font-size < 16px 的 input / textarea 上聚焦会整页放大，
 	   且不会自动缩回 —— 这是必现的。
@@ -3508,18 +3678,15 @@ $effect(() => {
 
 	.chat-shell {
 		/* 正文画布比页面底色亮一档（侧栏保持页面底色），靠明度分层而不是描边。
-		   不用 card-bg：磨砂主题下它是半透明的，两层会互相透视。 */
-		background: color-mix(in oklch, var(--page-bg) 55%, white);
-		box-shadow:
-			inset 0 0 0 1px rgba(0, 0, 0, 0.05),
-			0 30px 80px -50px rgba(0, 0, 0, 0.5);
+		   不用 card-bg：磨砂主题下它是半透明的，两层会互相透视。
+		   只留一层柔和外阴影，去掉内描边，减少叠框的闷感。 */
+		background: color-mix(in oklch, var(--page-bg) 58%, white);
+		box-shadow: 0 24px 60px -44px rgba(0, 0, 0, 0.4);
 	}
 
 	:global(:root.dark) .chat-shell {
-		background: color-mix(in oklch, var(--page-bg) 88%, white);
-		box-shadow:
-			inset 0 0 0 1px rgba(255, 255, 255, 0.07),
-			0 40px 90px -60px rgba(0, 0, 0, 0.9);
+		background: color-mix(in oklch, var(--page-bg) 90%, white);
+		box-shadow: 0 32px 70px -50px rgba(0, 0, 0, 0.8);
 	}
 
 	/* ── 悬浮面板形态（embedded）─────────────────────────────────────
@@ -3542,41 +3709,40 @@ $effect(() => {
 		bottom: 0.5rem;
 	}
 
-	/* 悬浮面板的顶栏窄一半：人格按钮只留图标，给标题和「收起」让位 */
-	@media (max-width: 767px) {
-		.chat-shell.is-embedded :global(.chat-persona-trigger) {
-			max-width: 2rem;
-			padding-inline: 0;
-			justify-content: center;
-		}
-		.chat-shell.is-embedded :global(.chat-persona-trigger span) {
-			display: none;
-		}
+	/* 悬浮面板顶栏无论页面视口多宽都只留图标：
+	   sm:inline 看的是视口宽度而不是面板宽度，浮层 25rem 宽时文字会照常显示，
+	   把会话标题挤到只剩十几像素。这里按 is-embedded 收掉所有动作文字。 */
+	.chat-header.is-embedded {
+		gap: 0.25rem;
+		padding-inline: 0.5rem;
+	}
+	.chat-header.is-embedded .chat-header-act {
+		width: 2rem;
+		min-width: 2rem;
+		padding-inline: 0;
+		justify-content: center;
+	}
+	.chat-header.is-embedded .chat-header-act-label {
+		display: none;
 	}
 
 	/* ── 输入区 ─────────────────────────────────────────────────── */
 	.chat-composer {
 		border-radius: 1.4rem;
-		background: color-mix(in oklch, var(--page-bg) 40%, white);
-		box-shadow:
-			inset 0 0 0 1px rgba(0, 0, 0, 0.07),
-			0 18px 40px -30px rgba(0, 0, 0, 0.5);
+		background: color-mix(in oklch, var(--page-bg) 42%, white);
+		box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
 		transition:
 			box-shadow 0.2s ease,
 			background 0.2s ease;
 	}
 
 	:global(:root.dark) .chat-composer {
-		background: color-mix(in oklch, var(--page-bg) 76%, white);
-		box-shadow:
-			inset 0 0 0 1px rgba(255, 255, 255, 0.1),
-			0 18px 40px -30px rgba(0, 0, 0, 0.8);
+		background: color-mix(in oklch, var(--page-bg) 78%, white);
+		box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 	}
 
 	.chat-composer:focus-within {
-		box-shadow:
-			inset 0 0 0 1.5px color-mix(in oklch, var(--primary) 55%, transparent),
-			0 22px 50px -34px rgba(0, 0, 0, 0.55);
+		box-shadow: inset 0 0 0 1.5px color-mix(in oklch, var(--primary) 50%, transparent);
 	}
 
 	/* ── 语音输入 ──────────────────────────────────────────────────
@@ -3620,21 +3786,15 @@ $effect(() => {
 		opacity: 0.75;
 	}
 
-	/* 触屏上把麦克风与自动发送开关撑到 36px。
-	   这两处必须写 px：Layout 的 <html> 在移动端是 text-[12px]，h-9 折下来只有 27px，
-	   而语音输入是「按下就要点中」的操作，27px 太容易点空。px 不随根字号缩水。 */
+	/* 触屏上的可点目标统一在面板字号基准那段里按 px 撑到 38px：
+	   添加图片 / 麦克风 / 自动发送 / 发送 / 停止 / 排队 / 顶栏动作 / 消息操作条 /
+	   会话抽屉行内按钮，都吃 `.chat-shell` 上 `@media (pointer: coarse)` 的规则。
+	   这里只留一下自动发送开关自己的排版（图标居中）。 */
 	@media (pointer: coarse) {
-		.chat-mic {
-			width: 36px;
-			height: 36px;
-		}
-
-		.chat-voice-auto {
-			min-width: 36px;
-			height: 36px;
+		.chat-shell :global(.chat-voice-auto) {
 			justify-content: center;
-			padding-left: 0;
-			padding-right: 0;
+			padding-left: 6px;
+			padding-right: 6px;
 		}
 	}
 
@@ -3752,8 +3912,58 @@ $effect(() => {
 		);
 	}
 
+	/* 空态那组建议：紧凑两列（手机一列），不再一条占一整行把面板撑满 */
+	.chat-suggestions {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 0.4rem;
+	}
+
+	@media (max-width: 480px) {
+		.chat-suggestions {
+			grid-template-columns: 1fr;
+		}
+	}
+
+	/* 悬浮面板只有 ~25rem 宽：建议两列会把文字截成「最近有什么值得关…」，
+	   改成单列，一条一行读得全 */
+	.chat-shell.is-embedded .chat-suggestions {
+		grid-template-columns: 1fr;
+	}
+
+	.chat-suggestion {
+		border: 1px solid rgba(0, 0, 0, 0.06);
+		background: color-mix(in oklch, var(--page-bg) 60%, white);
+	}
+
+	:global(:root.dark) .chat-suggestion {
+		border-color: rgba(255, 255, 255, 0.08);
+		background: color-mix(in oklch, var(--page-bg) 84%, white);
+	}
+
 	.chat-suggestion:hover {
-		transform: translateX(2px);
+		border-color: color-mix(in oklch, var(--primary) 40%, transparent);
+	}
+
+	/* 用量条：默认只露一枚小徽标，点开才看明细；圆角胶囊不抢输入框的视线 */
+	.chat-usage-toggle:focus-visible {
+		outline: 2px solid color-mix(in oklch, var(--primary) 55%, transparent);
+		outline-offset: 2px;
+	}
+
+	.chat-usage-detail {
+		border-radius: 0.75rem;
+	}
+
+	/* 来源脚注在 markdown-extend.styl 里写死 rem：移动端 12px 根字号下只有 8px，
+	   在这里按面板字号变量压回来（选择器带 .chat-shell，特异度够）。 */
+	.chat-shell :global(.chat-cites) {
+		font-size: var(--chat-fs-meta);
+	}
+
+	.chat-shell :global(.chat-cites-label),
+	.chat-shell :global(.chat-cites-host) {
+		font-size: var(--chat-fs-caption);
 	}
 
 	/* ── 追问建议 chip ───────────────────────────────────────────────
@@ -3779,7 +3989,7 @@ $effect(() => {
 		border: 1px solid rgba(0, 0, 0, 0.1);
 		background: color-mix(in oklch, var(--page-bg) 70%, white);
 		color: rgba(0, 0, 0, 0.62);
-		font-size: 0.76rem;
+		font-size: var(--chat-fs-ui);
 		line-height: 1.35;
 		transition:
 			color 0.18s ease,
@@ -3806,7 +4016,7 @@ $effect(() => {
 
 	.chat-followup-icon {
 		flex-shrink: 0;
-		font-size: 0.9rem;
+		font-size: var(--chat-fs-icon-sm);
 		opacity: 0.5;
 	}
 
@@ -3864,7 +4074,7 @@ $effect(() => {
 	.chat-thinking {
 		display: inline-flex;
 		align-items: center;
-		font-size: 0.85rem;
+		font-size: var(--chat-fs-title);
 		color: rgba(128, 128, 128, 1);
 	}
 
@@ -3930,8 +4140,8 @@ $effect(() => {
 	.chat-tool {
 		position: relative;
 		border-radius: 0.95rem;
-		background: color-mix(in oklch, var(--page-bg) 62%, white);
-		box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.05);
+		/* 靠明度分层，不再叠内描边：工具卡本身已经比消息底色浅一档 */
+		background: color-mix(in oklch, var(--page-bg) 68%, white);
 		overflow: hidden;
 		/* 工具卡是一轮回答里最先冒头的东西，给它自己的入场，
 		   比整块消息一起淡入更能说明「这里开始干活了」 */
@@ -3942,8 +4152,7 @@ $effect(() => {
 	}
 
 	:global(:root.dark) .chat-tool {
-		background: color-mix(in oklch, var(--page-bg) 82%, white);
-		box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+		background: color-mix(in oklch, var(--page-bg) 86%, white);
 	}
 
 	@keyframes chat-tool-in {
@@ -4074,7 +4283,7 @@ $effect(() => {
 
 	.chat-tool-status {
 		min-width: 0;
-		font-size: 0.7rem;
+		font-size: var(--chat-fs-meta);
 		color: rgba(128, 128, 128, 1);
 	}
 
@@ -4094,7 +4303,7 @@ $effect(() => {
 	}
 
 	.chat-json {
-		font-size: 0.65rem;
+		font-size: var(--chat-fs-caption);
 		line-height: 1.5;
 		color: rgba(128, 128, 128, 1);
 	}
@@ -4252,7 +4461,7 @@ $effect(() => {
 		font-family:
 			"JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco,
 			Consolas, monospace;
-		font-size: 0.68rem;
+		font-size: var(--chat-fs-caption);
 		letter-spacing: 0.02em;
 		color: rgba(255, 255, 255, 0.4);
 		user-select: none;
@@ -4417,6 +4626,7 @@ $effect(() => {
 		.chat-tool,
 		.chat-tool-icon.is-done,
 		.chat-followups,
+		.chat-usage-toggle,
 		.chat-column {
 			animation: none !important;
 			transition: none !important;

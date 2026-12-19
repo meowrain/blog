@@ -56,10 +56,10 @@ async function copy(item: AnimeItem) {
 	<div class="flex items-center gap-2 border-b border-black/5 px-3 py-2 dark:border-white/10">
 		<Icon
 			icon="material-symbols:travel-explore-rounded"
-			class="shrink-0 text-[1.05rem] text-[var(--primary)]"
+			class="shrink-0 text-[length:var(--chat-fs-icon,1.05rem)] text-[var(--primary)]"
 		/>
-		<span class="min-w-0 flex-1 truncate text-[0.8rem] font-bold text-90">{card.title}</span>
-		<span class="shrink-0 text-[0.65rem] text-black/40 dark:text-white/40">
+		<span class="min-w-0 flex-1 truncate text-[length:var(--chat-fs-ui,0.8rem)] font-bold text-90">{card.title}</span>
+		<span class="shrink-0 text-[length:var(--chat-fs-caption,0.65rem)] text-black/40 dark:text-white/40">
 			{card.items.length} 条
 		</span>
 	</div>
@@ -84,19 +84,19 @@ async function copy(item: AnimeItem) {
 			{/if}
 			<div class="flex min-w-0 flex-1 flex-col justify-center gap-1">
 				<div class="flex items-baseline gap-1.5">
-					<span class="min-w-0 truncate text-[0.82rem] font-bold text-90">{subject.name}</span>
+					<span class="min-w-0 truncate text-[length:var(--chat-fs-lead,0.82rem)] font-bold text-90">{subject.name}</span>
 					{#if subject.score}
-						<span class="shrink-0 font-mono text-[0.7rem] font-bold text-amber-500">
+						<span class="shrink-0 font-mono text-[length:var(--chat-fs-meta,0.7rem)] font-bold text-amber-500">
 							{subject.score.toFixed(1)}
 						</span>
 					{/if}
 				</div>
 				{#if subject.original}
-					<span class="truncate text-[0.65rem] text-black/45 dark:text-white/45">
+					<span class="truncate text-[length:var(--chat-fs-caption,0.65rem)] text-black/45 dark:text-white/45">
 						{subject.original}
 					</span>
 				{/if}
-				<span class="flex flex-wrap items-center gap-1 text-[0.62rem]">
+				<span class="flex flex-wrap items-center gap-1 text-[length:var(--chat-fs-caption,0.62rem)]">
 					{#if subject.platform}
 						<span class="rounded bg-black/[0.05] px-1.5 py-0.5 text-black/50 dark:bg-white/10 dark:text-white/50">
 							{subject.platform}
@@ -118,7 +118,7 @@ async function copy(item: AnimeItem) {
 							class="ml-auto flex shrink-0 items-center gap-0.5 text-black/40 no-underline transition hover:text-[var(--primary)] dark:text-white/40"
 						>
 							Bangumi
-							<Icon icon="material-symbols:open-in-new-rounded" class="text-[0.7rem]" />
+							<Icon icon="material-symbols:open-in-new-rounded" class="text-[length:var(--chat-fs-icon-sm,0.7rem)]" />
 						</a>
 					{/if}
 				</span>
@@ -131,10 +131,10 @@ async function copy(item: AnimeItem) {
 			<li class="px-3 py-2">
 				<div class="flex items-start gap-2">
 					<span class="min-w-0 flex-1">
-						<span class="line-clamp-2 text-[0.78rem] font-semibold leading-snug text-90">
+						<span class="line-clamp-2 text-[length:var(--chat-fs-ui,0.78rem)] font-semibold leading-snug text-90">
 							{item.title}
 						</span>
-						<span class="mt-1 flex flex-wrap items-center gap-1 text-[0.65rem]">
+						<span class="mt-1 flex flex-wrap items-center gap-1 text-[length:var(--chat-fs-caption,0.65rem)]">
 							{#if item.fansub}
 								<span
 									class="rounded bg-[color-mix(in_oklch,var(--primary)_12%,transparent)] px-1.5 py-0.5 font-medium text-[var(--primary)]"
@@ -169,7 +169,7 @@ async function copy(item: AnimeItem) {
 					<span class="flex shrink-0 flex-col items-end gap-1">
 						<button
 							type="button"
-							class="flex items-center gap-1 rounded-md px-2 py-1 text-[0.65rem] font-bold transition {copied ===
+							class="flex items-center gap-1 rounded-md px-2 py-1 text-[length:var(--chat-fs-caption,0.65rem)] font-bold transition {copied ===
 							item.magnet
 								? 'bg-[color-mix(in_oklch,#10b981_18%,transparent)] text-emerald-600 dark:text-emerald-400'
 								: 'bg-[var(--primary)] text-white hover:opacity-90'}"
@@ -180,7 +180,7 @@ async function copy(item: AnimeItem) {
 								icon={copied === item.magnet
 									? "material-symbols:check-rounded"
 									: "material-symbols:content-copy-rounded"}
-								class="text-[0.85rem]"
+								class="text-[length:var(--chat-fs-title,0.85rem)]"
 							/>
 							{copied === item.magnet ? "已复制" : "复制磁链"}
 						</button>
@@ -189,10 +189,10 @@ async function copy(item: AnimeItem) {
 								href={item.page}
 								target="_blank"
 								rel="noopener noreferrer"
-								class="flex items-center gap-0.5 text-[0.62rem] text-black/40 no-underline transition hover:text-[var(--primary)] dark:text-white/40"
+								class="flex items-center gap-0.5 text-[length:var(--chat-fs-caption,0.62rem)] text-black/40 no-underline transition hover:text-[var(--primary)] dark:text-white/40"
 							>
 								来源页
-								<Icon icon="material-symbols:open-in-new-rounded" class="text-[0.7rem]" />
+								<Icon icon="material-symbols:open-in-new-rounded" class="text-[length:var(--chat-fs-icon-sm,0.7rem)]" />
 							</a>
 						{/if}
 					</span>
@@ -201,7 +201,7 @@ async function copy(item: AnimeItem) {
 				{#if copyFailed === item.magnet}
 					<!-- clipboard 被拒（http 页面 / 浏览器策略）：把磁链摊出来让人自己选 -->
 					<textarea
-						class="mt-1.5 h-12 w-full resize-none break-all rounded-md bg-black/[0.04] p-1.5 font-mono text-[0.6rem] text-black/60 dark:bg-white/[0.06] dark:text-white/60"
+						class="mt-1.5 h-12 w-full resize-none break-all rounded-md bg-black/[0.04] p-1.5 font-mono text-[length:var(--chat-fs-caption,0.6rem)] text-black/60 dark:bg-white/[0.06] dark:text-white/60"
 						readonly
 						value={item.magnet}
 						onfocus={(e) => e.currentTarget.select()}

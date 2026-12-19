@@ -402,26 +402,26 @@ $effect(() => {
 {#snippet body()}
 	<div class="flex h-11 shrink-0 items-center gap-2 px-3">
 		<ChatOrb size="sm" />
-		<span class="min-w-0 flex-1 truncate text-[0.85rem] font-bold text-90">站内助手</span>
+		<span class="min-w-0 flex-1 truncate text-[length:var(--chat-fs-title,0.85rem)] font-bold text-90">站内助手</span>
 		<button
-			class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-black/40 transition hover:bg-black/[0.06] hover:text-black/70 dark:text-white/40 dark:hover:bg-white/10 dark:hover:text-[var(--primary)]"
+			class="chat-history-head-close flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-black/40 transition hover:bg-black/[0.06] hover:text-black/70 dark:text-white/40 dark:hover:bg-white/10 dark:hover:text-[var(--primary)]"
 			aria-label="关闭会话列表"
 			onclick={close}
 		>
-			<Icon icon={inline ? "material-symbols:left-panel-close-outline-rounded" : "material-symbols:close-rounded"} class="text-[1.1rem]" />
+			<Icon icon={inline ? "material-symbols:left-panel-close-outline-rounded" : "material-symbols:close-rounded"} class="text-[length:var(--chat-fs-icon-lg,1.1rem)]" />
 		</button>
 	</div>
 
 	<div class="px-3 pb-2">
 		<button
-			class="flex w-full items-center gap-2 rounded-full bg-[var(--btn-regular-bg)] px-3.5 py-2.5 text-[0.8rem] font-medium text-[var(--btn-content)] transition hover:bg-[var(--btn-regular-bg-hover)] disabled:opacity-50"
+			class="flex w-full items-center gap-2 rounded-full bg-[var(--btn-regular-bg)] px-3.5 py-2.5 text-[length:var(--chat-fs-ui,0.8rem)] font-medium text-[var(--btn-content)] transition hover:bg-[var(--btn-regular-bg-hover)] disabled:opacity-50"
 			onclick={() => {
 				select("");
 				// 抽屉点完就收起来；桌面端的常驻侧栏保持打开
 				if (!inline) close();
 			}}
 		>
-			<Icon icon="material-symbols:edit-square-outline-rounded" class="text-[1.05rem]" />
+			<Icon icon="material-symbols:edit-square-outline-rounded" class="text-[length:var(--chat-fs-icon,1.05rem)]" />
 			新对话
 		</button>
 	</div>
@@ -429,7 +429,7 @@ $effect(() => {
 	<div class="chat-history-list min-h-0 flex-1 overflow-y-auto px-2 pb-3">
 		<!-- 空态要等最后一条退场播完再出现，否则「条目塌着、文字已经压上来」 -->
 		{#if !rows.length && !removing}
-			<p class="mx-1 rounded-xl bg-black/[0.03] px-3 py-4 text-[0.72rem] leading-relaxed text-black/40 dark:bg-white/[0.05] dark:text-white/40">
+			<p class="mx-1 rounded-xl bg-black/[0.03] px-3 py-4 text-[length:var(--chat-fs-meta,0.72rem)] leading-relaxed text-black/40 dark:bg-white/[0.05] dark:text-white/40">
 				还没有历史会话。聊过几轮之后，这里会按时间列出来。
 			</p>
 		{/if}
@@ -450,7 +450,7 @@ $effect(() => {
 			<svelte:element
 				this={row.kind === "label" ? "p" : "div"}
 				class={row.kind === "label"
-					? "px-3 pb-1 pt-3 text-[0.68rem] font-medium text-black/35 dark:text-white/35"
+					? "px-3 pb-1 pt-3 text-[length:var(--chat-fs-caption,0.68rem)] font-medium text-black/35 dark:text-white/35"
 					: "group relative"}
 				animate:flip={{ duration: row.kind === "label" ? 0 : motionMs(FLIP_MS, reduced) }}
 				out:collapseOut={{ duration: ROW_OUT_MS, reduced }}
@@ -463,7 +463,7 @@ $effect(() => {
 					{#if editingId === c.id}
 						<input
 							bind:this={editEl}
-							class="chat-history-rename w-full rounded-full border border-[var(--primary)]/50 bg-white/70 px-3 py-2 text-[0.78rem] text-90 outline-none dark:bg-black/30"
+							class="chat-history-rename w-full rounded-full border border-[var(--primary)]/50 bg-white/70 px-3 py-2 text-[length:var(--chat-fs-ui,0.78rem)] text-90 outline-none dark:bg-black/30"
 							bind:value={editingText}
 							maxlength="60"
 							onkeydown={(e) => {
@@ -486,7 +486,7 @@ $effect(() => {
 							onclick={() => pick(c.id)}
 							title={c.title}
 						>
-							<span class="chat-history-title min-w-0 flex-1 truncate text-[0.78rem] {c.id === currentId ? 'font-medium' : ''}">
+							<span class="chat-history-title min-w-0 flex-1 truncate text-[length:var(--chat-fs-ui,0.78rem)] {c.id === currentId ? 'font-medium' : ''}">
 								{c.title}
 							</span>
 							<!-- 运行态 / 未读 / 出错：三种都用一个小指示灯表示，转圈表示这条路真的在跑 -->
@@ -526,7 +526,7 @@ $effect(() => {
 								disabled={busy}
 								onclick={() => askShare(c.id)}
 							>
-								<Icon icon="material-symbols:download-rounded" class="text-[0.9rem]" />
+								<Icon icon="material-symbols:download-rounded" class="text-[length:var(--chat-fs-icon-sm,0.9rem)]" />
 							</button>
 							<button
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-[var(--primary)] dark:text-white/40"
@@ -535,7 +535,7 @@ $effect(() => {
 								disabled={!mutableView(c.id)}
 								onclick={() => beginRename(c.id, c.title)}
 							>
-								<Icon icon="material-symbols:edit-outline-rounded" class="text-[0.9rem]" />
+								<Icon icon="material-symbols:edit-outline-rounded" class="text-[length:var(--chat-fs-icon-sm,0.9rem)]" />
 							</button>
 							<button
 								class="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--card-bg)] text-black/40 shadow-sm transition hover:text-amber-500 dark:text-white/40"
@@ -551,7 +551,7 @@ $effect(() => {
 								{#if busy && working?.action === "clear"}
 									<span class="chat-history-spin h-3 w-3 rounded-full border-2 border-amber-500/25 border-t-amber-500"></span>
 								{:else}
-									<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[0.9rem]" />
+									<Icon icon="material-symbols:delete-sweep-outline-rounded" class="text-[length:var(--chat-fs-icon-sm,0.9rem)]" />
 								{/if}
 							</button>
 							<button
@@ -570,7 +570,7 @@ $effect(() => {
 								{#if busy && working?.action === "delete"}
 									<span class="chat-history-spin h-3 w-3 rounded-full border-2 border-red-500/25 border-t-red-500"></span>
 								{:else}
-									<Icon icon="material-symbols:delete-outline-rounded" class="text-[0.9rem]" />
+									<Icon icon="material-symbols:delete-outline-rounded" class="text-[length:var(--chat-fs-icon-sm,0.9rem)]" />
 								{/if}
 							</button>
 						</div>
@@ -580,17 +580,17 @@ $effect(() => {
 						<!-- 按会话的分享 / 导出。先露隐私提示再给按钮：会话里可能有人名、
 						     住址、内部链接，导出去就是一份可以随便转发的文件 -->
 						<div class="chat-share-panel mx-1 mb-1 mt-1 rounded-xl px-2.5 py-2">
-							<p class="text-[0.68rem] leading-snug text-black/55 dark:text-white/60">
+							<p class="text-[length:var(--chat-fs-caption,0.68rem)] leading-snug text-black/55 dark:text-white/60">
 								会话可能含个人信息，导出的文件由你自己保管。会话只在这台设备的浏览器里，
 								<span class="text-black/45 dark:text-white/45">没有可分享的链接</span>。
 							</p>
-							<div class="mt-1.5 flex items-center gap-1.5 text-[0.68rem]">
+							<div class="mt-1.5 flex items-center gap-1.5 text-[length:var(--chat-fs-caption,0.68rem)]">
 								<button
 									class="flex flex-1 items-center justify-center gap-1 rounded-full bg-[var(--primary)] px-2 py-1 font-medium text-white transition hover:opacity-90 dark:text-black/70"
 									title="下载成 .md 文件（图片不导出；可能含个人信息）"
 									onclick={() => runShare(c.id, "markdown")}
 								>
-									<Icon icon="material-symbols:file-save-outline-rounded" class="text-[0.85rem]" />
+									<Icon icon="material-symbols:file-save-outline-rounded" class="text-[length:var(--chat-fs-icon-sm,0.85rem)]" />
 									导出 Markdown
 								</button>
 								<button
@@ -598,7 +598,7 @@ $effect(() => {
 									title="用会话标题生成一张分享卡片图（卡片上只有标题、工具与日期）"
 									onclick={() => runShare(c.id, "card")}
 								>
-									<Icon icon="material-symbols:image-outline-rounded" class="text-[0.85rem]" />
+									<Icon icon="material-symbols:image-outline-rounded" class="text-[length:var(--chat-fs-icon-sm,0.85rem)]" />
 									生成分享图
 								</button>
 							</div>
@@ -607,7 +607,7 @@ $effect(() => {
 
 					{#if confirming?.id === c.id}
 						<div
-							class="mx-1 mb-1 mt-1 flex items-center gap-2 rounded-xl px-2.5 py-2 text-[0.68rem] {confirming.action === 'delete'
+							class="mx-1 mb-1 mt-1 flex items-center gap-2 rounded-xl px-2.5 py-2 text-[length:var(--chat-fs-caption,0.68rem)] {confirming.action === 'delete'
 								? 'bg-red-500/10 text-red-500'
 								: 'bg-amber-500/10 text-amber-700 dark:text-amber-300'}"
 						>
@@ -628,7 +628,7 @@ $effect(() => {
 	</div>
 
 	<div class="border-t border-black/5 px-3 py-2.5 dark:border-white/10">
-		<p class="text-[0.66rem] leading-relaxed text-black/35 dark:text-white/35">
+		<p class="text-[length:var(--chat-fs-caption,0.66rem)] leading-relaxed text-black/35 dark:text-white/35">
 			会话只保存在这台设备的浏览器里；别的会话在跑也能随时切过去。
 		</p>
 	</div>
@@ -683,11 +683,11 @@ $effect(() => {
 		opacity: 1;
 	}
 
-	/* 给三个动作按钮让位：移动端 <html> 是 text-[12px]，h-6 w-6 只有 18px，
-	   三个 18 + 两道 2px 间隙 + right-1 的 4px = 58px，取 72px 留点余量。
-	   写 px 不写 rem —— 4.75rem 在这个根字号下只有 57px，标题会钻到按钮底下。 */
+	/* 给四个动作按钮让位：桌面 24px + 2px 间隙 + right-1 4px = 110px；
+	   触屏下按钮 (ChatPanel 的 pointer: coarse 规则) 撑到 36px，这里按 152px 留出宽度，
+	   标题末尾才不会被按钮盖住。写 px 不写 rem，不受 12px 根字号影响。 */
 	.chat-history-title {
-		padding-right: 72px;
+		padding-right: 152px;
 	}
 
 	@media (hover: hover) and (pointer: fine) {
@@ -721,10 +721,28 @@ $effect(() => {
 
 	/* iOS 对 font-size < 16px 的输入框会在聚焦时整页放大且不缩回。
 	   重命名框只在会话抽屉里出现，判据和面板输入框保持一致（pointer: coarse）。
-	   必须写 px：<html> 在移动端是 text-[12px]，1rem 只有 12px。 */
+	   必须写 px：<html> 在移动端是 text-[12px]，1rem 只有 12px。
+
+	   同一段里把触屏上的行内动作按钮与抽屉按钮撑到 36–40px：
+	   h-6 w-6 在 12px 根字号下只有 18px，按不准。 */
 	@media (pointer: coarse) {
 		.chat-history-rename {
 			font-size: 16px;
+		}
+
+		.chat-history-actions button {
+			width: 36px;
+			height: 36px;
+		}
+
+		.chat-history-actions button :global(svg) {
+			width: 18px;
+			height: 18px;
+		}
+
+		.chat-history-head-close {
+			width: 38px;
+			height: 38px;
 		}
 	}
 

@@ -161,9 +161,9 @@ $effect(() => () => unlockScroll());
 					href={src}
 					target="_blank"
 					rel="noopener noreferrer"
-					class="pointer-events-auto flex h-[44px] items-center gap-1.5 rounded-full bg-white/15 px-3.5 text-[0.8rem] font-medium text-white transition hover:bg-white/25"
+					class="pointer-events-auto flex h-[44px] items-center gap-1.5 rounded-full bg-white/15 px-3.5 text-[length:var(--chat-fs-ui,0.8rem)] font-medium text-white transition hover:bg-white/25"
 				>
-					<Icon icon="material-symbols:open-in-new-rounded" class="text-[1.05rem]" />
+					<Icon icon="material-symbols:open-in-new-rounded" class="text-[length:var(--chat-fs-icon,1.05rem)]" />
 					原图
 				</a>
 			{/if}
@@ -175,7 +175,7 @@ $effect(() => () => unlockScroll());
 				onclick={onclose}
 				class="pointer-events-auto flex h-[44px] w-[44px] items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
 			>
-				<Icon icon="material-symbols:close-rounded" class="text-[1.4rem]" />
+				<Icon icon="material-symbols:close-rounded" class="text-[length:var(--chat-fs-icon-xl,1.4rem)]" />
 			</button>
 		</div>
 
@@ -203,7 +203,7 @@ $effect(() => () => unlockScroll());
 					onclick={() => go(-1)}
 					class="absolute left-2 flex h-[44px] w-[44px] items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25 disabled:opacity-25 disabled:hover:bg-white/15"
 				>
-					<Icon icon="material-symbols:chevron-left-rounded" class="text-[1.6rem]" />
+					<Icon icon="material-symbols:chevron-left-rounded" class="text-[length:var(--chat-fs-icon-xl,1.6rem)]" />
 				</button>
 				<button
 					type="button"
@@ -213,13 +213,13 @@ $effect(() => () => unlockScroll());
 					onclick={() => go(1)}
 					class="absolute right-2 flex h-[44px] w-[44px] items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25 disabled:opacity-25 disabled:hover:bg-white/15"
 				>
-					<Icon icon="material-symbols:chevron-right-rounded" class="text-[1.6rem]" />
+					<Icon icon="material-symbols:chevron-right-rounded" class="text-[length:var(--chat-fs-icon-xl,1.6rem)]" />
 				</button>
 			{/if}
 		</div>
 
 		{#if label}
-			<p class="pointer-events-none absolute bottom-4 text-[0.78rem] font-medium tabular-nums text-white/80">
+			<p class="pointer-events-none absolute bottom-4 text-[length:var(--chat-fs-ui,0.78rem)] font-medium tabular-nums text-white/80">
 				{label}
 			</p>
 		{/if}
