@@ -16,6 +16,7 @@ import {
 	removeConversation,
 	renameConversation,
 	touchConversation,
+	toolTraceFromParts,
 	truncateBefore,
 	upsertConversation,
 } from "@utils/chat-core";
@@ -1597,11 +1598,19 @@ async function post(
 			throw new Error("连接中断，请重试");
 
 		const text = sessionStore.turnText(turn.parts).trim();
+		// 这一轮的工具轨迹随 assistant 回灌，下一轮模型才记得读过/搜过什么。
+		// 提取与体积控制（≤8 条、content ≤1400、整轮 ≤6000）在 chat-core 的纯函数里
+		const toolTrace = toolTraceFromParts(turn.parts);
 		if (text)
 			sessionStore.patch(sessionId, (rt) => {
-				rt.mirror = pushMirror(rt.mirror, { role: "assistant", content: text });
+				rt.mirror = pushMirror(rt.mirror, {
+					role: "assistant",
+					content: text,
+					...(toolTrace ? { toolTrace } : {}),
+				});
 			});
 		else
+			// 只出卡片不说话的那轮不进 mirror（对齐约定，见 chat-core 的截断计划）
 			turn.parts.push({
 				kind: "text",
 				content: "（这次没有回答，换个说法再问问？）",
@@ -1613,11 +1622,14 @@ async function post(
 			// 中止那轮不挂追问：用户是主动不要这段回答了，再推「接着问」不合时宜
 			turn.aborted = true;
 			const text = sessionStore.turnText(turn.parts).trim();
+			// 中止那轮如果已经跑过工具，同样把轨迹带上（模型下一轮还能接着用）
+			const toolTrace = toolTraceFromParts(turn.parts);
 			if (text)
 				sessionStore.patch(sessionId, (rt) => {
 					rt.mirror = pushMirror(rt.mirror, {
 						role: "assistant",
 						content: text,
+						...(toolTrace ? { toolTrace } : {}),
 					});
 				});
 		} else {
@@ -2100,14 +2112,21 @@ async function restore(sessionId = currentId) {
 			return;
 		sessionStore.patch(sessionId, (rt) => {
 			rt.msgs = restored;
-			rt.mirror = restored.map((m) =>
-				m.role === "user"
-					? { role: "user" as const, content: m.content }
-					: {
-							role: "assistant" as const,
-							content: sessionStore.turnText(m.parts),
-						},
-			);
+			rt.mirror = restored.map((m) => {
+				if (m.role === "user")
+					return {
+						role: "user" as const,
+						content: m.content,
+						...(m.images?.length ? { images: m.images } : {}),
+					};
+				// 回放出来的 assistant 轮若带工具片段，同样提取轨迹回灌（老数据无片段则原样）
+				const toolTrace = toolTraceFromParts(m.parts);
+				return {
+					role: "assistant" as const,
+					content: sessionStore.turnText(m.parts),
+					...(toolTrace ? { toolTrace } : {}),
+				};
+			});
 		});
 		// 旧数据迁移过来的占位标题，回放成功后用首条用户消息回填
 		const entry = conversations.find((c) => c.id === sessionId);

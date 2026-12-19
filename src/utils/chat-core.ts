@@ -343,11 +343,103 @@ export function nextStatus(opts: {
 	return opts.queued > 0 ? "streaming" : "idle";
 }
 
-/** 回灌给 `/assistant` 的一轮（只有 user / assistant 文字，工具片段不入历史） */
+/**
+ * 一条工具轨迹：assistant 轮里调用过什么、结果大概是什么。
+ * 随 assistant turn 回灌给 `/assistant`，让模型下一轮记得上一轮读过 / 搜过什么。
+ * 后端会再清洗一遍（≤8 条 / 单条 content ≤1500 / 整轮 ≤6000 字符），这里先做同样的瘦身。
+ */
+export interface MirrorToolTrace {
+	name: string;
+	args?: string;
+	summary?: string;
+	ok?: boolean;
+	content?: string;
+}
+
+/** 回灌给 `/assistant` 的一轮（user / assistant 文字 + 可选 images / toolTrace） */
 export interface MirrorTurn {
 	role: "user" | "assistant";
 	content: string;
 	images?: string[];
+	/** 仅 assistant 可能带：这一轮的工具调用轨迹（随轮次回传，见 toolTraceFromParts） */
+	toolTrace?: MirrorToolTrace[];
+}
+
+// 工具轨迹瘦身上限：与后端清洗规则保持一致，避免请求体被历史工具结果撑爆。
+const TRACE_MAX_ENTRIES = 8;
+const TRACE_CONTENT_MAX = 1400;
+const TRACE_ARGS_MAX = 600;
+const TRACE_SUMMARY_MAX = 300;
+const TRACE_TOTAL_MAX = 6000;
+const TRUNC_MARK = "…（已截断）";
+
+/** 工具片段的最小形状（`chat-session.svelte.ts` 的 ToolPart 与 RestoredPart 都满足它） */
+export interface ToolTraceSourcePart {
+	kind: string;
+	name?: unknown;
+	args?: unknown;
+	summary?: unknown;
+	status?: unknown;
+	content?: unknown;
+	ok?: unknown;
+}
+
+function clipText(value: unknown, max: number): string | undefined {
+	if (typeof value !== "string") return undefined;
+	return value.length > max ? value.slice(0, max) + TRUNC_MARK : value;
+}
+
+/**
+ * 从一轮 assistant 的 `parts` 里提取工具轨迹并做体积控制。
+ *
+ * - 只取 `kind === "tool"`；文本片段不算轨迹。
+ * - `ok`：有显式 `ok` 布尔就照它（`/history` 回放出来的形状）；否则按
+ *   `status !== "error"`（运行时的 ToolPart 形状）。运行中的也按成功处理，与中止那轮落 mirror 一致。
+ * - 超过 8 条丢掉最旧的，保留最近 8 条（越新的工具结果对下一轮越有用）。
+ * - 单条字段分别截断，再按整轮 6000 字符预算从最旧开始丢，保证不超过。
+ *
+ * 没有工具片段时返回 `undefined`，调用方据此不写 `toolTrace` 字段（保持老形状）。
+ */
+export function toolTraceFromParts(
+	parts: readonly ToolTraceSourcePart[] | null | undefined,
+): MirrorToolTrace[] | undefined {
+	if (!Array.isArray(parts) || !parts.length) return undefined;
+	const entries: MirrorToolTrace[] = [];
+	for (const p of parts) {
+		if (!p || p.kind !== "tool") continue;
+		const name = typeof p.name === "string" ? p.name.trim() : "";
+		if (!name) continue;
+		const entry: MirrorToolTrace = { name };
+		const args = clipText(p.args, TRACE_ARGS_MAX);
+		if (args !== undefined) entry.args = args;
+		const summary = clipText(p.summary, TRACE_SUMMARY_MAX);
+		if (summary !== undefined) entry.summary = summary;
+		if (typeof p.ok === "boolean") entry.ok = p.ok;
+		else if (typeof p.status === "string")
+			entry.ok = p.status !== "error" && p.status !== "failed";
+		const content = clipText(p.content, TRACE_CONTENT_MAX);
+		if (content !== undefined) entry.content = content;
+		entries.push(entry);
+	}
+	if (!entries.length) return undefined;
+
+	// 只留最近 8 条
+	let kept = entries.length > TRACE_MAX_ENTRIES
+		? entries.slice(entries.length - TRACE_MAX_ENTRIES)
+		: entries;
+
+	// 整轮字符预算：超了从最旧的开始丢（保留最新）
+	const sizeOf = (e: MirrorToolTrace) =>
+		e.name.length +
+		(e.args?.length ?? 0) +
+		(e.summary?.length ?? 0) +
+		(e.content?.length ?? 0);
+	let total = kept.reduce((sum, e) => sum + sizeOf(e), 0);
+	while (total > TRACE_TOTAL_MAX && kept.length > 1) {
+		total -= sizeOf(kept[0]);
+		kept = kept.slice(1);
+	}
+	return kept;
 }
 
 /**
