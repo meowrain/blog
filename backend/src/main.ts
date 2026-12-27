@@ -8,7 +8,10 @@ import { AppLogger } from './common/app-logger';
 import { HTTP } from './common/constants';
 import { createApiAuthMiddleware } from './common/api-auth.middleware';
 import { GlobalHttpExceptionFilter } from './common/http-exception.filter';
-import { runInRequestContext, sanitizeRequestId } from './common/request-context';
+import {
+  runInRequestContext,
+  sanitizeRequestId,
+} from './common/request-context';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -30,7 +33,8 @@ async function bootstrap() {
   // immediately, so these must come first: otherwise a rejected or oversized request
   // never reaches the id middleware and its error is logged without one.
   app.use((req: Request, res: Response, next: NextFunction) => {
-    const requestId = sanitizeRequestId(req.headers['x-request-id']) ?? randomUUID();
+    const requestId =
+      sanitizeRequestId(req.headers['x-request-id']) ?? randomUUID();
     req.requestId = requestId;
     res.setHeader('x-request-id', requestId);
     runInRequestContext({ requestId }, () => next());
@@ -39,7 +43,10 @@ async function bootstrap() {
   app.use(createApiAuthMiddleware(HTTP.API_TOKEN));
 
   app.useBodyParser('json', { limit: HTTP.MAX_BODY_SIZE });
-  app.useBodyParser('urlencoded', { limit: HTTP.MAX_BODY_SIZE, extended: true });
+  app.useBodyParser('urlencoded', {
+    limit: HTTP.MAX_BODY_SIZE,
+    extended: true,
+  });
 
   app.useGlobalPipes(
     new ValidationPipe({

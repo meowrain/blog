@@ -1,4 +1,3 @@
-import { IndexedArticle } from './content-index.service';
 import { LIMITS } from './constants';
 
 export interface PageQuery {
@@ -39,11 +38,19 @@ export function clampLimit(
 export function resolvePage(query: PageQuery): { page: number; limit: number } {
   return {
     page: clampInt(query.page, 1, Number.MAX_SAFE_INTEGER),
-    limit: clampInt(query.limit, LIMITS.DEFAULT_PAGE_LIMIT, LIMITS.MAX_PAGE_LIMIT),
+    limit: clampInt(
+      query.limit,
+      LIMITS.DEFAULT_PAGE_LIMIT,
+      LIMITS.MAX_PAGE_LIMIT,
+    ),
   };
 }
 
-export function paginate<T>(items: T[], page: number, limit: number): PagedResult<T> {
+export function paginate<T>(
+  items: T[],
+  page: number,
+  limit: number,
+): PagedResult<T> {
   const startIndex = (page - 1) * limit;
   return {
     data: items.slice(startIndex, startIndex + limit),
@@ -54,18 +61,28 @@ export function paginate<T>(items: T[], page: number, limit: number): PagedResul
   };
 }
 
+/** Minimal shape needed by the shared date ordering helpers. */
+export interface DatedItem {
+  relativePath: string;
+  frontmatter: { published: string; updated?: string };
+}
+
 /**
  * Newest first. Timestamps are parsed once up front instead of on every
  * comparison, and the path breaks ties so two pages never disagree.
  */
-export function sortByPublishedDesc(items: IndexedArticle[]): IndexedArticle[] {
+export function sortByPublishedDesc<T extends DatedItem>(items: T[]): T[] {
   const ranks = new Map<string, number>();
   for (const item of items) {
-    ranks.set(item.relativePath, new Date(item.frontmatter.published).getTime() || 0);
+    ranks.set(
+      item.relativePath,
+      new Date(item.frontmatter.published).getTime() || 0,
+    );
   }
 
   return items.sort((a, b) => {
-    const delta = (ranks.get(b.relativePath) ?? 0) - (ranks.get(a.relativePath) ?? 0);
+    const delta =
+      (ranks.get(b.relativePath) ?? 0) - (ranks.get(a.relativePath) ?? 0);
     return delta || a.relativePath.localeCompare(b.relativePath);
   });
 }

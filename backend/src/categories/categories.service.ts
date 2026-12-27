@@ -8,9 +8,16 @@ import {
 import path from 'path';
 import { FileService } from '../common/file.service';
 import { FrontmatterService } from '../common/frontmatter.service';
-import { ContentIndexService, IndexedArticle } from '../common/content-index.service';
+import {
+  ContentIndexService,
+  IndexedArticle,
+} from '../common/content-index.service';
 import { LIMITS } from '../common/constants';
-import { BatchOutcome, MutationResultDto, runBatch } from '../common/batch.util';
+import {
+  BatchOutcome,
+  MutationResultDto,
+  runBatch,
+} from '../common/batch.util';
 import { PageQueryDto } from '../common/page-query.dto';
 import {
   paginate,
@@ -19,6 +26,7 @@ import {
   sortByPublishedDesc,
 } from '../common/pagination.util';
 import {
+  CATEGORY_DISPLAY_SEPARATOR,
   categoryOf,
   isInCategory,
   isValidCategoryPath,
@@ -26,7 +34,10 @@ import {
   replacePathPrefix,
   toDisplayCategory,
 } from '../common/path.util';
-import { ArticleListItemDto, toArticleListItem } from '../articles/dto/article.dto';
+import {
+  ArticleListItemDto,
+  toArticleListItem,
+} from '../articles/dto/article.dto';
 import { CategoryDto, CategoryTreeDto } from './dto/category.dto';
 
 interface CategoryNode {
@@ -58,7 +69,8 @@ export class CategoriesService {
    * created one stays visible (count 0) instead of disappearing.
    */
   async findAll(): Promise<CategoryDto[]> {
-    const { categories, directories } = await this.contentIndexService.aggregate();
+    const { categories, directories } =
+      await this.contentIndexService.aggregate();
     const merged = new Map<string, number>(categories);
     for (const directory of directories) {
       if (!merged.has(directory)) {
@@ -149,7 +161,9 @@ export class CategoriesService {
       throw new BadRequestException('Category path must not be empty');
     }
     if (!isValidCategoryPath(target)) {
-      throw new BadRequestException(`Category path contains invalid characters: ${target}`);
+      throw new BadRequestException(
+        `Category path contains invalid characters: ${target}`,
+      );
     }
 
     // A file anywhere along the path would block mkdir with an opaque error.
@@ -211,8 +225,10 @@ export class CategoriesService {
       // Each article's own destination directory, so a moved subtree keeps its
       // frontmatter in sync instead of collapsing onto the renamed parent.
       const display = toDisplayCategory(categoryOf(targetPath));
-      await this.fileService.moveAndUpdate(item.relativePath, targetPath, (markdown) =>
-        this.withCategory(markdown, display),
+      await this.fileService.moveAndUpdate(
+        item.relativePath,
+        targetPath,
+        (markdown) => this.withCategory(markdown, display, from),
       );
     });
 
@@ -258,14 +274,18 @@ export class CategoriesService {
       );
     }
     if (to === category.path) {
-      throw new BadRequestException(`Target category is the category being deleted: "${to}"`);
+      throw new BadRequestException(
+        `Target category is the category being deleted: "${to}"`,
+      );
     }
 
     const display = toDisplayCategory(to);
     const result = await this.run(items, async (item) => {
       const targetPath = `${to}/${path.posix.basename(item.relativePath)}`;
-      await this.fileService.moveAndUpdate(item.relativePath, targetPath, (markdown) =>
-        this.withCategory(markdown, display),
+      await this.fileService.moveAndUpdate(
+        item.relativePath,
+        targetPath,
+        (markdown) => this.withCategory(markdown, display, category.path),
       );
     });
     await this.pruneEmptyDirs(category.path);
@@ -296,13 +316,52 @@ export class CategoriesService {
 
   private async itemsIn(categoryPath: string): Promise<IndexedArticle[]> {
     const items = await this.contentIndexService.getItems();
-    return items.filter((item) => isInCategory(item.relativePath, categoryPath));
+    return items.filter((item) =>
+      isInCategory(item.relativePath, categoryPath),
+    );
   }
 
-  /** Rewrite `category` only, so an unrelated edit cannot be dropped by a stale body. */
-  private withCategory(markdown: string, display: string): string {
+  /**
+   * Rewrite `category` only, so an unrelated edit cannot be dropped by a stale body.
+   *
+   * Articles with several categories keep their other entries: only the entry
+   * whose path matches the old directory (or the single string) is replaced.
+   */
+  private withCategory(
+    markdown: string,
+    display: string,
+    previousDir = '',
+  ): string {
     const parsed = this.frontmatterService.parseFrontmatter(markdown);
-    if (parsed.frontmatter.category === display) {
+    const current = parsed.frontmatter.category;
+    if (Array.isArray(current)) {
+      const previousPath = normalizeCategoryPath(previousDir);
+      let changed = false;
+      const next = current.map((entry) => {
+        const entryPath = normalizeCategoryPath(
+          entry.replace(
+            new RegExp(
+              `^${CATEGORY_DISPLAY_SEPARATOR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+            ),
+            '',
+          ),
+        );
+        const matches =
+          entryPath === previousPath ||
+          normalizeCategoryPath(entry) === previousPath;
+        if (matches) {
+          changed = true;
+          return display;
+        }
+        return entry;
+      });
+      if (!changed) {
+        return markdown;
+      }
+      parsed.frontmatter.category = next;
+      return this.frontmatterService.writeFrontmatter(parsed);
+    }
+    if (current === display) {
       return markdown;
     }
     parsed.frontmatter.category = display;
@@ -318,7 +377,8 @@ export class CategoriesService {
       LIMITS.BULK_CONCURRENCY,
       (item) => item.relativePath,
       mutate,
-      (failedPath, reason) => this.logger.warn(`Failed on ${failedPath}: ${reason}`),
+      (failedPath, reason) =>
+        this.logger.warn(`Failed on ${failedPath}: ${reason}`),
     );
   }
 

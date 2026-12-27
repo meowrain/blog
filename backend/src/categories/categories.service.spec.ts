@@ -1,9 +1,16 @@
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { CategoriesService } from './categories.service';
 import { FileService } from '../common/file.service';
-import { FrontmatterService, ParsedArticle } from '../common/frontmatter.service';
+import {
+  FrontmatterService,
+  ParsedArticle,
+} from '../common/frontmatter.service';
 import { ContentIndexService } from '../common/content-index.service';
 import { PATHS } from '../common/constants';
 
@@ -35,6 +42,9 @@ describe('CategoriesService', () => {
         published,
         description: '',
         image: '',
+        thumb: '',
+        pinned: false,
+        series: '',
         tags: [],
         category,
         draft: false,
@@ -42,7 +52,10 @@ describe('CategoriesService', () => {
       },
       content: '# body\n',
     };
-    await fileService.writeFile(relativePath, frontmatterService.writeFrontmatter(parsed));
+    await fileService.writeFile(
+      relativePath,
+      frontmatterService.writeFrontmatter(parsed),
+    );
   };
 
   const categoryOf = async (relativePath: string): Promise<string> => {
@@ -50,7 +63,8 @@ describe('CategoriesService', () => {
       path.join(PATHS.POSTS_DIR, ...relativePath.split('/')),
       'utf-8',
     );
-    return frontmatterService.parseFrontmatter(raw).frontmatter.category;
+    return frontmatterService.parseFrontmatter(raw).frontmatter
+      .category as string;
   };
 
   beforeEach(async () => {
@@ -69,8 +83,16 @@ describe('CategoriesService', () => {
 
   describe('reads', () => {
     beforeEach(async () => {
-      await seed('Java/Spring/One.md', 'Java > Spring', '2024-03-01T00:00:00.000Z');
-      await seed('Java/Spring/Two.md', 'Java > Spring', '2024-01-01T00:00:00.000Z');
+      await seed(
+        'Java/Spring/One.md',
+        'Java > Spring',
+        '2024-03-01T00:00:00.000Z',
+      );
+      await seed(
+        'Java/Spring/Two.md',
+        'Java > Spring',
+        '2024-01-01T00:00:00.000Z',
+      );
       await seed('Java/Gin.md', 'Java');
       await seed('Loose.md', '');
     });
@@ -80,7 +102,12 @@ describe('CategoriesService', () => {
 
       expect(categories).toEqual([
         { name: 'Java', path: 'Java', articleCount: 3, parent: undefined },
-        { name: 'Spring', path: 'Java/Spring', articleCount: 2, parent: 'Java' },
+        {
+          name: 'Spring',
+          path: 'Java/Spring',
+          articleCount: 2,
+          parent: 'Java',
+        },
       ]);
     });
 
@@ -93,7 +120,12 @@ describe('CategoriesService', () => {
           path: 'Java',
           articleCount: 3,
           children: [
-            { name: 'Spring', path: 'Java/Spring', articleCount: 2, children: [] },
+            {
+              name: 'Spring',
+              path: 'Java/Spring',
+              articleCount: 2,
+              children: [],
+            },
           ],
         },
       ]);
@@ -103,7 +135,9 @@ describe('CategoriesService', () => {
       expect((await service.findOne('Spring')).path).toBe('Java/Spring');
       expect((await service.findOne(' Java/Spring ')).path).toBe('Java/Spring');
       // Category paths are case-sensitive, unlike tags, which are not.
-      await expect(service.findOne('spring')).rejects.toThrow(NotFoundException);
+      await expect(service.findOne('spring')).rejects.toThrow(
+        NotFoundException,
+      );
     });
 
     it('refuses to guess between two categories sharing a name', async () => {
@@ -131,7 +165,12 @@ describe('CategoriesService', () => {
     it('creates a nested directory and lists it with a count of 0', async () => {
       const created = await service.create('Java/JUC');
 
-      expect(created).toEqual({ name: 'JUC', path: 'Java/JUC', articleCount: 0, parent: 'Java' });
+      expect(created).toEqual({
+        name: 'JUC',
+        path: 'Java/JUC',
+        articleCount: 0,
+        parent: 'Java',
+      });
       expect(await exists('Java/JUC')).toBe(true);
       expect(await service.findAll()).toEqual([
         { name: 'Java', path: 'Java', articleCount: 0, parent: undefined },
@@ -149,7 +188,9 @@ describe('CategoriesService', () => {
       await expect(service.create('')).rejects.toThrow(BadRequestException);
       await expect(service.create(' / ')).rejects.toThrow(BadRequestException);
       await expect(service.create('a<b')).rejects.toThrow(BadRequestException);
-      await expect(service.create('a/../b')).rejects.toThrow(BadRequestException);
+      await expect(service.create('a/../b')).rejects.toThrow(
+        BadRequestException,
+      );
     });
 
     it('refuses to shadow an existing file', async () => {
@@ -158,7 +199,9 @@ describe('CategoriesService', () => {
       await seed('Java', 'Java');
 
       await expect(service.create('Java')).rejects.toThrow(ConflictException);
-      await expect(service.create('Java/JUC')).rejects.toThrow(ConflictException);
+      await expect(service.create('Java/JUC')).rejects.toThrow(
+        ConflictException,
+      );
       expect(await exists('Java')).toBe(true);
     });
 
@@ -179,7 +222,12 @@ describe('CategoriesService', () => {
     it('matches the category prefix at the start of the path only', async () => {
       const result = await service.rename('Bar', 'Kotlin');
 
-      expect(result).toMatchObject({ total: 2, count: 2, skipped: 0, failed: 0 });
+      expect(result).toMatchObject({
+        total: 2,
+        count: 2,
+        skipped: 0,
+        failed: 0,
+      });
       expect(await exists('Kotlin/One.md')).toBe(true);
       expect(await exists('Kotlin/Web/Two.md')).toBe(true);
       expect(await exists('Bar/One.md')).toBe(false);
@@ -197,7 +245,9 @@ describe('CategoriesService', () => {
     });
 
     it('rejects a rename onto itself', async () => {
-      await expect(service.rename('Bar', 'Bar')).rejects.toThrow(BadRequestException);
+      await expect(service.rename('Bar', 'Bar')).rejects.toThrow(
+        BadRequestException,
+      );
     });
   });
 
@@ -221,7 +271,10 @@ describe('CategoriesService', () => {
       await service.rename('Bar', 'Kotlin');
 
       expect(await exists('Pinned')).toBe(true);
-      expect((await service.findAll()).map((c) => c.path)).toEqual(['Kotlin', 'Pinned']);
+      expect((await service.findAll()).map((c) => c.path)).toEqual([
+        'Kotlin',
+        'Pinned',
+      ]);
     });
   });
 
@@ -239,15 +292,24 @@ describe('CategoriesService', () => {
     it('gathers every article into the target category', async () => {
       const result = await service.delete('Bar', 'Kotlin');
 
-      expect(result).toMatchObject({ total: 2, count: 2, skipped: 0, failed: 0 });
+      expect(result).toMatchObject({
+        total: 2,
+        count: 2,
+        skipped: 0,
+        failed: 0,
+      });
       expect(await exists('Kotlin/One.md')).toBe(true);
       expect(await categoryOf('Kotlin/One.md')).toBe('Kotlin');
       expect(await exists('Bar/One.md')).toBe(false);
     });
 
     it('treats a blank target as no decision given', async () => {
-      await expect(service.delete('Bar', '')).rejects.toThrow(BadRequestException);
-      await expect(service.delete('Bar', ' / ')).rejects.toThrow(BadRequestException);
+      await expect(service.delete('Bar', '')).rejects.toThrow(
+        BadRequestException,
+      );
+      await expect(service.delete('Bar', ' / ')).rejects.toThrow(
+        BadRequestException,
+      );
       expect(await exists('Bar/One.md')).toBe(true);
       expect(await exists('Bar/Web/Two.md')).toBe(true);
     });
@@ -262,7 +324,9 @@ describe('CategoriesService', () => {
     });
 
     it('refuses to move a category into itself', async () => {
-      await expect(service.delete('Bar', 'Bar')).rejects.toThrow(BadRequestException);
+      await expect(service.delete('Bar', 'Bar')).rejects.toThrow(
+        BadRequestException,
+      );
     });
 
     it('removes an empty category outright, without asking for a decision', async () => {
@@ -284,11 +348,75 @@ describe('CategoriesService', () => {
 
     it('stays away from an empty category that still holds other files', async () => {
       await fileService.createDirectory('Archive');
-      await fs.writeFile(path.join(PATHS.POSTS_DIR, 'Archive', 'cover.png'), 'x');
+      await fs.writeFile(
+        path.join(PATHS.POSTS_DIR, 'Archive', 'cover.png'),
+        'x',
+      );
 
       await service.delete('Archive');
 
       expect(await exists('Archive')).toBe(true);
     });
   });
+});
+
+describe('CategoriesService multi-category preservation', () => {
+  let fileService: FileService;
+  let frontmatterService: FrontmatterService;
+  let index: ContentIndexService;
+  let service: CategoriesService;
+
+  const seedMulti = async (relativePath: string): Promise<void> => {
+    await fileService.writeFile(
+      relativePath,
+      `---\ntitle: Multi\npublished: 2024-01-01\ntags: []\ncategory:\n  - Java > Old\n  - Go > Other\ndraft: false\nlang: ''\n---\n\nbody\n`,
+    );
+  };
+
+  const categoryOfFile = async (relativePath: string): Promise<unknown> => {
+    const raw = await fs.readFile(
+      path.join(PATHS.POSTS_DIR, ...relativePath.split('/')),
+      'utf-8',
+    );
+    return frontmatterService.parseFrontmatter(raw).frontmatter.category;
+  };
+
+  beforeEach(async () => {
+    await fs.rm(PATHS.POSTS_DIR, { recursive: true, force: true });
+    await fs.rm(PATHS.BACKUPS_DIR, { recursive: true, force: true });
+    await fs.mkdir(PATHS.POSTS_DIR, { recursive: true });
+    await fs.mkdir(PATHS.BACKUPS_DIR, { recursive: true });
+    fileService = new FileService();
+    frontmatterService = new FrontmatterService();
+    index = new ContentIndexService(fileService, frontmatterService);
+    service = new CategoriesService(fileService, frontmatterService, index);
+  });
+
+  afterEach(() => index.onModuleDestroy());
+
+  it('renames only the matching entry of an array category', async () => {
+    await seedMulti('Java/Old/Article.md');
+    await service.rename('Java/Old', 'Java/New');
+    expect(await categoryOfFile('Java/New/Article.md')).toEqual([
+      'Java > New',
+      'Go > Other',
+    ]);
+  });
+
+  it('keeps other categories when deleting a category and moving articles', async () => {
+    await seedMulti('Java/Old/Article.md');
+    await seedFile('Go/Keep.md');
+    await service.delete('Java/Old', 'Go/Keep');
+    expect(await categoryOfFile('Go/Keep/Article.md')).toEqual([
+      'Go > Keep',
+      'Go > Other',
+    ]);
+  });
+
+  const seedFile = async (relativePath: string): Promise<void> => {
+    await fileService.writeFile(
+      relativePath,
+      `---\ntitle: Keep\npublished: 2024-01-01\ntags: []\ncategory: Go > Keep\ndraft: false\nlang: ''\n---\n\nbody\n`,
+    );
+  };
 });

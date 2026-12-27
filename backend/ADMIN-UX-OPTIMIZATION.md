@@ -208,3 +208,15 @@
 **未开始**：#15 列表排序入口、#17/#18/#23/#26 视觉细节、#22 语言下拉、#24 版本号自动注入。
 
 **未验证的部分**：本环境没有可用的 Node 运行时，因此未执行 `build` / `tsc` / 真实起服务，后端改动只经过人工比对与前端行为侧验证；上述结论均来自浏览器内以 fetch mock 驱动的交互实测。同时浏览器无可用视口，**未做任何截图与响应式布局检查**。合并前请在本地 `pnpm build` 起服务，跑一遍真实删除 → 撤销、批量发布/转草稿、分类合并。
+
+---
+
+## 后续状态（2026-12-28：管理 UI 整体重做）
+
+原 `public/app.js`（约 2800 行、依赖 daisyUI / Tailwind CDN / CodeMirror / marked / highlight.js / Motion）已被移除，替换为零外网依赖的 ES Modules 管理台（`public/index.html` + `styles.css` + `js/`）：
+
+- **离线可用**：本地图标集 `js/icons.js`、本地 Markdown 渲染 + HTML 净化 `js/markdown.js`、自建 light/dark 设计系统 `styles.css`，不再加载任何 CDN / 外部字体；`pnpm build` 会把 `src/admin/public` 一并复制到 `dist/admin/public`。
+- **原未完成项已落地**：#15 列表排序（`published` / `updated` / `title` / `path` / `seriesOrder` 升降序）；#17 骨架屏 / 空态 / 错误态；#18 状态 badge 与置顶 / 系列标记；#20 模态框 Esc + 焦点陷阱；#22 语言下拉；#23 toast 类型与失败详情；#24 静态资源用 ETag / Last-Modified 而不是手工 `?v=`；#26 暗色细节与窄屏响应式。
+- **能力扩展**：总览、内容体检、碎碎念、项目、关于页、友链、赞助、站点配置（`src/config.ts` 安全读写），编辑器完整元数据（`updated` / `thumb` / `pinned` / `series` / `seriesOrder` / `seriesTotal`），共享 Markdown renderer 的阅读预览。
+- **图片上传**：改为后端代理 `POST /api/uploads/image`，图床地址与 Token 只存在于环境变量（`UPLOAD_ENDPOINT` / `UPLOAD_TOKEN`），未配置时前端禁用并说明。
+- **API_TOKEN**：管理页提供 Token 输入对话框（localStorage 持久化，所有请求自动带 `Authorization: Bearer`），`/admin/` 静态资源放行。

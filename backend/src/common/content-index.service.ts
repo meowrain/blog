@@ -47,7 +47,9 @@ export class ContentIndexService implements OnModuleDestroy {
     private readonly fileService: FileService,
     private readonly frontmatterService: FrontmatterService,
   ) {
-    this.stopMutationHook = this.fileService.onFileMutation(() => this.invalidate());
+    this.stopMutationHook = this.fileService.onFileMutation(() =>
+      this.invalidate(),
+    );
     // fs.watch keeps the event loop alive, so it stays off under jest.
     if (process.env.NODE_ENV !== 'test') {
       this.startWatcher();
@@ -148,22 +150,32 @@ export class ContentIndexService implements OnModuleDestroy {
       const key = this.normalizeKey(entry.relativePath);
       seen.add(key);
       const cached = this.cache.get(key);
-      return !cached || cached.mtimeMs !== entry.mtimeMs || cached.size !== entry.size;
+      return (
+        !cached ||
+        cached.mtimeMs !== entry.mtimeMs ||
+        cached.size !== entry.size
+      );
     });
 
-    await mapWithConcurrency(pending, LIMITS.BULK_CONCURRENCY, async (entry) => {
-      const key = this.normalizeKey(entry.relativePath);
-      try {
-        const frontmatter = await this.readFrontmatter(entry.relativePath);
-        this.cache.set(key, {
-          frontmatter,
-          mtimeMs: entry.mtimeMs,
-          size: entry.size,
-        });
-      } catch (error) {
-        this.logger.warn(`Skipped ${entry.relativePath}: ${error.message}`);
-      }
-    });
+    await mapWithConcurrency(
+      pending,
+      LIMITS.BULK_CONCURRENCY,
+      async (entry) => {
+        const key = this.normalizeKey(entry.relativePath);
+        try {
+          const frontmatter = await this.readFrontmatter(entry.relativePath);
+          this.cache.set(key, {
+            frontmatter,
+            mtimeMs: entry.mtimeMs,
+            size: entry.size,
+          });
+        } catch (error) {
+          this.logger.warn(
+            `Skipped ${entry.relativePath}: ${(error as Error).message}`,
+          );
+        }
+      },
+    );
 
     for (const key of this.cache.keys()) {
       if (!seen.has(key)) {
@@ -185,7 +197,9 @@ export class ContentIndexService implements OnModuleDestroy {
    * Parse only what the metadata needs: a head slice covers almost every article,
    * and the full document is only read for a frontmatter block that outgrows it.
    */
-  private async readFrontmatter(relativePath: string): Promise<ArticleFrontmatter> {
+  private async readFrontmatter(
+    relativePath: string,
+  ): Promise<ArticleFrontmatter> {
     const head = await this.fileService.readHead(relativePath);
 
     if (!this.frontmatterService.startsFrontmatter(head)) {
@@ -223,7 +237,7 @@ export class ContentIndexService implements OnModuleDestroy {
         this.watcher = null;
       });
     } catch (error) {
-      this.logger.warn(`File watcher unavailable: ${error.message}`);
+      this.logger.warn(`File watcher unavailable: ${(error as Error).message}`);
     }
   }
 }

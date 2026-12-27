@@ -1,9 +1,16 @@
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { TagsService } from './tags.service';
 import { FileService } from '../common/file.service';
-import { FrontmatterService, ParsedArticle } from '../common/frontmatter.service';
+import {
+  FrontmatterService,
+  ParsedArticle,
+} from '../common/frontmatter.service';
 import { ContentIndexService } from '../common/content-index.service';
 import { PATHS } from '../common/constants';
 
@@ -25,6 +32,9 @@ describe('TagsService', () => {
         published,
         description: '',
         image: '',
+        thumb: '',
+        pinned: false,
+        series: '',
         tags,
         category: '',
         draft: false,
@@ -32,7 +42,10 @@ describe('TagsService', () => {
       },
       content: '# body\n',
     };
-    await fileService.writeFile(relativePath, frontmatterService.writeFrontmatter(parsed));
+    await fileService.writeFile(
+      relativePath,
+      frontmatterService.writeFrontmatter(parsed),
+    );
   };
 
   const tagsOf = async (relativePath: string): Promise<string[]> => {
@@ -77,7 +90,10 @@ describe('TagsService', () => {
     });
 
     it('finds a tag regardless of the casing the caller used', async () => {
-      expect(await service.findOne('SPRING')).toEqual({ name: 'spring', count: 2 });
+      expect(await service.findOne('SPRING')).toEqual({
+        name: 'spring',
+        count: 2,
+      });
     });
 
     it('reports an unknown tag as not found', async () => {
@@ -130,7 +146,12 @@ describe('TagsService', () => {
 
       const result = await service.rename('spring', 'Spring');
 
-      expect(result).toMatchObject({ total: 2, count: 1, skipped: 1, failed: 0 });
+      expect(result).toMatchObject({
+        total: 2,
+        count: 1,
+        skipped: 1,
+        failed: 0,
+      });
       expect(await tagsOf('A.md')).toEqual(['Java', 'Spring']);
       expect(await tagsOf('B.md')).toEqual(['Spring', 'boot']);
     });
@@ -138,7 +159,9 @@ describe('TagsService', () => {
     it('rejects an empty target name', async () => {
       await seed('A.md', ['keep']);
 
-      await expect(service.rename('keep', '  ')).rejects.toThrow(BadRequestException);
+      await expect(service.rename('keep', '  ')).rejects.toThrow(
+        BadRequestException,
+      );
       expect(await tagsOf('A.md')).toEqual(['keep']);
     });
   });
@@ -150,7 +173,12 @@ describe('TagsService', () => {
 
       const result = await service.delete('x');
 
-      expect(result).toMatchObject({ total: 2, count: 2, skipped: 0, failed: 0 });
+      expect(result).toMatchObject({
+        total: 2,
+        count: 2,
+        skipped: 0,
+        failed: 0,
+      });
       expect(await tagsOf('A.md')).toEqual(['keep']);
       expect(await tagsOf('B.md')).toEqual([]);
       // Tags live in frontmatter only, so the last article removes the tag itself.
@@ -165,10 +193,21 @@ describe('TagsService', () => {
     });
 
     it('separates applied, already-done, and failed paths so the numbers add up', async () => {
-      const result = await service.bulkAdd('keep', ['A.md', 'B.md', 'Missing.md']);
+      const result = await service.bulkAdd('keep', [
+        'A.md',
+        'B.md',
+        'Missing.md',
+      ]);
 
-      expect(result).toMatchObject({ total: 3, count: 1, skipped: 1, failed: 1 });
-      expect(result.failures).toEqual([{ path: 'Missing.md', reason: expect.any(String) }]);
+      expect(result).toMatchObject({
+        total: 3,
+        count: 1,
+        skipped: 1,
+        failed: 1,
+      });
+      expect(result.failures).toHaveLength(1);
+      expect(result.failures[0]).toMatchObject({ path: 'Missing.md' });
+      expect(typeof result.failures[0].reason).toBe('string');
       expect(await tagsOf('B.md')).toEqual(['keep']);
     });
 
@@ -177,12 +216,19 @@ describe('TagsService', () => {
 
       const result = await service.bulkRemove('drop', ['A.md', 'B.md']);
 
-      expect(result).toMatchObject({ total: 2, count: 1, skipped: 1, failed: 0 });
+      expect(result).toMatchObject({
+        total: 2,
+        count: 1,
+        skipped: 1,
+        failed: 0,
+      });
       expect(await tagsOf('A.md')).toEqual(['keep']);
     });
 
     it('requires a tag name', async () => {
-      await expect(service.bulkAdd('  ', ['A.md'])).rejects.toThrow(BadRequestException);
+      await expect(service.bulkAdd('  ', ['A.md'])).rejects.toThrow(
+        BadRequestException,
+      );
     });
   });
 

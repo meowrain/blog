@@ -64,9 +64,9 @@ describe('isInCategory', () => {
 
 describe('replacePathPrefix', () => {
   it('rewrites a nested category subtree', () => {
-    expect(replacePathPrefix('Java/Spring/Article.md', 'Java/Spring', 'Kotlin/Ktor')).toBe(
-      'Kotlin/Ktor/Article.md',
-    );
+    expect(
+      replacePathPrefix('Java/Spring/Article.md', 'Java/Spring', 'Kotlin/Ktor'),
+    ).toBe('Kotlin/Ktor/Article.md');
   });
 
   it('is anchored, so a segment that only appears mid-path is left alone', () => {
@@ -78,30 +78,42 @@ describe('replacePathPrefix', () => {
   });
 
   it('moves an article out when the new prefix is the root', () => {
-    expect(replacePathPrefix('Java/Spring/Article.md', 'Java', '')).toBe('Spring/Article.md');
+    expect(replacePathPrefix('Java/Spring/Article.md', 'Java', '')).toBe(
+      'Spring/Article.md',
+    );
     expect(replacePathPrefix('Java/Article.md', 'Java', '')).toBe('Article.md');
   });
 
   it('matches the prefix case-sensitively, so casing stays as the author wrote it', () => {
-    expect(replacePathPrefix('java/Article.md', 'Java', 'Kotlin')).toBe('java/Article.md');
-    expect(replacePathPrefix('Java/Article.md', 'Java', 'Kotlin')).toBe('Kotlin/Article.md');
+    expect(replacePathPrefix('java/Article.md', 'Java', 'Kotlin')).toBe(
+      'java/Article.md',
+    );
+    expect(replacePathPrefix('Java/Article.md', 'Java', 'Kotlin')).toBe(
+      'Kotlin/Article.md',
+    );
   });
 
   it('never rewrites an article outside the category', () => {
     expect(replacePathPrefix('Java/Spring/Article.md', 'Java', 'Kotlin')).toBe(
       'Kotlin/Spring/Article.md',
     );
-    expect(replacePathPrefix('Go/Article.md', 'Java', 'Kotlin')).toBe('Go/Article.md');
+    expect(replacePathPrefix('Go/Article.md', 'Java', 'Kotlin')).toBe(
+      'Go/Article.md',
+    );
   });
 
   it('ignores an empty source prefix instead of prepending to every path', () => {
-    expect(replacePathPrefix('Java/Article.md', '', 'Kotlin')).toBe('Java/Article.md');
+    expect(replacePathPrefix('Java/Article.md', '', 'Kotlin')).toBe(
+      'Java/Article.md',
+    );
   });
 });
 
 describe('wildcardParam', () => {
   it('joins the segments Express 5 hands a named wildcard', () => {
-    expect(wildcardParam(['Java', 'JUC', 'Article.md'])).toBe('Java/JUC/Article.md');
+    expect(wildcardParam(['Java', 'JUC', 'Article.md'])).toBe(
+      'Java/JUC/Article.md',
+    );
   });
 
   it('passes through a single %2F-encoded segment', () => {

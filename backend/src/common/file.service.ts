@@ -8,13 +8,15 @@ import {
 import { promises as fs } from 'fs';
 import { randomUUID } from 'crypto';
 import path from 'path';
-import { PATHS, LIMITS } from './constants';
+import { PATHS, LIMITS, BACKUP_AREAS } from './constants';
 import { toPosix } from './path.util';
 
 export interface BackupItem {
   backupPath: string;
   sourcePath: string;
   action: 'write' | 'delete' | 'move';
+  /** Area the backup belongs to: '' for posts, '@notes', '@projects', ... */
+  area: string;
   size: number;
   createdAt: string;
 }
@@ -37,6 +39,25 @@ export class FileService {
   private readonly logger = new Logger(FileService.name);
   private readonly writeLocks = new Map<string, Promise<void>>();
   private readonly mutationListeners = new Set<FileMutationListener>();
+
+  /**
+   * Root path for this instance. Defaults to POSTS_DIR so every existing
+   * caller behaves as before; other content areas (notes, projects, config)
+   * use their own instance pointing at their directory.
+   */
+  constructor(
+    private readonly rootDir: string = PATHS.POSTS_DIR,
+    private readonly backupArea: string = BACKUP_AREAS.POSTS,
+  ) {}
+
+  /**
+   * Area-prefixed backup key for a file in this service. Posts have no prefix
+   * so backups created before multi-area support stay addressable.
+   */
+  private backupSourceKey(filePath: string): string {
+    const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    return this.backupArea ? `${this.backupArea}/${normalized}` : normalized;
+  }
 
   /**
    * Subscribe to successful mutations of any managed file.
@@ -93,7 +114,11 @@ export class FileService {
   async writeFile(filePath: string, content: string): Promise<void> {
     const validatedPath = this.validatePath(filePath);
     await this.withFileLock(validatedPath, async () => {
-      await this.backupAndWrite(validatedPath, filePath, content);
+      await this.backupAndWrite(
+        validatedPath,
+        this.backupSourceKey(filePath),
+        content,
+      );
     });
     this.notifyMutation(filePath);
   }
@@ -113,7 +138,11 @@ export class FileService {
       if (await this.exists(validatedPath)) {
         return;
       }
-      await this.backupAndWrite(validatedPath, filePath, content);
+      await this.backupAndWrite(
+        validatedPath,
+        this.backupSourceKey(filePath),
+        content,
+      );
       created = true;
     });
 
@@ -172,27 +201,36 @@ export class FileService {
 
     await this.ensureDir(path.dirname(validatedTarget));
 
-    await this.withFileLocks(isMove ? [validatedSource, validatedTarget] : [validatedTarget], async () => {
-      const current = await this.readOrThrow(validatedSource, sourcePath);
+    await this.withFileLocks(
+      isMove ? [validatedSource, validatedTarget] : [validatedTarget],
+      async () => {
+        const current = await this.readOrThrow(validatedSource, sourcePath);
 
-      if (isMove && (await this.exists(validatedTarget))) {
-        throw new ConflictException(`Target file already exists: ${targetPath}`);
-      }
-
-      const next = await mutator(current);
-
-      // One backup holding the pre-change content, so the move stays reversible.
-      await this.createBackup(validatedSource, sourcePath, isMove ? 'move' : 'write');
-      await this.atomicWrite(validatedTarget, next);
-
-      if (isMove) {
-        try {
-          await fs.unlink(validatedSource);
-        } catch {
-          // Already removed by a concurrent cleanup
+        if (isMove && (await this.exists(validatedTarget))) {
+          throw new ConflictException(
+            `Target file already exists: ${targetPath}`,
+          );
         }
-      }
-    });
+
+        const next = await mutator(current);
+
+        // One backup holding the pre-change content, so the move stays reversible.
+        await this.createBackup(
+          validatedSource,
+          this.backupSourceKey(sourcePath),
+          isMove ? 'move' : 'write',
+        );
+        await this.atomicWrite(validatedTarget, next);
+
+        if (isMove) {
+          try {
+            await fs.unlink(validatedSource);
+          } catch {
+            // Already removed by a concurrent cleanup
+          }
+        }
+      },
+    );
 
     this.notifyMutation(targetPath);
     if (isMove) {
@@ -208,7 +246,11 @@ export class FileService {
     let backupPath: string | null = null;
     await this.withFileLock(validatedPath, async () => {
       try {
-        backupPath = await this.createBackup(validatedPath, filePath, 'delete');
+        backupPath = await this.createBackup(
+          validatedPath,
+          this.backupSourceKey(filePath),
+          'delete',
+        );
         await fs.unlink(validatedPath);
       } catch {
         throw new NotFoundException(`File not found: ${filePath}`);
@@ -231,10 +273,16 @@ export class FileService {
 
     await this.withFileLocks([validatedSource, validatedTarget], async () => {
       try {
-        await this.createBackup(validatedSource, sourcePath, 'move');
+        await this.createBackup(
+          validatedSource,
+          this.backupSourceKey(sourcePath),
+          'move',
+        );
         await fs.rename(validatedSource, validatedTarget);
       } catch (error) {
-        throw new BadRequestException(`Failed to move file: ${error.message}`);
+        throw new BadRequestException(
+          `Failed to move file: ${(error as Error).message}`,
+        );
       }
     });
 
@@ -245,7 +293,7 @@ export class FileService {
   /**
    * List all markdown files in a directory (recursively), as POSTS_DIR-relative paths
    */
-  async listFiles(dirPath: string = PATHS.POSTS_DIR): Promise<string[]> {
+  async listFiles(dirPath: string = this.rootDir): Promise<string[]> {
     const entries = await this.listFilesWithStats(dirPath);
     return entries.map((entry) => entry.relativePath);
   }
@@ -255,7 +303,7 @@ export class FileService {
    * Lets callers cache parsed results per (path, mtime) without a second scan.
    */
   async listFilesWithStats(
-    dirPath: string = PATHS.POSTS_DIR,
+    dirPath: string = this.rootDir,
   ): Promise<FileEntry[]> {
     const validatedPath = this.validatePath(dirPath);
     const markdownFiles: FileEntry[] = [];
@@ -289,7 +337,7 @@ export class FileService {
           const stats = await fs.stat(fullPath);
           // Relative path is always taken from POSTS_DIR, never from dirPath
           markdownFiles.push({
-            relativePath: toPosix(path.relative(PATHS.POSTS_DIR, fullPath)),
+            relativePath: toPosix(path.relative(this.rootDir, fullPath)),
             mtimeMs: stats.mtimeMs,
             size: stats.size,
           });
@@ -332,12 +380,12 @@ export class FileService {
           continue;
         }
         const fullPath = path.join(currentPath, entry.name);
-        directories.push(toPosix(path.relative(PATHS.POSTS_DIR, fullPath)));
+        directories.push(toPosix(path.relative(this.rootDir, fullPath)));
         await scan(fullPath);
       }
     };
 
-    await scan(PATHS.POSTS_DIR);
+    await scan(this.rootDir);
     return directories;
   }
 
@@ -359,7 +407,7 @@ export class FileService {
    */
   async removeEmptyDirectoryTree(relativePath: string): Promise<boolean> {
     const validatedPath = this.validatePath(relativePath);
-    if (path.resolve(validatedPath) === path.resolve(PATHS.POSTS_DIR)) {
+    if (path.resolve(validatedPath) === path.resolve(this.rootDir)) {
       return false; // never remove the posts root itself
     }
     const removed = await this.pruneEmptyTree(validatedPath);
@@ -376,14 +424,14 @@ export class FileService {
    */
   async pruneEmptyDirectories(relativePath: string): Promise<void> {
     const validatedPath = this.validatePath(relativePath);
-    if (path.resolve(validatedPath) === path.resolve(PATHS.POSTS_DIR)) {
+    if (path.resolve(validatedPath) === path.resolve(this.rootDir)) {
       return; // never prune the posts root itself
     }
     if (!(await this.pruneEmptyTree(validatedPath))) {
       return;
     }
 
-    const postsRoot = path.resolve(PATHS.POSTS_DIR);
+    const postsRoot = path.resolve(this.rootDir);
     let current = path.dirname(validatedPath);
     while (current.startsWith(postsRoot + path.sep)) {
       if (!(await this.pruneEmptyTree(current))) {
@@ -431,7 +479,9 @@ export class FileService {
   }
 
   /** What sits at a POSTS_DIR-relative path, for create/delete preconditions. */
-  async pathKind(relativePath: string): Promise<'missing' | 'file' | 'directory'> {
+  async pathKind(
+    relativePath: string,
+  ): Promise<'missing' | 'file' | 'directory'> {
     const validatedPath = this.validatePath(relativePath);
     try {
       const stats = await fs.stat(validatedPath);
@@ -455,8 +505,8 @@ export class FileService {
    */
   async isPostsDirReadable(): Promise<boolean> {
     try {
-      await fs.access(PATHS.POSTS_DIR);
-      await fs.readdir(PATHS.POSTS_DIR);
+      await fs.access(this.rootDir);
+      await fs.readdir(this.rootDir);
       return true;
     } catch {
       return false;
@@ -473,16 +523,16 @@ export class FileService {
     if (path.isAbsolute(inputPath)) {
       resolvedPath = inputPath;
     } else {
-      // If path starts with POSTS_DIR or is relative, resolve against POSTS_DIR
-      resolvedPath = path.resolve(PATHS.POSTS_DIR, inputPath);
+      // If path starts with the root or is relative, resolve against it
+      resolvedPath = path.resolve(this.rootDir, inputPath);
     }
 
     // Normalize path to remove any '..' or '.'
     resolvedPath = path.normalize(resolvedPath);
 
-    // Ensure the resolved path is within POSTS_DIR (boundary match, not prefix
+    // Ensure the resolved path is within the root (boundary match, not prefix
     // match: /a/posts-evil would otherwise pass a startsWith('/a/posts') check)
-    const postsDirResolved = path.resolve(PATHS.POSTS_DIR);
+    const postsDirResolved = path.resolve(this.rootDir);
     const relativeToPosts = path.relative(postsDirResolved, resolvedPath);
 
     if (relativeToPosts.startsWith('..') || path.isAbsolute(relativeToPosts)) {
@@ -503,15 +553,24 @@ export class FileService {
       return null;
     }
 
-    const rel = path.relative(PATHS.BACKUPS_DIR, absolutePath).replace(/\\/g, '/');
+    const rel = path
+      .relative(PATHS.BACKUPS_DIR, absolutePath)
+      .replace(/\\/g, '/');
     const parts = rel.split('/');
     const action = (parts[1] as BackupItem['action']) ?? 'write';
-    const sourcePath = parts.slice(2).join('/').replace(/\.\d{8}T\d{6}Z\.bak$/, '');
+    const sourcePath = parts
+      .slice(2)
+      .join('/')
+      .replace(/\.\d{8}T\d{6}Z\.bak$/, '');
+    const area = sourcePath.startsWith('@')
+      ? sourcePath.split('/')[0]
+      : BACKUP_AREAS.POSTS;
 
     return {
       backupPath: rel,
       sourcePath,
       action,
+      area,
       size: stats.size,
       createdAt: stats.mtime.toISOString(),
     };
@@ -521,7 +580,9 @@ export class FileService {
    * Extract the creation timestamp encoded in a backup file name
    */
   private backupTimestamp(absolutePath: string): string {
-    return path.basename(absolutePath).match(/\.(\d{8}T\d{6}Z)\.bak$/)?.[1] ?? '';
+    return (
+      path.basename(absolutePath).match(/\.(\d{8}T\d{6}Z)\.bak$/)?.[1] ?? ''
+    );
   }
 
   /**
@@ -533,7 +594,12 @@ export class FileService {
   async listBackups(
     page = 1,
     limit = LIMITS.DEFAULT_PAGE_LIMIT,
-  ): Promise<{ data: BackupItem[]; total: number; page: number; limit: number }> {
+  ): Promise<{
+    data: BackupItem[];
+    total: number;
+    page: number;
+    limit: number;
+  }> {
     await this.ensureBackupsDir();
     const backupsRoot = path.resolve(PATHS.BACKUPS_DIR);
 
@@ -550,8 +616,8 @@ export class FileService {
     for (const dateDir of dateDirs) {
       let files: string[];
       try {
-        files = (await this.scanFiles(path.join(backupsRoot, dateDir))).filter((f) =>
-          f.endsWith('.bak'),
+        files = (await this.scanFiles(path.join(backupsRoot, dateDir))).filter(
+          (f) => f.endsWith('.bak'),
         );
       } catch {
         // Directory disappeared while scanning
@@ -587,9 +653,18 @@ export class FileService {
   }
 
   /**
-   * Restore one backup file back to posts directory
+   * Restore one backup file back to its area.
+   *
+   * Posts keep the historical unprefixed layout (`YYYYMMDD/action/<path>.bak`);
+   * other areas encode the area in the source path as `@area/<path>` and are
+   * routed to the matching directory. The current version is backed up first
+   * through the area's FileService, so a restore itself is reversible.
    */
-  async restoreBackup(backupPath: string): Promise<{ restoredPath: string }> {
+  async restoreBackup(
+    backupPath: string,
+    areas: Partial<Record<string, FileService>> = {},
+    sourcePathOverride?: string,
+  ): Promise<{ restoredPath: string }> {
     const safeBackupPath = backupPath.replace(/\\/g, '/').replace(/^\/+/, '');
     const absoluteBackupPath = path.resolve(PATHS.BACKUPS_DIR, safeBackupPath);
     const backupsRoot = path.resolve(PATHS.BACKUPS_DIR);
@@ -597,7 +672,10 @@ export class FileService {
     // Boundary match, not a prefix match: backups-evil/x.bak would otherwise
     // pass a startsWith(backupsRoot) check.
     const relativeToBackups = path.relative(backupsRoot, absoluteBackupPath);
-    if (relativeToBackups.startsWith('..') || path.isAbsolute(relativeToBackups)) {
+    if (
+      relativeToBackups.startsWith('..') ||
+      path.isAbsolute(relativeToBackups)
+    ) {
       throw new BadRequestException('Invalid backup path');
     }
 
@@ -605,18 +683,44 @@ export class FileService {
       throw new NotFoundException(`Backup not found: ${backupPath}`);
     }
 
-    const rel = path.relative(backupsRoot, absoluteBackupPath).replace(/\\/g, '/');
+    const rel = path
+      .relative(backupsRoot, absoluteBackupPath)
+      .replace(/\\/g, '/');
     const parts = rel.split('/');
     if (parts.length < 3) {
       throw new BadRequestException('Invalid backup file layout');
     }
 
-    const sourcePath = parts.slice(2).join('/').replace(/\.\d{8}T\d{6}Z\.bak$/, '');
+    let rawSource = parts
+      .slice(2)
+      .join('/')
+      .replace(/\.\d{8}T\d{6}Z\.bak$/, '');
     const content = await fs.readFile(absoluteBackupPath, 'utf-8');
+    if (sourcePathOverride) {
+      // Callers restoring by area pass the path inside that area; the source
+      // stored in the file name has its slashes flattened into directories.
+      rawSource = sourcePathOverride.replace(/\\/g, '/').replace(/^\/+/, '');
+    }
+
+    if (rawSource.startsWith('@')) {
+      const slash = rawSource.indexOf('/');
+      const area = slash === -1 ? rawSource : rawSource.slice(0, slash);
+      const innerPath = slash === -1 ? '' : rawSource.slice(slash + 1);
+      const target = areas[area];
+      if (!target) {
+        throw new BadRequestException(`Unknown backup area: ${area}`);
+      }
+      if (!innerPath) {
+        throw new BadRequestException('Invalid backup file layout');
+      }
+      await target.writeFile(innerPath, content);
+      return { restoredPath: `${area}/${innerPath}` };
+    }
+
     // Go through writeFile so the current version is backed up first,
     // which makes a restore itself reversible
-    await this.writeFile(sourcePath, content);
-    return { restoredPath: sourcePath };
+    await this.writeFile(rawSource, content);
+    return { restoredPath: rawSource };
   }
 
   /**
@@ -644,7 +748,10 @@ export class FileService {
     return { deleted };
   }
 
-  private async readOrThrow(absolutePath: string, displayPath: string): Promise<string> {
+  private async readOrThrow(
+    absolutePath: string,
+    displayPath: string,
+  ): Promise<string> {
     try {
       return await fs.readFile(absolutePath, 'utf-8');
     } catch {
@@ -658,12 +765,17 @@ export class FileService {
         listener(relativePath);
       } catch (error) {
         // A broken subscriber must never fail a completed write
-        this.logger.warn(`File mutation listener threw: ${error.message}`);
+        this.logger.warn(
+          `File mutation listener threw: ${(error as Error).message}`,
+        );
       }
     }
   }
 
-  private async withFileLock(key: string, task: () => Promise<void>): Promise<void> {
+  private async withFileLock(
+    key: string,
+    task: () => Promise<void>,
+  ): Promise<void> {
     const previous = this.writeLocks.get(key) ?? Promise.resolve();
     const next = previous
       .catch(() => undefined)
@@ -683,7 +795,10 @@ export class FileService {
    * A locked region may use read-only helpers, but must never call back into a
    * write method: that would queue behind this very lock and never run.
    */
-  private async withFileLocks(keys: string[], task: () => Promise<void>): Promise<void> {
+  private async withFileLocks(
+    keys: string[],
+    task: () => Promise<void>,
+  ): Promise<void> {
     const ordered = Array.from(new Set(keys)).sort();
     const runFrom = async (index: number): Promise<void> => {
       if (index >= ordered.length) {
@@ -714,7 +829,10 @@ export class FileService {
     await this.atomicWrite(absolutePath, content);
   }
 
-  private async atomicWrite(absolutePath: string, content: string): Promise<void> {
+  private async atomicWrite(
+    absolutePath: string,
+    content: string,
+  ): Promise<void> {
     const dir = path.dirname(absolutePath);
     await this.ensureDir(dir);
     const tmpPath = `${absolutePath}.tmp.${randomUUID()}`;
@@ -741,7 +859,10 @@ export class FileService {
     }
 
     await this.ensureBackupsDir();
-    const timestamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    const timestamp = new Date()
+      .toISOString()
+      .replace(/[-:]/g, '')
+      .replace(/\.\d+Z$/, 'Z');
     const datePart = timestamp.slice(0, 8);
     const normalizedSource = relativeSourcePath.replace(/\\/g, '/');
     const targetRelative = path.join(
@@ -752,7 +873,9 @@ export class FileService {
     const targetAbsolute = path.resolve(PATHS.BACKUPS_DIR, targetRelative);
     await fs.mkdir(path.dirname(targetAbsolute), { recursive: true });
     await fs.copyFile(absoluteSourcePath, targetAbsolute);
-    return path.relative(path.resolve(PATHS.BACKUPS_DIR), targetAbsolute).replace(/\\/g, '/');
+    return path
+      .relative(path.resolve(PATHS.BACKUPS_DIR), targetAbsolute)
+      .replace(/\\/g, '/');
   }
 
   private async ensureBackupsDir(): Promise<void> {
@@ -786,7 +909,10 @@ export class FileService {
    * Whether two absolute paths address the same file. NTFS is case-insensitive,
    * so a rename that only changes letter case must not be treated as a move.
    */
-  private isSameLocation(absolutePathA: string, absolutePathB: string): boolean {
+  private isSameLocation(
+    absolutePathA: string,
+    absolutePathB: string,
+  ): boolean {
     return process.platform === 'win32'
       ? absolutePathA.toLowerCase() === absolutePathB.toLowerCase()
       : absolutePathA === absolutePathB;

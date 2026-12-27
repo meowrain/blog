@@ -19,12 +19,21 @@ export function createApiAuthMiddleware(apiToken: string) {
   const logger = new Logger('Auth');
 
   if (!apiToken) {
-    logger.warn('API_TOKEN is not set - the API accepts unauthenticated writes');
+    logger.warn(
+      'API_TOKEN is not set - the API accepts unauthenticated writes',
+    );
     return (_req: Request, _res: Response, next: NextFunction) => next();
   }
 
   return (req: Request, res: Response, next: NextFunction) => {
-    if (req.path === '/api/health') {
+    // /api/health stays open for monitoring and browser pre-flight; the admin
+    // panel itself (/admin/*) is public static assets and authenticates every
+    // API call from the browser via the token dialog.
+    if (
+      req.path === '/api/health' ||
+      req.path === '/api/favicon.ico' ||
+      !req.path.startsWith('/api/')
+    ) {
       next();
       return;
     }
@@ -43,6 +52,7 @@ export function createApiAuthMiddleware(apiToken: string) {
     res.status(401).json({
       code: 'UNAUTHORIZED',
       message: 'Missing or invalid bearer token',
+      details: { authRequired: true },
       requestId: req.requestId ?? null,
       timestamp: new Date().toISOString(),
       path: req.originalUrl,
