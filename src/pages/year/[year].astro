@@ -31,10 +31,11 @@ const newer = reports.find((item) => item.year === report.year + 1);
 const older = reports.find((item) => item.year === report.year - 1);
 
 // 分享卡：年度数据在构建期就齐了，直接把汇总数字拼进卡片参数。
-// 月度柱条取每月篇数，和页面上的「月度节奏」是同一份数据。
+// 月度柱条取每月篇数（文章 + 碎碎念合并后的总数），和页面上的「月度节奏」是同一份数据。
 // 指标只放 4 格：超过一行时卡片会为了腾地方去掉月度柱条，
 // 而柱条是年度卡最有辨识度的部分，宁可把次要数字挪到副标题第二行。
-const summaryLine = `这一年写下 ${formatNumber(report.postCount)} 篇文章，共 ${formatWords(report.words)}`;
+// 碎碎念只补在副标题摘要里，不占指标格。
+const summaryLine = `这一年写下 ${formatNumber(report.postCount)} 篇文章，共 ${formatWords(report.words)}${report.noteCount > 0 ? `，还有 ${formatNumber(report.noteCount)} 条碎碎念` : ""}`;
 const detailParts = [
 	`活跃 ${report.activeDays} 天`,
 	`最长连续 ${report.longestStreak} 天`,
@@ -63,7 +64,7 @@ const cardParams = {
 
 <MainGridLayout
 	title={`${report.year} 年度报告`}
-	description={`${report.year} 年写了 ${report.postCount} 篇文章，共 ${formatWords(report.words)}`}
+	description={`${report.year} 年写了 ${report.postCount} 篇文章，共 ${formatWords(report.words)}${report.noteCount > 0 ? `，还有 ${report.noteCount} 条碎碎念` : ""}`}
 >
 	<div class="flex flex-col gap-4">
 		<div class="flex flex-wrap items-center justify-between gap-3 px-1 text-sm">

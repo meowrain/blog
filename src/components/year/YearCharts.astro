@@ -8,7 +8,8 @@ interface Props {
 }
 
 const { report } = Astro.props;
-const { months, hours, weekdays } = report;
+const { months, hours, weekdays, postCount, noteCount } = report;
+const hasNotes = noteCount > 0;
 
 /** 柱条高度：0 也留一条基线，非零至少 6% */
 function barHeight(value: number, max: number): string {
@@ -24,69 +25,126 @@ const bestMonth = months.reduce((best, item) =>
 const slots = [
 	{
 		label: "凌晨 0-5 点",
-		count: hours.slice(0, 6).reduce((sum, n) => sum + n, 0),
+		hours: hours.slice(0, 6),
 	},
 	{
 		label: "上午 6-11 点",
-		count: hours.slice(6, 12).reduce((sum, n) => sum + n, 0),
+		hours: hours.slice(6, 12),
 	},
 	{
 		label: "下午 12-17 点",
-		count: hours.slice(12, 18).reduce((sum, n) => sum + n, 0),
+		hours: hours.slice(12, 18),
 	},
 	{
 		label: "晚上 18-23 点",
-		count: hours.slice(18, 24).reduce((sum, n) => sum + n, 0),
+		hours: hours.slice(18, 24),
 	},
-];
+].map((slot) => ({
+	label: slot.label,
+	count: slot.hours.reduce((sum, item) => sum + item.count, 0),
+	postCount: slot.hours.reduce((sum, item) => sum + item.postCount, 0),
+	noteCount: slot.hours.reduce((sum, item) => sum + item.noteCount, 0),
+}));
 const maxSlot = slots.reduce((best, slot) =>
 	slot.count > best.count ? slot : best,
 );
 
-const maxHour = Math.max(1, ...hours);
-const peakHour = hours.indexOf(maxHour);
+const maxHour = Math.max(1, ...hours.map((item) => item.count));
+const peakHour = hours.findIndex((item) => item.count === maxHour);
 
 const weekdayOrder = [1, 2, 3, 4, 5, 6, 0];
 const weekdayLabels = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-const weekdayRows = weekdayOrder.map((index) => ({
-	label: weekdayLabels[index],
-	count: weekdays[index],
-}));
+const weekdayRows = weekdayOrder.map((index) => {
+	const item = weekdays[index];
+	return {
+		label: weekdayLabels[index],
+		count: item.count,
+		postCount: item.postCount,
+		noteCount: item.noteCount,
+	};
+});
 const maxWeekday = Math.max(1, ...weekdayRows.map((row) => row.count));
 const busiestWeekday = weekdayRows.reduce((best, row) =>
 	row.count > best.count ? row : best,
 );
+
+const noteDays = months.filter((item) => item.noteCount > 0).length;
 ---
 
-<div class="flex flex-col gap-4">
+<div class="flex flex-col gap-4" style="--year-note: oklch(0.72 0.13 calc(var(--hue) + 150));">
 	<div class="card-base px-8 py-6">
-		<div class="mb-1 flex items-center gap-2">
-			<Icon name="material-symbols:bar-chart-rounded" class="text-[var(--primary)]" />
-			<h2 class="text-lg font-bold text-90">月度节奏</h2>
+		<div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+			<div class="flex items-center gap-2">
+				<Icon name="material-symbols:bar-chart-rounded" class="text-[var(--primary)]" />
+				<h2 class="text-lg font-bold text-90">月度节奏</h2>
+			</div>
+			{
+				hasNotes && (
+					<div class="flex items-center gap-3 text-xs text-50">
+						<span class="flex items-center gap-1.5">
+							<span class="inline-block h-2 w-2 rounded-sm bg-[var(--primary)]"></span>
+							文章
+						</span>
+						<span class="flex items-center gap-1.5">
+							<span class="inline-block h-2 w-2 rounded-sm bg-[var(--year-note)]"></span>
+							碎碎念
+						</span>
+					</div>
+				)
+			}
 		</div>
 		<p class="mb-5 text-sm text-50">
-			最高产的是 {bestMonth.month} 月，一共写了 {bestMonth.count} 篇。
+			最高产的是 {bestMonth.month} 月，一共写了 {bestMonth.count} 篇{hasNotes && `（文章 ${bestMonth.postCount} 篇 · 碎碎念 ${bestMonth.noteCount} 条）`}。
 		</p>
 
 		<div class="grid grid-cols-12 gap-1 md:gap-1.5">
 			{
 				months.map((item) => (
-					<div class="flex flex-col items-center gap-1.5" title={`${item.month} 月：${item.count} 篇`}>
+					<div
+						class="flex flex-col items-center gap-1.5"
+						title={
+							hasNotes
+								? `${item.month} 月：文章 ${item.postCount} 篇 · 碎碎念 ${item.noteCount} 条`
+								: `${item.month} 月：${item.count} 篇`
+						}
+					>
 						<div class="flex h-32 w-full items-end">
-							<div
-								class:list={[
-									"w-full rounded-t-[3px]",
-									item.count > 0 ? "bg-[var(--primary)]" : "bg-[var(--btn-regular-bg)]",
-								]}
-								style={`height: ${barHeight(item.count, maxMonth)}`}
-							>
-							</div>
+							{item.count === 0 ? (
+								<div class="h-1 w-full rounded-t-[3px] bg-[var(--btn-regular-bg)]"></div>
+							) : (
+								<div
+									class="flex w-full flex-col-reverse overflow-hidden rounded-t-[3px]"
+									style={`height: ${barHeight(item.count, maxMonth)}`}
+								>
+									{item.postCount > 0 && (
+										<div
+											class="w-full bg-[var(--primary)]"
+											style={`flex: ${item.postCount} 1 0%`}
+										>
+										</div>
+									)}
+									{item.noteCount > 0 && (
+										<div
+											class="w-full bg-[var(--year-note)]"
+											style={`flex: ${item.noteCount} 1 0%`}
+										>
+										</div>
+									)}
+								</div>
+							)}
 						</div>
 						<span class="text-[0.6875rem] text-50">{item.month}</span>
 					</div>
 				))
 			}
 		</div>
+		{
+			hasNotes && (
+				<p class="mt-3 text-xs text-30">
+					{noteDays} 个月里记过碎碎念，共 {noteCount} 条，已叠在对应月份的柱条上。
+				</p>
+			)
+		}
 	</div>
 
 	<div class="card-base px-8 py-6">
@@ -95,30 +153,57 @@ const busiestWeekday = weekdayRows.reduce((best, row) =>
 			<h2 class="text-lg font-bold text-90">你在什么时候写东西</h2>
 		</div>
 		<p class="mb-5 text-sm text-50">
-			发文最多的是{maxSlot.label}（{maxSlot.count} 篇），最常按下发布键的时刻是 {peakHour} 点。
+			{hasNotes ? "写得最多" : "发文最多"}的是{maxSlot.label}（{maxSlot.count} 篇{hasNotes && `：文章 ${maxSlot.postCount} 篇 · 碎碎念 ${maxSlot.noteCount} 条`}），最常按下发布键的时刻是 {peakHour} 点。
 		</p>
 
 		<div class="flex h-24 items-end gap-[3px]">
 			{
-				hours.map((count, hour) => (
-					<div class="flex h-full flex-1 flex-col justify-end" title={`${hour} 点：${count} 篇`}>
-						<div
-							class:list={[
-								"w-full rounded-t-[2px]",
-								hour === peakHour && count > 0
-									? "bg-[var(--primary)]"
-									: "bg-[var(--btn-regular-bg)]",
-							]}
-							style={`height: ${barHeight(count, maxHour)}`}
-						>
-						</div>
+				hours.map((item) => (
+					<div
+						class="flex h-full flex-1 flex-col justify-end"
+						title={
+							hasNotes
+								? `${item.hour} 点：文章 ${item.postCount} 篇 · 碎碎念 ${item.noteCount} 条`
+								: `${item.hour} 点：${item.count} 篇`
+						}
+					>
+						{item.count === 0 ? (
+							<div class="h-1 w-full rounded-t-[2px] bg-[var(--btn-regular-bg)]"></div>
+						) : (
+							<div
+								class="flex w-full flex-col-reverse overflow-hidden rounded-t-[2px]"
+								style={`height: ${barHeight(item.count, maxHour)}`}
+							>
+								{item.postCount > 0 && (
+									<div
+										class="w-full bg-[var(--primary)]"
+										style={`flex: ${item.postCount} 1 0%`}
+									>
+									</div>
+								)}
+								{item.noteCount > 0 && (
+									<div
+										class="w-full bg-[var(--year-note)]"
+										style={`flex: ${item.noteCount} 1 0%`}
+									>
+									</div>
+								)}
+							</div>
+						)}
 					</div>
 				))
 			}
 		</div>
 		<div class="mt-2 flex gap-[3px] text-[0.625rem] text-30">
-			{hours.map((_, hour) => <span class="flex-1 text-center">{hour % 6 === 0 ? hour : ""}</span>)}
+			{hours.map((item) => <span class="flex-1 text-center">{item.hour % 6 === 0 ? item.hour : ""}</span>)}
 		</div>
+		{
+			hasNotes && (
+				<p class="mt-2 text-xs text-30">
+					共 {postCount} 篇文章 · {noteCount} 条碎碎念，柱条下段为主题色文章、上段为浅色碎碎念。
+				</p>
+			)
+		}
 	</div>
 
 	<div class="card-base px-8 py-6">
@@ -127,16 +212,36 @@ const busiestWeekday = weekdayRows.reduce((best, row) =>
 			<h2 class="text-lg font-bold text-90">一周里的偏好</h2>
 		</div>
 		<p class="mb-5 text-sm text-50">
-			最勤快的是{busiestWeekday.label}，这一天发布了 {busiestWeekday.count} 篇。
+			最勤快的是{busiestWeekday.label}，这一天共写了 {busiestWeekday.count} 篇{hasNotes && `（文章 ${busiestWeekday.postCount} 篇 · 碎碎念 ${busiestWeekday.noteCount} 条）`}。
 		</p>
 
 		<div class="grid grid-cols-7 gap-1.5 md:gap-2">
 			{
 				weekdayRows.map((row) => (
-					<div class="rounded-lg bg-[var(--btn-regular-bg)] px-1 py-2 text-center" title={`${row.label}：${row.count} 篇`}>
+					<div
+						class="rounded-lg bg-[var(--btn-regular-bg)] px-1 py-2 text-center"
+						title={
+							hasNotes
+								? `${row.label}：文章 ${row.postCount} 篇 · 碎碎念 ${row.noteCount} 条`
+								: `${row.label}：${row.count} 篇`
+						}
+					>
 						<div class="text-sm font-bold text-90">{formatNumber(row.count)}</div>
 						<div class="mt-0.5 text-[0.625rem] text-50">{row.label}</div>
-						<div class="mx-auto mt-1.5 w-full rounded-full bg-[var(--primary)]" style={`height: 2px; opacity: ${row.count / maxWeekday}`}></div>
+						<div class="mx-auto mt-1.5 flex h-[2px] w-full overflow-hidden rounded-full" style={`opacity: ${row.count / maxWeekday}`}>
+							{row.postCount > 0 && (
+								<span
+									class="h-full bg-[var(--primary)]"
+									style={`flex: ${row.postCount} 1 0%`}
+								></span>
+							)}
+							{row.noteCount > 0 && (
+								<span
+									class="h-full bg-[var(--year-note)]"
+									style={`flex: ${row.noteCount} 1 0%`}
+								></span>
+							)}
+						</div>
 					</div>
 				))
 			}
