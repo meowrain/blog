@@ -16,7 +16,26 @@ type GalleryImage = {
 	yearMonth: string;
 };
 
-type MonthOption = { year: string; month: string; value: string };
+type DayOption = { day: string; value: string };
+
+type MonthOption = {
+	year: string;
+	month: string;
+	value: string;
+	days: DayOption[];
+};
+
+type FilterState =
+	| { level: "all" }
+	| { level: "year"; year: string }
+	| { level: "month"; year: string; month: string; value: string }
+	| {
+			level: "day";
+			year: string;
+			month: string;
+			day: string;
+			value: string;
+	  };
 
 /** 每页 60 张：5 列瀑布流刚好 12 行，首屏只下缩略图约 400KB */
 const PAGE_SIZE = 60;
@@ -42,7 +61,13 @@ let columns: HTMLDivElement[] = [];
 let columnHeights: number[] = [];
 let aspectRatioCache = new Map<string, number>();
 let yearGroups: Record<string, MonthOption[]> = {};
+let monthOptions = new Map<string, MonthOption>();
 let years: string[] = [];
+let filterState: FilterState = { level: "all" };
+/** 当前展开了月份行的年份（与选中态独立：收起一行不会取消筛选） */
+let expandedYear: string | null = null;
+/** 当前展开了日期行的月份（YYYY-MM），同样独立于选中态 */
+let expandedMonth: string | null = null;
 let cleanups: (() => void)[] = [];
 let mountId = 0;
 let ready = false;
@@ -94,12 +119,105 @@ function readPageFromUrl() {
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
 }
 
-function writePageToUrl(page: number) {
+/** 读 URL 里的筛选状态：?date=YYYY-MM-DD 优先，其次 ?ym=YYYY-MM，再次 ?year=YYYY */
+function readFilterFromUrl(): FilterState {
+	const params = new URL(window.location.href).searchParams;
+	const date = params.get("date");
+	if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+		const [year = "", month = "", day = ""] = date.split("-");
+		return { level: "day", year, month, day, value: date };
+	}
+	const ym = params.get("ym");
+	if (ym && /^\d{4}-\d{2}$/.test(ym)) {
+		const [year = "", month = ""] = ym.split("-");
+		return { level: "month", year, month, value: ym };
+	}
+	const year = params.get("year");
+	if (year && /^\d{4}$/.test(year)) {
+		return { level: "year", year };
+	}
+	return { level: "all" };
+}
+
+/** 筛选状态与 page 一起写进 URL（replaceState，不往 swup 历史栈塞条目） */
+function writeUrlState(page: number, state: FilterState) {
 	const url = new URL(window.location.href);
 	if (page <= 1) url.searchParams.delete("page");
 	else url.searchParams.set("page", String(page));
-	// 用 replaceState：可分享、刷新后还在本页，但不会往 swup 的历史栈里塞条目
+	url.searchParams.delete("date");
+	url.searchParams.delete("ym");
+	url.searchParams.delete("year");
+	if (state.level === "day") url.searchParams.set("date", state.value);
+	else if (state.level === "month") url.searchParams.set("ym", state.value);
+	else if (state.level === "year") url.searchParams.set("year", state.year);
 	history.replaceState(history.state, "", url.toString());
+}
+
+/** 按筛选状态过滤图片；未知的年/月/日返回空数组（URL 里带了无效值也不至于显示全部） */
+function filterImagesByState(state: FilterState): GalleryImage[] {
+	switch (state.level) {
+		case "year":
+			return sortedImages.filter((img) => img.year === state.year);
+		case "month":
+			return sortedImages.filter((img) => img.yearMonth === state.value);
+		case "day":
+			return sortedImages.filter((img) => img.date === state.value);
+		default:
+			return [...sortedImages];
+	}
+}
+
+/** 读 URL 里 ?page= 和筛选参数，并把不存在的筛选值降级，避免刷新后筛选器与结果不一致 */
+function restoreStateFromUrl() {
+	const urlState = readFilterFromUrl();
+	// 先兜底成 all，再逐级校验
+	let state: FilterState = { level: "all" };
+	let year = "";
+	let month = "";
+	let day = "";
+
+	if (urlState.level === "year") year = urlState.year;
+	else if (urlState.level === "month") {
+		year = urlState.year;
+		month = urlState.month;
+	} else if (urlState.level === "day") {
+		year = urlState.year;
+		month = urlState.month;
+		day = urlState.day;
+	}
+
+	if (year && yearGroups[year]) {
+		state = { level: "year", year };
+		const monthVal = `${year}-${month}`;
+		const monthOpt = month ? monthOptions.get(monthVal) : undefined;
+		if (month && monthOpt) {
+			state = { level: "month", year, month, value: monthVal };
+			if (day && monthOpt.days.some((d) => d.day === day)) {
+				state = {
+					level: "day",
+					year,
+					month,
+					day,
+					value: `${monthVal}-${day}`,
+				};
+			}
+		}
+	}
+
+	filterState = state;
+	expandedYear = state.level === "all" ? null : state.year;
+	expandedMonth =
+		state.level === "day"
+			? `${state.year}-${state.month}`
+			: state.level === "month"
+				? state.value
+				: null;
+}
+
+function teardownState() {
+	filterState = { level: "all" };
+	expandedYear = null;
+	expandedMonth = null;
 }
 
 async function loadImagesData(): Promise<GalleryImage[]> {
@@ -122,10 +240,22 @@ async function loadImagesData(): Promise<GalleryImage[]> {
 		].sort((a, b) => b.localeCompare(a));
 
 		yearGroups = {};
+		monthOptions = new Map();
+		// 已有月份按年月升序排好，每个月份下再按日期升序挂上「日」选项
 		for (const ym of yearMonths) {
 			const [year = "", month = ""] = ym.split("-");
+			const members = sortedImages.filter((img) => img.yearMonth === ym);
+			const dayValues = [...new Set(members.map((img) => img.day))].sort(
+				(a, b) => a.localeCompare(b),
+			);
+			const days: DayOption[] = dayValues.map((day) => ({
+				day,
+				value: `${ym}-${day}`,
+			}));
+			const option: MonthOption = { year, month, value: ym, days };
+			monthOptions.set(ym, option);
 			if (!yearGroups[year]) yearGroups[year] = [];
-			yearGroups[year].push({ year, month, value: ym });
+			yearGroups[year].push(option);
 		}
 		years = Object.keys(yearGroups).sort((a, b) => b.localeCompare(a));
 
@@ -141,55 +271,150 @@ async function loadImagesData(): Promise<GalleryImage[]> {
 	}
 }
 
+function filterButtonClass(selected: boolean, tone: "year" | "sub") {
+	// 尺寸类只出现一份，避免 Tailwind 生成顺序盖掉想要的字号/内边距
+	const size =
+		tone === "year"
+			? "px-3 py-1.5 rounded-lg text-sm"
+			: "px-2 py-1 rounded-lg text-xs";
+	const base = `filter-btn ${size} font-medium transition-all`;
+	if (selected) return `${base} active`;
+	return `${base} bg-black/5 dark:bg-white/5 text-75 hover:bg-black/10 dark:hover:bg-white/10`;
+}
+
+/** 按 filterState / expandedYear / expandedMonth 重算所有按钮的高亮与行的显隐 */
+function syncFilterUi() {
+	const container = document.getElementById("filter-container");
+	if (!container) return;
+
+	const allBtn = container.querySelector<HTMLButtonElement>("#filter-all");
+	if (allBtn) {
+		allBtn.className = `filter-all ${filterButtonClass(
+			filterState.level === "all",
+			"year",
+		)}`;
+		allBtn.setAttribute("aria-pressed", String(filterState.level === "all"));
+	}
+
+	for (const yearBtn of container.querySelectorAll<HTMLButtonElement>(
+		".year-btn",
+	)) {
+		const year = yearBtn.dataset.year ?? "";
+		const selected = filterState.level !== "all" && filterState.year === year;
+		yearBtn.className = `year-btn ${filterButtonClass(selected, "year")}`;
+		yearBtn.setAttribute("aria-pressed", String(selected));
+		yearBtn.setAttribute("aria-expanded", String(expandedYear === year));
+
+		const monthRow = container.querySelector<HTMLElement>(
+			`.month-row[data-year="${year}"]`,
+		);
+		if (monthRow) monthRow.hidden = expandedYear !== year;
+	}
+
+	for (const monthBtn of container.querySelectorAll<HTMLButtonElement>(
+		".month-btn",
+	)) {
+		const value = monthBtn.dataset.value ?? "";
+		const selected =
+			filterState.level === "month" && filterState.value === value;
+		const selectedAsDayAncestor =
+			filterState.level === "day" && filterState.value.startsWith(`${value}-`);
+		monthBtn.className = `month-btn ${filterButtonClass(selected, "sub")}`;
+		monthBtn.setAttribute(
+			"aria-pressed",
+			String(selected || selectedAsDayAncestor),
+		);
+		monthBtn.setAttribute("aria-expanded", String(expandedMonth === value));
+		// 选中的是某一天时，所属月份加一个弱高亮，便于看清当前层级
+		monthBtn.classList.toggle("ancestor", selectedAsDayAncestor);
+	}
+
+	for (const dayBtn of container.querySelectorAll<HTMLButtonElement>(
+		".day-btn",
+	)) {
+		const value = dayBtn.dataset.value ?? "";
+		const selected = filterState.level === "day" && filterState.value === value;
+		dayBtn.className = `day-btn ${filterButtonClass(selected, "sub")}`;
+		dayBtn.setAttribute("aria-pressed", String(selected));
+	}
+
+	for (const dayRow of container.querySelectorAll<HTMLElement>(".day-row")) {
+		const monthValue = dayRow.dataset.month ?? "";
+		dayRow.hidden = expandedMonth !== monthValue;
+	}
+}
+
 function renderFilterButtons() {
 	const container = document.getElementById("filter-container");
 	if (!container) return;
 
 	let html = `
-      <button
-        id="filter-all"
-        class="filter-btn active px-3 py-1.5 rounded-lg text-sm font-medium transition-all
-               bg-[var(--primary)] text-white dark:text-black/70
-               hover:opacity-90"
-        data-filter="all"
-      >
-        全部
-      </button>
+      <div class="filter-row">
+        <button type="button" id="filter-all" class="filter-all" data-filter="all">全部</button>
     `;
 
 	for (const year of years) {
 		html += `
-        <div class="flex gap-1 items-center">
           <button
-            class="filter-btn year-btn px-3 py-1.5 rounded-lg text-sm font-medium transition-all
-                   bg-black/5 dark:bg-white/5 text-75 hover:bg-black/10 dark:hover:bg-white/10"
+            type="button"
+            class="year-btn"
             data-filter="${year}"
+            data-year="${year}"
           >
             ${year}年
           </button>
-          <div class="month-pills hidden flex-wrap gap-1">
       `;
+	}
+	html += "</div>";
 
-		for (const { month, value } of yearGroups[year]) {
+	for (const year of years) {
+		html += `
+        <div class="filter-subrow month-row" data-year="${year}" hidden>
+          <span class="filter-row-label">月</span>
+      `;
+		for (const { month, value } of yearGroups[year] ?? []) {
 			html += `
-          <button
-            class="filter-btn month-btn px-2 py-1 rounded text-xs transition-all
-                   bg-black/5 dark:bg-white/5 text-50 hover:bg-black/10 dark:hover:bg-white/10"
-            data-filter="${value}"
-            data-year="${year}"
-          >
-            ${Number.parseInt(month)}月
-          </button>
+            <button
+              type="button"
+              class="month-btn"
+              data-filter="${value}"
+              data-year="${year}"
+              data-value="${value}"
+            >
+              ${Number.parseInt(month)}月
+            </button>
         `;
 		}
+		html += "</div>";
+	}
 
+	for (const ym of [...monthOptions.keys()].sort((a, b) =>
+		b.localeCompare(a),
+	)) {
+		const option = monthOptions.get(ym);
+		if (!option) continue;
 		html += `
-          </div>
-        </div>
+        <div class="filter-subrow day-row" data-month="${ym}" hidden>
+          <span class="filter-row-label">${option.year}年${Number.parseInt(option.month)}月 · 日</span>
       `;
+		for (const { day, value } of option.days) {
+			html += `
+            <button
+              type="button"
+              class="day-btn"
+              data-filter="${value}"
+              data-value="${value}"
+              data-month="${ym}"
+            >
+              ${Number.parseInt(day)}日
+            </button>
+        `;
+		}
+		html += "</div>";
 	}
 
 	container.innerHTML = html;
+	syncFilterUi();
 }
 
 function getColumnCount() {
@@ -440,7 +665,7 @@ function goToPage(page: number, options: { scroll?: boolean } = {}) {
 	const next = clampPage(page);
 	const changed = next !== currentPage;
 	currentPage = next;
-	writePageToUrl(next);
+	writeUrlState(next, filterState);
 
 	if (changed) initGrid();
 	else renderPagination();
@@ -455,59 +680,112 @@ function scrollToGrid() {
 	window.scrollTo({ top: top > 0 ? top : 0, behavior: "smooth" });
 }
 
-function applyFilter(filter: string) {
-	if (filter === "all") {
-		filteredImages = [...sortedImages];
-	} else if (filter.includes("-")) {
-		filteredImages = sortedImages.filter((img) => img.yearMonth === filter);
-	} else {
-		filteredImages = sortedImages.filter((img) => img.year === filter);
-	}
-
+function applyFilterState(state: FilterState) {
+	filterState = state;
+	filteredImages = filterImagesByState(state);
 	currentPage = 1;
-	writePageToUrl(1);
+	writeUrlState(1, state);
+	syncFilterUi();
 	initGrid();
 }
 
-function hideAllMonthPills() {
-	for (const pills of document.querySelectorAll(".month-pills")) {
-		pills.classList.remove("show");
-	}
+/** 点年份：选中该年，展开它的月份行，收起日期行 */
+function handleYearClick(year: string) {
+	expandedYear = year;
+	expandedMonth = null;
+	applyFilterState({ level: "year", year });
+}
+
+/** 点月份：选中该月，所属年份保持展开，展开该月的日期行 */
+function handleMonthClick(value: string) {
+	const option = monthOptions.get(value);
+	if (!option) return;
+	expandedYear = option.year;
+	expandedMonth = value;
+	applyFilterState({
+		level: "month",
+		year: option.year,
+		month: option.month,
+		value,
+	});
+}
+
+/** 点日期：只筛当天，年月行保持展开，日期行保持展开以保留选中态 */
+function handleDayClick(value: string) {
+	const option = monthOptions.get(value.slice(0, 7));
+	if (!option) return;
+	const day = value.slice(8);
+	expandedYear = option.year;
+	expandedMonth = option.value;
+	applyFilterState({
+		level: "day",
+		year: option.year,
+		month: option.month,
+		day,
+		value,
+	});
+}
+
+/** 点「全部」：恢复默认，收起所有子行 */
+function handleAllClick() {
+	expandedYear = null;
+	expandedMonth = null;
+	applyFilterState({ level: "all" });
 }
 
 function initFilterButtons() {
-	const filterButtons =
-		document.querySelectorAll<HTMLButtonElement>(".filter-btn");
+	const container = document.getElementById("filter-container");
+	if (!container) return;
 
-	for (const btn of filterButtons) {
-		btn.addEventListener("click", () => {
-			const filter = btn.dataset.filter;
-			if (!filter) return;
+	const handler = (event: MouseEvent) => {
+		const btn = (event.target as HTMLElement | null)?.closest<HTMLElement>(
+			"button",
+		);
+		if (!btn || !container.contains(btn)) return;
 
-			for (const other of filterButtons) other.classList.remove("active");
-			btn.classList.add("active");
-
-			if (btn.classList.contains("year-btn")) {
-				const monthPills = btn.nextElementSibling;
-				const isShowing = monthPills?.classList.contains("show");
-				hideAllMonthPills();
-				if (!isShowing && monthPills) monthPills.classList.add("show");
-			} else if (btn.classList.contains("month-btn")) {
-				const year = btn.dataset.year;
-				hideAllMonthPills();
-				const yearBtn = year
-					? document.querySelector<HTMLButtonElement>(
-							`[data-filter="${year}"]:not(.month-btn)`,
-						)
-					: null;
-				yearBtn?.nextElementSibling?.classList.add("show");
-			} else {
-				hideAllMonthPills();
+		if (btn.id === "filter-all") {
+			handleAllClick();
+			return;
+		}
+		if (btn.classList.contains("year-btn")) {
+			const year = btn.dataset.year;
+			if (!year) return;
+			// 再点一次已展开的年份：只收起月份行（仍保持按年筛选）
+			if (expandedYear === year && filterState.level === "year") {
+				expandedYear = null;
+				expandedMonth = null;
+				syncFilterUi();
+				return;
 			}
+			handleYearClick(year);
+			return;
+		}
+		if (btn.classList.contains("month-btn")) {
+			const value = btn.dataset.value;
+			if (!value) return;
+			if (expandedMonth === value && filterState.level === "month") {
+				expandedMonth = null;
+				syncFilterUi();
+				return;
+			}
+			handleMonthClick(value);
+			return;
+		}
+		if (btn.classList.contains("day-btn")) {
+			const value = btn.dataset.value;
+			if (!value) return;
+			// 再点一次已选中的日期：收起日期行，筛选仍停留在当天
+			if (expandedMonth === value.slice(0, 7) && filterState.level === "day") {
+				expandedMonth = null;
+				syncFilterUi();
+				return;
+			}
+			handleDayClick(value);
+		}
+	};
 
-			applyFilter(filter);
-		});
-	}
+	container.addEventListener("click", handler);
+	cleanups.push(() => container.removeEventListener("click", handler));
 }
 
 function initPaginationEvents() {
@@ -772,7 +1050,7 @@ function openLightbox(index: number) {
 	const page = clampPage(Math.floor(index / PAGE_SIZE) + 1);
 	if (page !== currentPage) {
 		currentPage = page;
-		writePageToUrl(page);
+		writeUrlState(page, filterState);
 		initGrid();
 	}
 
@@ -932,7 +1210,8 @@ async function initGallery(id: number) {
 	await loadImagesData();
 	if (id !== mountId) return;
 
-	filteredImages = [...sortedImages];
+	restoreStateFromUrl();
+	filteredImages = filterImagesByState(filterState);
 	currentPage = clampPage(readPageFromUrl());
 
 	initialLoading?.classList.add("hidden");
@@ -966,7 +1245,9 @@ function teardown() {
 	columnHeights = [];
 	aspectRatioCache = new Map();
 	yearGroups = {};
+	monthOptions = new Map();
 	years = [];
+	teardownState();
 	ready = false;
 	document.body.style.overflow = "";
 }
