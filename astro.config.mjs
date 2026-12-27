@@ -17,6 +17,7 @@ import { AdmonitionComponent } from "./src/plugins/rehype-component-admonition.m
 import { GithubCardComponent } from "./src/plugins/rehype-component-github-card.mjs";
 import rehypeImageFallback from "./src/plugins/rehype-image-fallback.mjs";
 import rehypeLinkCard from "./src/plugins/rehype-link-card.mjs";
+import rehypeNoteImages from "./src/plugins/rehype-note-images.mjs";
 import { parseDirectiveNode } from "./src/plugins/remark-directive-rehype.js";
 import { remarkExcerpt } from "./src/plugins/remark-excerpt.js";
 import { remarkReadingTime } from "./src/plugins/remark-reading-time.mjs";
@@ -170,6 +171,8 @@ export default defineConfig({
       rehypeKatex,
       rehypeSlug,
       rehypeTableWrap,
+      // 碎碎念正文独占段落的图片包成 figure + figcaption（只认 src/content/notes/，见插件说明）
+      rehypeNoteImages,
       [rehypeImageFallback, imageFallbackConfig],
       [
         rehypeComponents,
