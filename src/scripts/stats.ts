@@ -6,11 +6,17 @@
  *   2. loadPageViews(path)：取单篇文章 views/visitors，填充 [data-page-views]/[data-page-visitors]。
  *   3. loadSiteStats()：取全站 views/visitors，填充 #site-views / #site-visitors。
  *
+ * 路径编码约定：上报用 location.pathname（浏览器已编码，如 /posts/%E7%94%9F%E6%B4%BB/x/），
+ * 存储 key 是它的 sha1。查询时 slug 来自 entry.slug（未编码的中文原串），所以要先按
+ * / 分段编码成同样的形态再放进 ?path=；服务端 normalizePath 还会统一做一次
+ * 解码→编码归一化（cloud-functions/_stats-path.js），两种形态落到同一个 key。
+ *
  * Swup 换页后由 Layout 里的 mounted 钩子再次调用 collectPageview()，并把数据重新
  * 填进新渲染出来的 DOM（内联脚本不会随 Swup 重跑，所以统计统一收在这里）。
  */
 
 import { statsConfig } from "../config";
+import { encodeStatsPath } from "../utils/stats-path";
 
 const COLLECT_URL = "/api/stats/collect";
 const PAGE_URL = "/api/stats/page";
@@ -55,7 +61,11 @@ export async function loadPageViews(slugOrPath: string): Promise<void> {
 	let views = "-";
 	let visitors = "-";
 	try {
-		const res = await fetch(`${PAGE_URL}?path=${encodeURIComponent(path)}`);
+		// 编码态路径放进查询参数后，服务端 searchParams.get("path") 解码回
+		// /posts/%E7%94%9F.../，与采集时 location.pathname 存的 key 对齐。
+		const res = await fetch(
+			`${PAGE_URL}?path=${encodeURIComponent(encodeStatsPath(path))}`,
+		);
 		if (!res.ok) throw new Error(`HTTP ${res.status}`);
 		const data = await res.json();
 		views = `${data.views || 0} 次`;
@@ -102,11 +112,14 @@ export async function loadSiteStats(): Promise<void> {
 export function mountStats(options?: { internal?: boolean }): void {
 	if (typeof document === "undefined") return;
 	collectPageview({ internal: options?.internal === true });
+	// 同一篇文章在列表页可能出现多次（views/visitors 也各占一个元素），按 slug 去重。
+	const slugs = new Set<string>();
 	for (const el of document.querySelectorAll<HTMLElement>(
 		"[data-page-views]",
 	)) {
 		const slug = el.getAttribute("data-page-views");
-		if (slug) void loadPageViews(slug);
+		if (slug) slugs.add(slug);
 	}
+	for (const slug of slugs) void loadPageViews(slug);
 	void loadSiteStats();
 }

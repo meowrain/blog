@@ -9,6 +9,11 @@
  *   GET  /api/stats/summary?days=30 仪表盘聚合数据（配了 STATS_TOKEN 才需要鉴权）
  *
  * 存储：@edgeone/pages-blob（平台无数据库，Blob 就是库）。键位约定：
+ *   所有 pages / pv / throttle 的 path 均为 normalizePath() 归一化后的编码态
+ *   pathname（与浏览器 location.pathname 一致，如 /posts/%E7%94%9F%E6%B4%BB/x/，
+ *   规则见 cloud-functions/_stats-path.js）。采集 body.p 与查询 ?path= 都走同一
+ *   归一化，因此中文 slug 无论传原文还是已编码形态都落到同一个 key；线上历史
+ *   数据本来就是 location.pathname 编码态，无需迁移。
  *   pages/<sha1(path)>.json         单篇文章累计 views/visitors/title
  *   pv/<sha1(path)>/<vid>.json      该文去重访客标记（决定 visitors 是否 +1）
  *   site.json                       全站累计
@@ -27,6 +32,7 @@
 
 import { getStore } from "@edgeone/pages-blob";
 // 云函数独立打包，内部模块只能放 cloud-functions 根目录再相对引用。
+import { normalizeStatsPath } from "../../_stats-path.js";
 import {
 	classifyBrowser,
 	classifyDevice,
@@ -45,27 +51,11 @@ const STORE_NAME = "blog-stats";
 const THROTTLE_MS = 30 * 60 * 1000; // 同人同页 30 分钟只计一次
 const DEFAULT_SALT = "meowrain-blog-stats-v1";
 
-// 静态资源后缀：这些请求不计入访问（图片/CSS/JS 等）。
-const STATIC_EXT =
-	/\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|json|xml|txt|webmanifest)$/i;
-
-// 需要统计的路径过滤：只统计“页面”，跳过接口与静态文件。
+// 路径归一化统一收在 _stats-path.js：解码/编码成规范的编码态 pathname
+// （与浏览器 location.pathname 一致），并过滤接口与静态资源。collect 与 page
+// 查询共用它，保证同一路径永远命中同一个 pages/<sha1(path)>.json。
 function normalizePath(raw) {
-	if (typeof raw !== "string" || raw.length === 0) return null;
-	let p = raw.split("?")[0].split("#")[0];
-	if (!p.startsWith("/")) {
-		try {
-			p = new URL(p).pathname;
-		} catch {
-			p = `/${p}`;
-		}
-	}
-	if (p.startsWith("/api/") || p === "/api") return null;
-	if (p.startsWith("/_astro/")) return null;
-	if (STATIC_EXT.test(p)) return null;
-	// 归一化：去掉末尾多余斜杠之外的什么都不改（保留 /posts/x/ 这种 trailing slash）
-	if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1) + "/";
-	return p;
+	return normalizeStatsPath(raw);
 }
 
 function sha1Hex(input) {
