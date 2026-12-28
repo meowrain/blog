@@ -11,6 +11,7 @@ import { SiteConfigController } from './site-config/site-config.controller';
 import { DashboardController } from './dashboard/dashboard.controller';
 import { LintController } from './lint/lint.controller';
 import { UploadsController } from './uploads/uploads.controller';
+import { ImgBedController } from './imgbed/imgbed.controller';
 
 /**
  * Guards the DI wiring: every new module's providers resolve through
@@ -45,6 +46,7 @@ describe('AppModule wiring', () => {
     DashboardController,
     LintController,
     UploadsController,
+    ImgBedController,
   ])('resolves %p', (controller) => {
     expect(app.get(controller)).toBeDefined();
   });

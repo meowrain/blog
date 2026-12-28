@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   HttpCode,
+  Optional,
   Post,
   Req,
   Res,
@@ -14,7 +15,8 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import { randomUUID } from 'crypto';
-import { UPLOAD } from '../common/constants';
+import { IMGBED, UPLOAD } from '../common/constants';
+import { ImgBedService } from '../imgbed/imgbed.service';
 
 export interface UploadedFileLike {
   originalname: string;
@@ -40,12 +42,35 @@ const ALLOWED_MIME = new Set([
  */
 @Controller('uploads')
 export class UploadsController {
+  constructor(@Optional() private readonly imgBed?: ImgBedService) {}
+
   @Get('config')
-  getConfig() {
+  async getConfig(): Promise<{
+    enabled: boolean;
+    maxBytes: number;
+    field: string;
+    imgBed: {
+      running: boolean;
+      managed: boolean;
+      url: string;
+      message: string;
+      autoStart: boolean;
+    } | null;
+  }> {
+    const status = this.imgBed ? await this.imgBed.getStatus() : null;
     return {
       enabled: Boolean(UPLOAD.ENDPOINT),
       maxBytes: UPLOAD.MAX_BYTES,
       field: UPLOAD.FILE_FIELD,
+      imgBed: status
+        ? {
+            running: status.running,
+            managed: status.managed,
+            url: status.url,
+            message: status.message,
+            autoStart: IMGBED.AUTOSTART,
+          }
+        : null,
     };
   }
 

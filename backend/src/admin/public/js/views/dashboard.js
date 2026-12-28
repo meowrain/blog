@@ -1,6 +1,6 @@
 // Dashboard overview: counts, series distribution, recent content, health.
 
-import { api, icon, escapeHtml, formatDate, relativeTime, navigate, formatCategoryDisplay } from '../core.js';
+import { api, icon, escapeHtml, formatDate, relativeTime, navigate, formatCategoryDisplay, imgBedState, refreshImgBedStatus, renderImgBedCard } from '../core.js';
 
 function statCard({ iconName, label, value, note = '', tone = '' }) {
   return `<div class="card stat-card">
@@ -38,6 +38,9 @@ export async function mount(root, ctx) {
         <div class="card card-pad" id="dash-backups"><div class="skeleton sk-line" style="width:40%"></div></div>
       </div>
     </div>
+    <div class="card card-pad section-gap" id="dash-imgbed" data-imgbed-status>
+      <div class="skeleton sk-line" style="width:24%"></div>
+    </div>
     <div class="card card-pad section-gap" id="dash-health">
       <div class="skeleton sk-line" style="width:24%"></div>
     </div>
@@ -54,6 +57,7 @@ export async function mount(root, ctx) {
       root.querySelector('#dash-recent').innerHTML = '';
       root.querySelector('#dash-series').innerHTML = '';
       root.querySelector('#dash-backups').innerHTML = '';
+      root.querySelector('#dash-imgbed').innerHTML = '';
       root.querySelector('#dash-health').innerHTML = '';
     }
   };
@@ -62,13 +66,19 @@ export async function mount(root, ctx) {
     const target = event.target.closest('[data-action]');
     if (!target) return;
     const action = target.dataset.action;
-    if (action === 'refresh' || action === 'retry') load();
+    if (action === 'refresh' || action === 'retry') {
+      load();
+      refreshImgBedStatus();
+    }
     if (action === 'new-article') navigate('editor', { new: '1' });
     if (action === 'open-article') navigate('editor', { path: target.dataset.path });
     if (action === 'go' && target.dataset.view) navigate(target.dataset.view);
   });
 
   await load();
+  // 图床服务状态与内容统计并行刷新，渲染到独立卡片
+  refreshImgBedStatus().then(() => renderImgBedCard(root.querySelector('[data-imgbed-status]')));
+  renderImgBedCard(root.querySelector('[data-imgbed-status]'));
   return {};
 }
 

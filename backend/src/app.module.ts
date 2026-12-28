@@ -17,6 +17,7 @@ import { SiteConfigModule } from './site-config/site-config.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { LintModule } from './lint/lint.module';
 import { UploadsModule } from './uploads/uploads.module';
+import { ImgBedModule } from './imgbed/imgbed.module';
 import { CommonModule } from './common/common.module';
 import { FileService } from './common/file.service';
 import { LoggingInterceptor } from './common/logging.interceptor';
@@ -55,6 +56,7 @@ function adminPublicDir(): string {
     DashboardModule,
     LintModule,
     UploadsModule,
+    ImgBedModule,
     ServeStaticModule.forRoot({
       rootPath: adminPublicDir(),
       serveRoot: '/admin',

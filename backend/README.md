@@ -168,6 +168,10 @@ Unknown query parameters are rejected with 400.
 | GET | `/api/lint` | Content health report (`collections=posts,notes,...` optional) |
 | GET | `/api/uploads/config` | `{ enabled, maxBytes, field }` |
 | POST | `/api/uploads/image` | Multipart `image` upload proxied to `UPLOAD_ENDPOINT` |
+| GET | `/api/imgbed/status` | img-bed-service probe result: running / managed / url / repo / branch / upload config |
+| POST | `/api/imgbed/start` | Start img-bed-service via `start.sh start` (no-op if already running) |
+| POST | `/api/imgbed/stop` | Stop img-bed-service via `start.sh stop` |
+| POST | `/api/imgbed/restart` | Restart img-bed-service via `start.sh restart` |
 
 `PATCH /api/site-config` only accepts keys declared in `src/site-config/config-schema.ts`. The file is patched with minimal text edits (comments, imports, `LinkPreset.Home`-style references and untouched formatting survive), then re-parsed and re-evaluated before writing; the previous version is backed up under the `@config` area. Files using expressions that cannot be statically evaluated are reported in `unsupported` and read-only.
 
@@ -386,6 +390,10 @@ backend/
 | `UPLOAD_TOKEN` | unset | Token sent to the image bed server-side only (never shipped to the browser) |
 | `UPLOAD_FILE_FIELD` / `UPLOAD_URL_FIELD` | `image` / auto | Multipart field name and optional dotted path to the URL in the upstream JSON |
 | `UPLOAD_MAX_BYTES` / `UPLOAD_TIMEOUT_MS` | `10485760` / `60000` | Upload size cap and upstream timeout |
+| `IMGBED_DIR` | `<blog>/../img-bed-service` | Locate the bundled img-bed-service (its `start.sh` is called) |
+| `IMGBED_AUTOSTART` | `true` (off in tests) | On backend startup, probe the img-bed-service `/healthz` and run `start.sh start` if it is not running |
+| `IMGBED_AUTOSTOP` | `true` | On backend shutdown, stop the img-bed-service instance only if this backend started it |
+| `IMGBED_URL` | derived from `img-bed-service/.env` (`IMG_HOST`/`IMG_PORT`, default `http://127.0.0.1:8787`) | Health probe / display URL override |
 | `MAX_BODY_SIZE` | `10485760` | JSON body ceiling in bytes; larger payloads are rejected with 413 |
 | `CORS_ORIGINS` | localhost dev origins | Comma-separated allow-list |
 | `INDEX_TTL_MS` | `30000` | How long the built content index may be served before a rebuild |
@@ -395,6 +403,15 @@ backend/
 | `BACKUP_PRUNE_INTERVAL_MS` | `86400000` | Interval between retention sweeps (also runs at startup) |
 | `BACKUP_PRUNE_ENABLED` | `true` | Set to `false` to disable the sweep entirely |
 `API_TOKEN` protects the API; the bundled admin panel sends it from the browser (stored in localStorage) after prompting on first load.
+
+### img-bed-service lifecycle
+
+The backend owns the image-bed service process (`img-bed-service/start.sh`):
+
+- On startup (`onModuleInit`), if `IMGBED_AUTOSTART` is on and `GET /healthz` on the service is unreachable, it runs `start.sh start` and waits for the port. Failures are logged as a warning; the backend still starts.
+- On shutdown (`onApplicationShutdown`), it stops the service only when this backend started it (`managed`), so an instance you launched manually or under systemd is never killed.
+- `GET /api/imgbed/status` returns `{ running, reachable, managed, url, healthUrl, repo, branch, baseUrl, uploadEndpointConfigured, serviceDir, message, checkedAt }`.
+- The admin panel shows an "img-bed-service" card on the dashboard (status dot, URL, repo/branch, upload proxy readiness, last message) with Start / Restart / Stop / Refresh buttons, and a sidebar link that refreshes the probe on click.
 
 ## Admin Panel (Offline UI)
 

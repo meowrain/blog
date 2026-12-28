@@ -2,7 +2,7 @@
 
 import {
   $, $$, icon, api, toast, openModal, tokenStore, parseHash, navigate, refreshUploadState,
-  updateUploadStatusUi, confirmDialog,
+  updateUploadStatusUi, confirmDialog, refreshImgBedStatus, imgBedState, bindImgBedControls,
 } from './core.js';
 import { renderMarkdown } from './markdown.js';
 import * as dashboard from './views/dashboard.js';
@@ -384,12 +384,20 @@ async function init() {
   }, true);
   initTheme();
   initSidebar();
+  bindImgBedControls(document);
   initGlobalSearch();
   updateTokenStatus();
 
   $('#token-btn')?.addEventListener('click', openTokenDialog);
   $('#upload-status-btn')?.addEventListener('click', () => {
     toast(uploadStateMessage(), { type: 'info', duration: 5000 });
+  });
+  $('#imgbed-status-btn')?.addEventListener('click', async () => {
+    await refreshImgBedStatus();
+    const status = imgBedState.status;
+    toast(status?.running
+      ? `img-bed-service 运行中：${status.url}${status.managed ? '（由后端自动启动）' : ''}`
+      : `img-bed-service 未运行：${status?.message || '点开总览可启动'}`, { type: status?.running ? 'success' : 'info', duration: 4000 });
   });
   $('#refresh-btn')?.addEventListener('click', async () => {
     await Promise.all([refreshMetaData(), refreshArticleCount()]);
@@ -427,7 +435,7 @@ async function init() {
   } catch {
     /* ignore */
   }
-  await Promise.all([refreshUploadState(), refreshMetaData()]);
+  await Promise.all([refreshUploadState(), refreshMetaData(), refreshImgBedStatus()]);
   updateUploadStatusUi();
 
   if (!location.hash) history.replaceState(null, '', '#/dashboard');

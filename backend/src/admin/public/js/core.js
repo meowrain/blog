@@ -507,6 +507,133 @@ export function navigate(view, params = {}, { replace = false } = {}) {
   if (replace) window.dispatchEvent(new HashChangeEvent('hashchange'));
 }
 
+
+// ---------------------------------------------------------------------------
+// img-bed-service lifecycle / status (managed by backend)
+// ---------------------------------------------------------------------------
+
+export const imgBedState = {
+  status: null,
+  loaded: false,
+  busy: '',
+  lastMessage: '',
+  lastOk: true,
+};
+
+export async function refreshImgBedStatus() {
+  try {
+    imgBedState.status = await api.get('/imgbed/status');
+  } catch (error) {
+    imgBedState.status = {
+      running: false,
+      reachable: false,
+      managed: false,
+      url: '',
+      message: error?.message || '无法查询图床服务状态',
+    };
+  }
+  imgBedState.loaded = true;
+  updateImgBedStatusUi();
+  return imgBedState;
+}
+
+function setText(el, value) {
+  if (el) el.textContent = value;
+}
+
+export function updateImgBedStatusUi() {
+  const dot = document.getElementById('imgbed-status-dot');
+  const text = document.getElementById('imgbed-status-text');
+  const status = imgBedState.status;
+  if (dot) dot.className = `dot ${status?.running ? 'ok' : 'off'}`;
+  if (text) {
+    if (!imgBedState.loaded) setText(text, '图床：检测中…');
+    else if (status?.running) setText(text, 'img-bed：运行中');
+    else setText(text, 'img-bed：未运行');
+  }
+  document.querySelectorAll('[data-imgbed-status]').forEach((el) => {
+    renderImgBedCard(el);
+  });
+}
+
+export function renderImgBedCard(root) {
+  if (!root) return;
+  const status = imgBedState.status;
+  const running = Boolean(status?.running);
+  const uploadReady = Boolean(uploadState.enabled);
+  const busy = imgBedState.busy;
+  root.innerHTML = `
+    <div class="imgbed-card">
+      <div class="imgbed-main">
+        <span class="dot ${running ? 'ok' : 'off'}"></span>
+        <div style="min-width:0">
+          <h2 class="card-title">图床服务 img-bed-service <span class="badge ${running ? 'badge-success' : 'badge-warning'}" style="margin-left:6px">${running ? '运行中' : '未运行'}</span></h2>
+          <p class="card-desc" style="margin:4px 0 0">${escapeHtml(status?.message || '正在检测…')}</p>
+          <div class="imgbed-meta">
+            <span>地址 <code>${escapeHtml(status?.url || '—')}</code></span>
+            <span>管理 <code>${running ? (status?.managed ? '由后端自动启动' : '外部进程') : '—'}</code></span>
+            ${status?.repo ? `<span>仓库 <code>${escapeHtml(status.repo)}</code></span>` : ''}
+            ${status?.branch ? `<span>分支 <code>${escapeHtml(status.branch)}</code></span>` : ''}
+            <span>上传代理 <span class="dot ${uploadReady ? 'ok' : 'off'}" style="display:inline-block;vertical-align:middle;margin-right:4px"></span>${uploadReady ? '已配置' : '未配置'}</span>
+            <span>检测于 ${escapeHtml(status?.checkedAt ? new Date(status.checkedAt).toLocaleTimeString() : '—')}</span>
+          </div>
+          ${imgBedState.lastMessage ? `<div class="imgbed-log">${escapeHtml(imgBedState.lastMessage)}</div>` : ''}
+        </div>
+      </div>
+      <div class="imgbed-actions">
+        <button type="button" class="btn btn-sm" data-imgbed-refresh ${busy ? 'disabled' : ''}>${busy === 'refresh' ? '刷新中…' : '刷新状态'}</button>
+        ${running
+          ? `<button type="button" class="btn btn-sm" data-imgbed-action="restart" ${busy ? 'disabled' : ''}>${busy === 'restart' ? '重启中…' : '重启'}</button>
+             <button type="button" class="btn btn-sm" data-imgbed-action="stop" ${busy ? 'disabled' : ''}>${busy === 'stop' ? '停止中…' : '停止'}</button>`
+          : `<button type="button" class="btn btn-primary btn-sm" data-imgbed-action="start" ${busy ? 'disabled' : ''}>${busy === 'start' ? '启动中…' : '启动服务'}</button>`}
+      </div>
+    </div>`;
+}
+
+export async function runImgBedAction(action) {
+  if (!['start', 'stop', 'restart'].includes(action)) return;
+  if (imgBedState.busy) return;
+  imgBedState.busy = action;
+  imgBedState.lastMessage = '';
+  updateImgBedStatusUi();
+  try {
+    const result = await api.post(`/imgbed/${action}`, { action });
+    imgBedState.lastOk = Boolean(result?.ok);
+    imgBedState.lastMessage = `${result?.message || (result?.ok ? '完成' : '失败')}${result?.output ? `\n${result.output}` : ''}`;
+    if (result?.status) imgBedState.status = result.status;
+    toast(result?.ok ? (result.message || '图床服务操作成功') : (result?.message || '图床服务操作失败'), {
+      type: result?.ok ? 'success' : 'error',
+      duration: result?.ok ? 2500 : 5000,
+    });
+  } catch (error) {
+    imgBedState.lastOk = false;
+    imgBedState.lastMessage = error?.message || '请求失败';
+    toast(`图床服务操作失败：${error?.message || '请求失败'}`, { type: 'error', duration: 5000 });
+  } finally {
+    imgBedState.busy = '';
+    imgBedState.loaded = true;
+    await refreshImgBedStatus();
+    await refreshUploadState();
+  }
+}
+
+/** 事件委托：监控卡片与侧栏入口共用 */
+export function bindImgBedControls(root = document) {
+  root.addEventListener('click', (event) => {
+    const refresh = event.target.closest('[data-imgbed-refresh]');
+    if (refresh) {
+      event.preventDefault();
+      void refreshImgBedStatus();
+      return;
+    }
+    const action = event.target.closest('[data-imgbed-action]');
+    if (action) {
+      event.preventDefault();
+      void runImgBedAction(action.dataset.imgbedAction);
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Image upload proxy client (endpoint configured server-side)
 // ---------------------------------------------------------------------------

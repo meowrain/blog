@@ -369,6 +369,8 @@ UPLOAD_TOKEN=<与图床服务的 IMG_UPLOAD_TOKEN 相同>
 
 管理页导航覆盖：总览、内容体检、文章、碎碎念、项目、关于页、友链、赞助、分类、标签、站点配置、备份。编辑器支持实时 Markdown 预览、工具栏、`Ctrl/Cmd+S` 保存、未保存更改保护和图片粘贴/拖拽上传；`src/config.ts` 通过 TypeScript Compiler API 按字段做最小改写，保留注释与原有格式，写入前后自动校验并备份。
 
+图床服务（`img-bed-service/`）的生命周期由后端托管：后端启动时会探测它的 `/healthz`，没运行就自动执行 `img-bed-service/start.sh start`（`IMGBED_AUTOSTART` 可关）；后端退出时只停止由自己拉起的实例（`IMGBED_AUTOSTOP`）。管理后台「总览」有图床服务卡片，显示运行状态、地址、仓库/分支、上传代理配置，并提供启动 / 重启 / 停止 / 刷新按钮；侧栏也有状态指示灯。对应接口：`GET /api/imgbed/status`、`POST /api/imgbed/start|stop|restart`。
+
 更多接口、DTO、备份和配置说明见 [backend/README.md](backend/README.md)。
 
 ## 项目结构

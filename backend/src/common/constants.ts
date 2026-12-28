@@ -155,6 +155,40 @@ export const UPLOAD = {
 };
 
 /**
+ * img-bed-service 进程管理配置（后端启动时拉起图床服务 + 管理页监控）。
+ *
+ * - DIR: img-bed-service 目录，默认博客目录下的兄弟目录 ../img-bed-service
+ * - URL: 探活地址；留空时从 img-bed-service/.env 的 IMG_HOST/IMG_PORT 推导
+ * - AUTOSTART: 后端启动时若图床服务未运行则执行 start.sh start（测试默认关闭）
+ * - AUTOSTOP: 后端退出时仅停止由本次后端启动的实例
+ */
+function readBool(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined || value.trim() === '') return fallback;
+  return !/^(0|false|no|off)$/i.test(value.trim());
+}
+
+export const IMGBED = {
+  DIR: resolveDir(
+    process.env.IMGBED_DIR,
+    path.resolve(process.cwd(), '..', 'img-bed-service'),
+  ),
+  URL: process.env.IMGBED_URL?.trim() ?? '',
+  AUTOSTART: readBool(
+    process.env.IMGBED_AUTOSTART,
+    process.env.NODE_ENV !== 'test',
+  ),
+  AUTOSTOP: readBool(process.env.IMGBED_AUTOSTOP, true),
+  PROBE_TIMEOUT_MS: readPositiveNumber(
+    process.env.IMGBED_PROBE_TIMEOUT_MS,
+    1500,
+  ),
+  SCRIPT_TIMEOUT_MS: readPositiveNumber(
+    process.env.IMGBED_SCRIPT_TIMEOUT_MS,
+    25_000,
+  ),
+};
+
+/**
  * Frontmatter field names
  */
 export const FRONTMATTER_FIELDS = {

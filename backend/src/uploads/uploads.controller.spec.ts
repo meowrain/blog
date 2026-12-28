@@ -5,6 +5,7 @@ import {
 import type { Request, Response } from 'express';
 import { UploadsController } from './uploads.controller';
 import { UPLOAD } from '../common/constants';
+import { ImgBedService } from '../imgbed/imgbed.service';
 
 interface FakeRes {
   statusCode: number;
@@ -41,10 +42,41 @@ describe('UploadsController', () => {
     jest.restoreAllMocks();
   });
 
-  it('reports disabled config when UPLOAD_ENDPOINT is unset', () => {
+  it('reports disabled config when UPLOAD_ENDPOINT is unset', async () => {
     UPLOAD.ENDPOINT = '';
     const controller = new UploadsController();
-    expect(controller.getConfig()).toMatchObject({ enabled: false });
+    await expect(controller.getConfig()).resolves.toMatchObject({
+      enabled: false,
+    });
+  });
+
+  it('includes img-bed-service status when the service is injected', async () => {
+    UPLOAD.ENDPOINT = 'https://bed.example/upload';
+    const controller = new UploadsController({
+      getStatus: () =>
+        Promise.resolve({
+          running: true,
+          reachable: true,
+          managed: true,
+          url: 'http://127.0.0.1:8787/',
+          healthUrl: 'http://127.0.0.1:8787/healthz',
+          repo: '/repo',
+          branch: 'main',
+          baseUrl: 'https://blog.example',
+          uploadEndpointConfigured: true,
+          serviceDir: '/svc',
+          message: '运行中（由后端自动启动）',
+          checkedAt: '2026-01-01T00:00:00.000Z',
+        }),
+    } as unknown as ImgBedService);
+    await expect(controller.getConfig()).resolves.toMatchObject({
+      enabled: true,
+      imgBed: {
+        running: true,
+        managed: true,
+        url: 'http://127.0.0.1:8787/',
+      },
+    });
   });
 
   it('answers 503 when uploads are not configured', async () => {
