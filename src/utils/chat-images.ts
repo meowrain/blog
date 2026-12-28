@@ -125,7 +125,9 @@ export function checkImageBudget(
 }
 
 /**
- * 组装给 `/assistant` 的 messages：**只有最后一条 user 消息带 images**。
+ * 组装给 `/assistant` 的 messages：**只有最后一条 user 消息带 images**，
+ * assistant 轮的 `toolTrace` 原样带上（浅拷贝，避免把 `$state` 代理的数组引用
+ * 直接交给 fetch/JSON）。
  *
  * 服务端本来就只读最新一轮的图（`agents/assistant/index.ts` 的 `latestImages`），
  * 历史轮次带图只会被丢掉。而请求体是整份 mirror —— 换成 data URL 之后，
@@ -142,13 +144,11 @@ export function mirrorForRequest(mirror: readonly MirrorTurn[]): MirrorTurn[] {
 	}
 	return mirror.map((turn, i) => {
 		// 返回新对象：调用方拿到的是 $state 里的代理，别把数组里的原对象改了
-		if (!turn.images?.length) return { role: turn.role, content: turn.content };
-		if (i === lastUser)
-			return {
-				role: turn.role,
-				content: turn.content,
-				images: [...turn.images],
-			};
-		return { role: turn.role, content: turn.content };
+		const out: MirrorTurn = { role: turn.role, content: turn.content };
+		if (i === lastUser && turn.images?.length)
+			out.images = [...turn.images];
+		if (turn.toolTrace?.length)
+			out.toolTrace = turn.toolTrace.map((t) => ({ ...t }));
+		return out;
 	});
 }

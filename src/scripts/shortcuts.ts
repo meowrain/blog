@@ -280,6 +280,36 @@ function focusSearch(): void {
 	document.dispatchEvent(new CustomEvent("site:focus-search"));
 }
 
+/**
+ * 唤起 / 收起 AI 助手（mod+j）。
+ *
+ * - /chat/ 整页已经把助手铺满了：这里只把焦点送进输入框，不再开悬浮层；
+ * - 其它页面：通知 FindAgent 外壳切换开关（`toggle-assistant` 事件），
+ *   外壳已经开着时同一按就是收起；
+ * - 真正的弹层（快捷键帮助 / 搜索 / 设置 / 导航菜单 / 图片查看器 / 目录抽屉）
+ *   开着时让路返回 false —— `whenLayerOpen: true` 只是为了越过 `find-panel-open`
+ *   这个助手面板自己的遮罩判定，不能让这个键抢走弹层里的按键。
+ */
+function toggleAssistant(): boolean | undefined {
+	// 真正的弹层（快捷键帮助 / 搜索 / 设置 / 导航菜单 / 图片查看器 / 目录抽屉）开着时让路：
+	// 它们有自己的焦点管理，不能被这个键把焦点抢进输入框。
+	if (
+		document.querySelector(
+			"dialog[open], #search-panel:not(.float-panel-closed), #display-setting:not(.float-panel-closed), #nav-menu-panel:not(.float-panel-closed), #lightbox:not(.hidden), mobile-toc.is-open",
+		)
+	) {
+		return false;
+	}
+	if (document.getElementById("chat-page")) {
+		const input = document.getElementById(
+			"chat-page-input",
+		) as HTMLTextAreaElement | null;
+		input?.focus();
+		return;
+	}
+	window.dispatchEvent(new CustomEvent("toggle-assistant"));
+}
+
 function toggleFocusLayout(): void {
 	setReadingLayout(getReadingLayout() === "focus" ? "standard" : "focus");
 }
@@ -319,6 +349,18 @@ function registerGlobals(state: ShortcutCenter): void {
 		label: "聚焦搜索框",
 		priority: 40,
 		handler: focusSearch,
+	});
+	registerShortcut({
+		id: "site.assistant",
+		key: "mod+j",
+		group: "导航",
+		label: "唤起 / 收起 AI 助手",
+		priority: 70,
+		allowInEditable: true,
+		// 悬浮助手开着时 body 有 find-panel-open，普通快捷键都会让路；
+		// 这个键必须仍能把它收起来，真正弹层的让路由 handler 自己判。
+		whenLayerOpen: true,
+		handler: toggleAssistant,
 	});
 	registerShortcut({
 		id: "site.home",

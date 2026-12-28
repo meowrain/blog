@@ -37,26 +37,26 @@ function play(index = 0) {
 	<div class="flex items-center gap-2 border-b border-black/5 px-3 py-2 dark:border-white/10">
 		<Icon
 			icon="material-symbols:radio-rounded"
-			class="shrink-0 text-[1.05rem] text-[var(--primary)]"
+			class="shrink-0 text-[length:var(--chat-fs-icon,1.05rem)] text-[var(--primary)]"
 		/>
-		<span class="min-w-0 flex-1 truncate text-[0.8rem] font-bold text-90">{card.title}</span>
-		<span class="shrink-0 text-[0.65rem] text-black/40 dark:text-white/40">
+		<span class="min-w-0 flex-1 truncate text-[length:var(--chat-fs-ui,0.8rem)] font-bold text-90">{card.title}</span>
+		<span class="shrink-0 text-[length:var(--chat-fs-caption,0.65rem)] text-black/40 dark:text-white/40">
 			{card.tracks.length} 首
 		</span>
 		{#if active}
 			<button
-				class="flex shrink-0 items-center gap-1 rounded-md bg-black/5 px-2 py-1 text-[0.65rem] text-black/60 transition hover:bg-black/10 dark:bg-white/10 dark:text-white/60 dark:hover:bg-white/20"
+				class="flex shrink-0 items-center gap-1 rounded-md bg-black/5 px-2 py-1 text-[length:var(--chat-fs-caption,0.65rem)] text-black/60 transition hover:bg-black/10 dark:bg-white/10 dark:text-white/60 dark:hover:bg-white/20"
 				onclick={() => stopRadio()}
 			>
-				<Icon icon="material-symbols:stop-rounded" class="text-[0.9rem]" />
+				<Icon icon="material-symbols:stop-rounded" class="text-[length:var(--chat-fs-icon-sm,0.9rem)]" />
 				退出电台
 			</button>
 		{:else}
 			<button
-				class="flex shrink-0 items-center gap-1 rounded-md bg-[var(--primary)] px-2.5 py-1 text-[0.65rem] font-bold text-white transition hover:opacity-90"
+				class="flex shrink-0 items-center gap-1 rounded-md bg-[var(--primary)] px-2.5 py-1 text-[length:var(--chat-fs-caption,0.65rem)] font-bold text-white transition hover:opacity-90"
 				onclick={() => play(0)}
 			>
-				<Icon icon="material-symbols:play-arrow-rounded" class="text-[0.95rem]" />
+				<Icon icon="material-symbols:play-arrow-rounded" class="text-[length:var(--chat-fs-icon-sm,0.95rem)]" />
 				开始收听
 			</button>
 		{/if}
@@ -86,7 +86,7 @@ function play(index = 0) {
 							>
 								<Icon
 									icon="material-symbols:music-note-rounded"
-									class="text-[1rem] text-black/30 dark:text-white/30"
+									class="text-[length:var(--chat-fs-icon,1rem)] text-black/30 dark:text-white/30"
 								/>
 							</span>
 						{/if}
@@ -96,7 +96,7 @@ function play(index = 0) {
 							>
 								<Icon
 									icon="material-symbols:graphic-eq-rounded"
-									class="text-[1rem] text-white"
+									class="text-[length:var(--chat-fs-icon,1rem)] text-white"
 								/>
 							</span>
 						{/if}
@@ -105,7 +105,7 @@ function play(index = 0) {
 					<span class="min-w-0 flex-1">
 						<span class="flex items-baseline gap-1.5">
 							<span
-								class="min-w-0 truncate text-[0.78rem] font-bold {isCurrent
+								class="min-w-0 truncate text-[length:var(--chat-fs-ui,0.78rem)] font-bold {isCurrent
 									? 'text-[var(--primary)]'
 									: 'text-90'}"
 							>
@@ -113,23 +113,23 @@ function play(index = 0) {
 							</span>
 							{#if track.trial}
 								<span
-									class="shrink-0 rounded bg-amber-500/15 px-1 py-px text-[0.6rem] text-amber-600 dark:text-amber-400"
+									class="shrink-0 rounded bg-amber-500/15 px-1 py-px text-[length:var(--chat-fs-caption,0.6rem)] text-amber-600 dark:text-amber-400"
 									title="会员曲目，未登录时只能试听 30 秒"
 								>
 									试听
 								</span>
 							{/if}
 							{#if track.duration > 0}
-								<span class="ml-auto shrink-0 font-mono text-[0.62rem] text-black/35 dark:text-white/35">
+								<span class="ml-auto shrink-0 font-mono text-[length:var(--chat-fs-caption,0.62rem)] text-black/35 dark:text-white/35">
 									{formatDuration(track.duration)}
 								</span>
 							{/if}
 						</span>
-						<span class="mt-0.5 flex items-center gap-1 text-[0.68rem] text-black/45 dark:text-white/45">
+						<span class="mt-0.5 flex items-center gap-1 text-[length:var(--chat-fs-caption,0.68rem)] text-black/45 dark:text-white/45">
 							<span class="min-w-0 truncate">{track.artists}</span>
 							{#if track.source === "qq"}
 								<span
-									class="shrink-0 rounded bg-black/5 px-1 py-px text-[0.58rem] dark:bg-white/10"
+									class="shrink-0 rounded bg-black/5 px-1 py-px text-[length:var(--chat-fs-caption,0.58rem)] dark:bg-white/10"
 									title="来自 QQ 音乐"
 								>
 									QQ
@@ -138,7 +138,7 @@ function play(index = 0) {
 						</span>
 						{#if track.intro}
 							<span
-								class="mt-1 block text-[0.68rem] leading-relaxed text-black/55 dark:text-white/55"
+								class="mt-1 block text-[length:var(--chat-fs-caption,0.68rem)] leading-relaxed text-black/55 dark:text-white/55"
 							>
 								{track.intro}
 							</span>
@@ -150,7 +150,7 @@ function play(index = 0) {
 	</ol>
 
 	{#if active && player.notice}
-		<p class="border-t border-black/5 px-3 py-1.5 text-[0.65rem] text-black/45 dark:border-white/10 dark:text-white/45">
+		<p class="border-t border-black/5 px-3 py-1.5 text-[length:var(--chat-fs-caption,0.65rem)] text-black/45 dark:border-white/10 dark:text-white/45">
 			{player.notice}
 		</p>
 	{/if}

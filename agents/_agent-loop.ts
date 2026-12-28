@@ -7,7 +7,14 @@ import {
 	pushTool,
 } from './_collector';
 import { parseToolArgs } from './_tool-args';
-import { planToolRound } from './_rounds';
+import { buildRoundHint, planToolRound } from './_rounds';
+import { isVisionRejection } from './_multimodal';
+import { applyToolBudget } from './_tool-budget';
+import { expandHistory, type HistoryMessage, type HistoryToolTrace } from './_history';
+import { createToolCallGuard, duplicateCallResult } from './_loop-guard';
+import { fetchWithRetry } from './_retry';
+
+export type { HistoryMessage, HistoryToolTrace };
 
 /**
  * 手写的 OpenAI 风格 tool loop —— 刻意不引任何三方包（deepagents / langchain 那套在这台
@@ -42,13 +49,9 @@ export interface ToolDef {
  * 回灌给模型的一条历史。
  *
  * content 默认还是字符串 —— 纯文本对话的行为字节级不变。只有「本轮带图且模型能读图」时，
- * 才会是一条 content array（见 _multimodal.ts 的 buildUserContent），这里刻意不 import
- * 那个模块的类型：本文件顶层不新增任何 import，否则整包可能加载期就崩。
+ * 才会是一条 content array（见 _multimodal.ts 的 buildUserContent）。
+ * 类型定义在 _history.ts（零 import，展开逻辑与单测直接用它）。
  */
-export interface HistoryMessage {
-	role: 'user' | 'assistant';
-	content: string | Record<string, unknown>[];
-}
 
 /** 运行时提示：发在正文之前，前端渲染成消息区顶部的一条细提示 */
 export interface LoopNotice {
@@ -92,7 +95,6 @@ const MAX_TOOL_CONTEXT_CHARS = 20_000;
  * 只留摘要、丢掉 content（卡片没了，但「调用过什么」还在）。
  */
 const MAX_PERSISTED_TOOL_CHARS = 8_000;
-const OMITTED_NOTE = '[更早的检索结果已省略]';
 
 /**
  * 路由用它写会话历史。
@@ -175,47 +177,6 @@ function pushToolCalls(calls: ToolCallAcc[], deltas: NonNullable<GatewayChunk['c
 	}
 }
 
-/**
- * 工具结果进上下文前的预算裁剪：单条按该工具的上限截断 + 累计超限时丢最早的。
- * 只动「喂给模型」的那条 message —— tool_result 事件里给界面的始终是完整结果。
- */
-function applyToolBudget(
-	messages: unknown[],
-	toolMessages: { index: number; cap: number }[],
-	totalCap: number,
-): void {
-	const entries = toolMessages.map(({ index, cap }) => {
-		const m = messages[index] as { role: string; content: string };
-		if (m.content.length > cap) m.content = `${m.content.slice(0, cap)}\n…（结果过长已截断）`;
-		return m;
-	});
-	let total = entries.reduce((n, m) => n + m.content.length, 0);
-	for (const m of entries) {
-		if (total <= totalCap) break;
-		if (m.content === OMITTED_NOTE) continue;
-		total -= m.content.length - OMITTED_NOTE.length;
-		m.content = OMITTED_NOTE;
-	}
-}
-
-/**
- * 上游 4xx 是不是「带了图我不认识」。跟 _multimodal.ts 的 isVisionRejection 同一套判定，
- * 但这里不能再 import（顶层 import 限制），所以内联一份最小实现——改一处必须改两处。
- *
- * 比关键词表更宽的两条：400/422 空 body，以及只有 `upstream_error` 这类通用壳子的
- * 400/422。cpa.acetaffy.mom 拒图时就只回 `[code=upstream_error] The request could not be
- * completed.`，不认这两条的话降级永远触发不了。有具体原因的 4xx（超长、参数、余额）不认。
- */
-const GENERIC_UPSTREAM_ERROR_RE = /upstream_error|the request could not be completed|internal_server_error|bad gateway/i;
-
-function looksLikeVisionRejection(status: number, detail: string): boolean {
-	if (status !== 400 && status !== 422) return false;
-	const text = detail.toLowerCase();
-	if (/image_url|multimodal|multi-modal|vision|image input/.test(text)) return true;
-	if (/content/.test(text) && /(image|array|string|invalid|unsupported)/.test(text)) return true;
-	return !text.trim() || GENERIC_UPSTREAM_ERROR_RE.test(text);
-}
-
 /** 把一条 content array 压回纯文本（降级重试用）：图片换成链接，其余文字照留 */
 function degradeMessages(messages: Record<string, unknown>[]): void {
 	for (const m of messages) {
@@ -247,15 +208,22 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 	const logger = opts.logger ?? { log() {}, error() {} };
 	const collector = opts.collector ?? createCollector();
 	const toolsByName = new Map(tools.map((t) => [t.name, t]));
-	const messages: Record<string, unknown>[] = [
-		{ role: 'system', content: system },
-		...history.map((m) => ({ role: m.role, content: m.content })),
-	];
+	// 历史展开：带 toolTrace 的 assistant 消息 → assistant(tool_calls) + role:'tool' 消息。
+	// 历史 tool 消息同样纳入预算裁剪（toolMessages 里共用一个数组）。
+	const systemPrompt = system;
+	const expanded = expandHistory(history);
+	const messages: Record<string, unknown>[] = [{ role: 'system', content: systemPrompt }, ...expanded.messages];
 	/** 每条工具消息在 messages 里的下标 + 它回灌模型时的字符上限 */
-	const toolMessages: { index: number; cap: number }[] = [];
+	// expandHistory 的下标不含 system，放进 messages 后整体 +1
+	const toolMessages: { index: number; cap: number }[] = expanded.toolMessages.map(({ index, name }) => ({
+		index: index + 1,
+		cap: toolsByName.get(name)?.maxResultChars ?? MAX_TOOL_RESULT_CHARS,
+	}));
 	const usage = { input: 0, output: 0 };
 	let rounds = 0;
 	let toolCalls = 0;
+	/** 同一请求内的重复调用检测（规范化参数精确匹配） */
+	const loopGuard = createToolCallGuard();
 	/**
 	 * 循环上界在 maxIterations 之外还要留三格兜底请求。
 	 *
@@ -285,6 +253,12 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 		const allowTools = !toolBudgetExhausted && (forceTools || round < maxIterations - 1);
 		forceTools = false;
 		rounds = round + 1;
+		// 每轮把「第几轮 / 还剩几轮能调工具」追加到 system 末尾。system 是 messages[0]，
+		// 原始 prompt 留在 systemPrompt 里，每轮重新拼一次（不越拼越长）。
+		const systemMsg = messages[0] as { role: string; content: string };
+		systemMsg.content = `${systemPrompt}${buildRoundHint(round, maxIterations, allowTools)}`;
+		// 历史与本轮的工具结果都在发请求前过一遍预算（历史 tool 消息也在 toolMessages 里）
+		applyToolBudget(messages, toolMessages, opts.maxToolContextChars ?? MAX_TOOL_CONTEXT_CHARS);
 
 		let text = '';
 		const calls: ToolCallAcc[] = [];
@@ -303,7 +277,7 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 				body.tool_choice = 'auto';
 			}
 
-			let resp = await fetch(chatCompletionsUrl(env), {
+			const requestInit: RequestInit = {
 				method: 'POST',
 				headers: {
 					'Content-Type': 'application/json',
@@ -311,13 +285,20 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 				},
 				body: JSON.stringify(body),
 				signal,
-			});
+			};
+			// 网络异常 / 429 / 5xx 退避重试（最多 2 次：400ms、1200ms）；AbortError 不重试。
+			const retryOpts = {
+				signal,
+				logger,
+				fetchImpl: (input: string, init?: RequestInit) => fetch(input, init),
+			};
+			let resp = await fetchWithRetry(chatCompletionsUrl(env), requestInit, retryOpts);
 
 			// 视觉降级：乐观发出去，上游说「这条消息里的图我不认识」就压回纯文本重试一次。
 			// 降级后 messages 里不再有 content array，后面轮次不会再进这个分支。
 			if (!resp.ok && hasArrayContent(messages)) {
 				const detail = await resp.text().catch(() => '');
-				if (looksLikeVisionRejection(resp.status, detail)) {
+				if (isVisionRejection(resp.status, detail)) {
 					logger.log('vision rejected (%d), retrying as plain text', resp.status);
 					degradeMessages(messages);
 					if (opts.onVisionUnsupported) opts.onVisionUnsupported();
@@ -327,15 +308,11 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 						code: 'vision_disabled',
 						message: '当前模型读不了图，这次先把图片链接发过去，用文字继续聊。',
 					});
-					resp = await fetch(chatCompletionsUrl(env), {
-						method: 'POST',
-						headers: {
-							'Content-Type': 'application/json',
-							Authorization: `Bearer ${env.apiKey}`,
-						},
-						body: JSON.stringify({ ...body, messages }),
-						signal,
-					});
+					resp = await fetchWithRetry(
+						chatCompletionsUrl(env),
+						{ ...requestInit, body: JSON.stringify({ ...body, messages }) },
+						retryOpts,
+					);
 				}
 			}
 			if (!resp.ok || !resp.body) {
@@ -503,25 +480,26 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 			})),
 		});
 
-		for (const call of executable) {
-			toolCalls += 1;
-			let summary: string;
-			let content: string;
-			let ok = true;
+		// 同轮可执行的调用（最多 MAX_TOOL_CALLS_PER_TURN）并发执行：先同步「占位」判重
+		// （同一批里先到的执行、后到相同参数的被拦），再用 Promise.all 并发跑，
+		// 每个调用自己 try/catch —— 一个失败只影响自己的结果。之后再按原顺序依次
+		// yield tool_result / 写 collector / push messages，保持事件顺序与协议合法。
+		const planned = executable.map((call) => {
+			const claim = loopGuard.claim(call.name, call.args);
+			return { call, claim };
+		});
+		const runOne = async (call: ToolCallAcc): Promise<{ call: ToolCallAcc; ok: boolean; summary: string; content: string }> => {
 			try {
 				const tool = toolsByName.get(call.name);
 				if (!tool) throw new Error(`未知工具：${call.name}`);
 				const args = parseToolArgs(call.args);
 				const result = await tool.run(args, ctx);
-				summary = result.summary;
-				content = result.content;
+				return { call, ok: true, summary: result.summary, content: result.content };
 			} catch (e) {
 				const msg = (e as Error).message || String(e);
-				ok = false;
-				summary = `调用失败：${msg}`;
 				// 参数解析失败时把原始 args 一起回灌 —— 只说「Unexpected end of JSON input」
 				// 模型根本不知道自己漏了什么，下一轮只能盲猜。
-				content = JSON.stringify({
+				const content = JSON.stringify({
 					error: msg,
 					...(e instanceof SyntaxError && call.args.trim()
 						? {
@@ -531,7 +509,36 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 						: {}),
 				});
 				logger.error('tool %s failed: %s', call.name, msg);
+				return { call, ok: false, summary: `调用失败：${msg}`, content };
 			}
+		};
+		/** 同一批并发里「第一次调用」的结果，供同批重复调用拿到摘要 */
+		const firstResults = new Map<string, Promise<{ summary: string; ok: boolean }>>();
+		const executed = await Promise.all(
+			planned.map(async ({ call, claim }) => {
+				toolCalls += 1;
+				if (claim.duplicate) {
+					// 重复调用不再真正执行，但结果照样是一条合法 JSON + 摘要，
+					// 并走完 tool_result / collector / messages 全套，维持协议合法。
+					let previous = loopGuard.summaryOf(claim.key);
+					const owner = firstResults.get(claim.key);
+					if (!previous && owner) {
+						const first = await owner.catch(() => null);
+						if (first) previous = first.summary;
+					}
+					const dup = duplicateCallResult(previous);
+					return { call, ok: dup.ok, summary: dup.summary, content: dup.content };
+				}
+				const pending = runOne(call).then((result) => {
+					// 记下第一次调用的摘要，后续重复调用引用它
+					loopGuard.remember(claim.key, result.summary);
+					return result;
+				});
+				firstResults.set(claim.key, pending);
+				return pending;
+			}),
+		);
+		for (const { call, ok, summary, content } of executed) {
 			// 前端看到完整结果；模型只拿到截断后的版本
 			yield sseEvent({ type: 'tool_result', id: call.id, name: call.name, ok, summary, content });
 			// 顺手记一份给会话历史：刷新后要靠它把卡片画回来
@@ -575,8 +582,6 @@ export async function* runToolLoop(opts: ToolLoopOptions): AsyncGenerator<string
 			});
 			toolMessages.push({ index: messages.length - 1, cap: MAX_TOOL_RESULT_CHARS });
 		}
-
-		applyToolBudget(messages, toolMessages, opts.maxToolContextChars ?? MAX_TOOL_CONTEXT_CHARS);
 	}
 
 	yield sseEvent({

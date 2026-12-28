@@ -95,7 +95,8 @@ export interface SessionRuntime {
 	/** 气泡：user 轮 + assistant 轮，含工具片段 */
 	msgs: Msg[];
 	/**
-	 * 回灌给 `/assistant` 的历史：只有 user / assistant 文字，工具片段不进去。
+	 * 回灌给 `/assistant` 的历史：user / assistant 文字，assistant 轮可带
+	 * `toolTrace`（经 chat-core 的 toolTraceFromParts 瘦身后随轮回传）。
 	 * 服务端按「末尾只有一个 user」裁切历史（agents/assistant/index.ts），
 	 * 所以**同一会话内必须串行**，这条不变式由 `status` 守着。
 	 */

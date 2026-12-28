@@ -15,8 +15,8 @@ import { Icon } from "astro-icon/components";
         <div id="total-count" class="ml-auto text-sm text-50">加载中...</div>
       </div>
 
-      <!-- 年月筛选器 -->
-      <div id="filter-container" class="flex flex-wrap gap-2 items-center">
+      <!-- 年 / 月 / 日三级筛选器（按钮由 JS 动态生成） -->
+      <div id="filter-container" class="flex flex-col gap-2 items-stretch">
         <!-- 由JS动态生成 -->
         <div class="text-sm text-50">加载筛选器中...</div>
       </div>
@@ -54,8 +54,10 @@ import { Icon } from "astro-icon/components";
   </div>
 </MainGridLayout>
 
-<style>
-  .loading-bar {
+<style is:global>
+  /* 卡片和筛选器都是 src/scripts/gallery.ts 动态注入的，没有 Astro 的 scoped 属性，
+     所以这部分样式必须全局生效；统一用 #gallery-grid / #filter-container 限定范围，避免污染其他页面。 */
+  #gallery-grid .loading-bar {
     transition: opacity 0.5s ease-out;
   }
 
@@ -64,25 +66,55 @@ import { Icon } from "astro-icon/components";
     100% { transform: translateX(400%); }
   }
 
-  .animate-loading-progress {
+  #gallery-grid .animate-loading-progress {
     animation: loading-progress 1.5s ease-in-out infinite;
   }
 
-  .filter-btn.active {
-    background: var(--primary);
-    color: white;
+  #filter-container .filter-row,
+  #filter-container .filter-subrow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
   }
 
-  .dark .filter-btn.active {
-    color: rgba(0, 0, 0, 0.7);
-  }
-
-  .month-pills {
+  /* 行显隐用 hidden 属性控制；上面的 display:flex 会盖掉 UA 的 [hidden]，这里补回来 */
+  #filter-container [hidden] {
     display: none;
   }
 
-  .month-pills.show {
-    display: flex;
+  #filter-container .filter-row-label {
+    font-size: 0.75rem;
+    line-height: 1;
+    color: rgba(0, 0, 0, 0.45);
+    user-select: none;
+  }
+
+  :root.dark #filter-container .filter-row-label {
+    color: rgba(255, 255, 255, 0.45);
+  }
+
+  /* 选中态：与分页当前页、按钮主色保持一致，亮/暗主题下都有足够对比 */
+  #filter-container .filter-btn.active {
+    background-color: var(--primary);
+    color: #fff;
+    font-weight: 700;
+    box-shadow: 0 2px 8px color-mix(in oklch, var(--primary) 35%, transparent);
+  }
+
+  :root.dark #filter-container .filter-btn.active {
+    color: rgba(0, 0, 0, 0.7);
+  }
+
+  /* 选中某一天时，所属月份给一个半高亮，表明当前筛选项的上下文 */
+  #filter-container .filter-btn.ancestor {
+    background-color: color-mix(in oklch, var(--primary) 22%, transparent);
+    color: var(--primary);
+  }
+
+  :root.dark #filter-container .filter-btn.ancestor {
+    background-color: color-mix(in oklch, var(--primary) 30%, transparent);
+    color: var(--primary);
   }
 </style>
 

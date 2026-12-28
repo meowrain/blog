@@ -2,6 +2,7 @@ import { estimateTokens } from '../_article';
 import { runToolLoop, type HistoryMessage, type ToolLoopCollector } from '../_agent-loop';
 import { getAgentEnv } from '../_model';
 import { createLogger, createSSEResponse, stripDsml } from '../_shared';
+import { TURN_OVERHEAD_TOKENS, selectHistoryRounds } from '../assistant/_history';
 import { loadCorpus, loadNotes, siteOrigin, type NoteCorpus, type PostRecord } from './_corpus';
 import { TOOLS, type ArticleCtx, type FindCtx } from './_tools';
 
@@ -167,21 +168,22 @@ export async function onRequest(context: any) {
 	const origin = siteOrigin(rawEnv);
 	const article = buildArticleCtx(body);
 
-	// 历史按预算从最新往回保留，单轮超长的输入也截断
+	// 历史按预算从最新往回保留：单轮超长的输入先截断，再以「user + assistant 整轮」为原子裁剪
+	// （与 /assistant 共用 selectHistoryRounds，不拆散轮次、不留开头的孤立 assistant）
 	const capped = clean.map((m) => ({
 		role: m.role,
 		content: capTurn(m.content),
 	}));
 	const system = buildSystemPrompt(origin, article);
-	const kept: HistoryMessage[] = [];
-	let used = estimateTokens(system);
-	for (let i = capped.length - 1; i >= 0; i--) {
-		const turn = capped[i];
-		const cost = estimateTokens(turn.content) + 8;
-		if (kept.length && used + cost > MODEL_CONTEXT_TOKENS - MAX_HISTORY_TOKENS) break;
-		used += cost;
-		kept.unshift(turn);
-	}
+	const kept: HistoryMessage[] = selectHistoryRounds(
+		capped,
+		(turn) => estimateTokens(turn.content) + TURN_OVERHEAD_TOKENS,
+		{
+			contextTokens: MODEL_CONTEXT_TOKENS,
+			maxHistoryTokens: MAX_HISTORY_TOKENS,
+			systemTokens: estimateTokens(system),
+		},
+	);
 
 	logger.log(
 		'POST /find conv=%s origin=%s article=%s sections=%d/%dchars turns=%d(kept %d) latest=%s',

@@ -1,6 +1,7 @@
 <script lang="ts">
 import Icon from "@iconify/svelte";
 import { canMutate, isLastRoundAnswer, isLastUserTurn } from "@utils/chat-core";
+import { copyText } from "@utils/clipboard";
 import { hasSpeakableText } from "@utils/speech-core";
 import {
 	type NoticeFn,
@@ -96,7 +97,7 @@ let {
  * 尺寸和禁用态就不会各写一套 —— 触屏可点区域靠 `h-8 min-w-8` 保证 ≥ 32px。
  */
 const ACTION_CLASS =
-	"chat-act flex h-8 min-w-8 items-center justify-center gap-1 rounded-full px-2 text-[0.72rem] transition disabled:opacity-35";
+	"chat-act flex h-8 min-w-8 items-center justify-center gap-1 rounded-full px-2 text-[length:var(--chat-fs-meta,0.72rem)] transition disabled:opacity-35";
 
 /** 只读视图；写入一律走 sessionStore.patch（见 chat-session 的 EMPTY_RUNTIME 注释） */
 const runtime = $derived(sessionStore.get(sessionId));
@@ -209,10 +210,74 @@ const regenerateHint = $derived(
 		? `丢掉这条回答重跑一次（会先取消 ${queued} 条排队消息）`
 		: "丢掉这条回答，用同一个问题重跑一次",
 );
+
+// ── 复制这条回答 ──────────────────────────────────────────────────
+
+/** 复制成功 / 失败反馈：按钮换成对勾 1 秒（失败给红色，同代码块的口径） */
+let copyState = $state<"idle" | "copied" | "failed">("idle");
+let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 有没有东西可复制：空白 / 只有工具卡的回答不给按钮 */
+const copyable = $derived(text.trim().length > 0);
+
+function clearCopyTimer() {
+	if (copyTimer !== undefined) {
+		clearTimeout(copyTimer);
+		copyTimer = undefined;
+	}
+	// 切到另一条 / 卸载时把状态收干净，别把对勾带到别的消息上
+	if (copyState !== "idle") copyState = "idle";
+}
+
+function markCopyState(next: "copied" | "failed") {
+	clearCopyTimer();
+	copyState = next;
+	copyTimer = setTimeout(() => {
+		copyState = "idle";
+		copyTimer = undefined;
+	}, next === "copied" ? 1000 : 1600);
+}
+
+/**
+ * 复制整条回答（`text` 是 Markdown 源文本，与导出 .md 一致）。
+ *
+ * 流式生成中也允许点：复制的是这一刻已经收到的部分（见 `MessageActionsSlot.busy` 注释），
+ * 所以 `disabled` 只看 `copyable`、不看 `locked` / `busy`。
+ */
+async function copyAnswer() {
+	if (!copyable) return;
+	markCopyState((await copyText(text)) ? "copied" : "failed");
+}
+
+$effect(() => () => clearCopyTimer());
 </script>
 
-{#if canRegenerate || canEdit || speakable || actions}
+{#if canRegenerate || canEdit || speakable || copyable || actions}
 	<div class="chat-actions flex flex-wrap items-center gap-1">
+		{#if copyable}
+			<button
+				class="{ACTION_CLASS} copy-act hover:bg-black/[0.06] hover:text-[var(--primary)] dark:hover:bg-white/10"
+				class:is-copied={copyState === "copied"}
+				class:is-failed={copyState === "failed"}
+				title={copyState === "failed"
+					? "复制失败，请手动选中文字复制"
+					: copyState === "copied"
+						? "已复制"
+						: "复制这条回答（Markdown）"}
+				aria-label={copyState === "copied" ? "已复制这条回答" : "复制这条回答"}
+				onclick={() => void copyAnswer()}
+			>
+				{#if copyState === "copied"}
+					<Icon icon="material-symbols:check-rounded" class="text-[length:var(--chat-fs-icon,1rem)]" />
+				{:else}
+					<Icon icon="material-symbols:content-copy-rounded" class="text-[length:var(--chat-fs-icon,1rem)]" />
+				{/if}
+				<span class="hidden sm:inline">
+					{copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制"}
+				</span>
+			</button>
+		{/if}
+
 		{#if canRegenerate}
 			<button
 				class="{ACTION_CLASS} hover:bg-black/[0.06] hover:text-[var(--primary)] dark:hover:bg-white/10"
@@ -221,7 +286,7 @@ const regenerateHint = $derived(
 				aria-label="重新生成这条回答"
 				onclick={regenerate}
 			>
-				<Icon icon="material-symbols:refresh-rounded" class="text-[1rem]" />
+				<Icon icon="material-symbols:refresh-rounded" class="text-[length:var(--chat-fs-icon,1rem)]" />
 				<span class="hidden sm:inline">重答</span>
 			</button>
 		{/if}
@@ -234,7 +299,7 @@ const regenerateHint = $derived(
 				aria-label="编辑这条消息"
 				onclick={edit}
 			>
-				<Icon icon="material-symbols:edit-outline-rounded" class="text-[1rem]" />
+				<Icon icon="material-symbols:edit-outline-rounded" class="text-[length:var(--chat-fs-icon,1rem)]" />
 				<span class="hidden sm:inline">编辑</span>
 			</button>
 		{/if}
@@ -249,18 +314,18 @@ const regenerateHint = $derived(
 				onclick={toggleRead}
 			>
 				{#if reading}
-					<Icon icon="material-symbols:progress-activity" class="chat-action-spin text-[1rem]" />
+					<Icon icon="material-symbols:progress-activity" class="chat-action-spin text-[length:var(--chat-fs-icon,1rem)]" />
 				{:else}
 					<Icon
 						icon={active
 							? "material-symbols:stop-circle-outline-rounded"
 							: "material-symbols:volume-up-outline-rounded"}
-						class="text-[1rem]"
+						class="text-[length:var(--chat-fs-icon,1rem)]"
 					/>
 				{/if}
 				<span class="hidden sm:inline">{active ? "停止" : "朗读"}</span>
 				{#if progress}
-					<span class="text-[0.62rem] opacity-60">{progress}</span>
+					<span class="text-[length:var(--chat-fs-caption,0.62rem)] opacity-60">{progress}</span>
 				{/if}
 			</button>
 		{/if}
@@ -272,7 +337,7 @@ const regenerateHint = $derived(
 				aria-label="重新朗读最新内容"
 				onclick={restartRead}
 			>
-				<Icon icon="material-symbols:refresh-rounded" class="text-[0.9rem]" />
+				<Icon icon="material-symbols:refresh-rounded" class="text-[length:var(--chat-fs-icon-sm,0.9rem)]" />
 				<span class="hidden sm:inline">内容有更新，重新朗读</span>
 			</button>
 		{/if}
@@ -285,8 +350,8 @@ const regenerateHint = $derived(
 
 <style>
 	.chat-actions {
-		/* 默认低调，鼠标上来才明显：一行按钮全长亮会把正文挤成配角 */
-		opacity: 0.55;
+		/* 默认稍淡，鼠标上来才全亮：一行按钮全亮会把正文挤成配角，但 0.55 太淡看不清 */
+		opacity: 0.75;
 		transition: opacity 0.18s ease;
 	}
 
@@ -300,6 +365,14 @@ const regenerateHint = $derived(
 		.chat-actions {
 			opacity: 1;
 		}
+	}
+
+	.chat-act.is-copied {
+		color: var(--primary);
+	}
+
+	.chat-act.is-failed {
+		color: rgb(239 68 68);
 	}
 
 	.chat-act {
