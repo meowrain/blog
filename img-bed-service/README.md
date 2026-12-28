@@ -33,10 +33,11 @@ img-bed-service/
 | 缩略图 | `public/api/i/_t/YYYY/MM/DD/<name>.webp` | `<IMG_BASE_URL>/api/i/_t/YYYY/MM/DD/<name>.webp` |
 | 画廊索引 | `public/api/i/images.json` | — |
 
-- **图片类型只认 magic bytes**：`png` / `jpeg` / `webp` / `gif` / `avif`，其余（含 `svg`、`heic`、伪装扩展名的文本、空文件）一律拒绝。不信任扩展名与 Content-Type。
+- **图片类型只认 magic bytes**：`png` / `jpeg` / `webp` / `gif` / `avif`，以及实况照片（Live Photo）的静帧 `heic` 和伴生视频 `mov`（QuickTime，`ftyp` brand `qt  `）；其余（含 `svg`、伪装扩展名的文本、空文件）一律拒绝。不信任扩展名与 Content-Type。
+- **实况照片**：一次 multipart 里同时提交静帧（jpg/png/webp/gif/avif/heic）与 `.mov` 伴生视频。配对规则：① 原始文件名去掉扩展名、忽略大小写相同即配对（如 `IMG_0001.JPG` + `IMG_0001.MOV`）；② 表单带 `live=1` 时，未按名字配对的 MOV 按提交顺序配给同批未配对的静帧。配对成功后 MOV 跟随静帧的最终 basename 落盘（`<name>.jpg` + `<name>.mov`），响应与 `images.json` 中该静帧条目带 `live: { video: "<MOV 外链>" }`。单独提交的 MOV 与没配上 MOV 的 HEIC 返回失败项（不落盘、不阻断同批其它文件）；HEIC 不再作为普通单图放开。
 - **文件名**：默认 `IMG_KEEP_NAME=0`（与 EasyImage / PicList 插件一致）用 `<6位随机>-1.<ext>`；设 `IMG_KEEP_NAME=1` 保留清洗后的原名 —— 去掉路径分隔符、控制字符、Windows 非法字符、URL 保留字符（`# % ? & = [ ]` 等）与首尾点横线，空白转 `-`，上限 80 字符，中文保留；重名或缩略图/原图 basename 冲突时追加 `-<6位随机小写字母数字>`。
-- **缩略图**：`IMG_THUMB=1` 且 `sharp` 可用时生成（宽 400、质量 72、不放大、按 EXIF 旋转）。同名不同扩展名（如 `a.png` 与 `a.jpg`）的缩略图都叫 `a.webp`，命名阶段会把缩略图路径也纳入占用检查，冲突时自动追加随机后缀，保证原图与缩略图 basename 一一对应。`sharp` 不可用时不报错，响应里带 `warnings`，上传照常成功。`sharp` 默认沿 Node 模块解析向上找到博客仓库的 `node_modules/sharp`，也可以用 `IMG_SHARP_PATH` 显式指定。
-- **画廊索引**：`IMG_INDEX=1` 时增量更新 `images.json` —— 保留既有条目顺序、删掉磁盘上已不存在的条目、新图按日期倒序插入（同一天的新图插在同日期既有条目之后）；忽略 `_t`、`recycle`、`cache`、`gallery-meow` 目录以及 `images.json` / `index.html` / `favicon.ico`。`images.json` 里的 `url` 与上传响应使用同一规则：去掉开头 `public/`（自定义 `IMG_IMAGE_DIR` 如 `images/gallery` 则为 `/images/gallery/...`），每个路径段 `encodeURIComponent`。
+- **缩略图**：`IMG_THUMB=1` 且 `sharp` 可用时生成（宽 400、质量 72、不放大、按 EXIF 旋转）。同名不同扩展名（如 `a.png` 与 `a.jpg`）的缩略图都叫 `a.webp`，命名阶段会把缩略图路径也纳入占用检查，冲突时自动追加随机后缀，保证原图与缩略图 basename 一一对应。`sharp` 不可用时不报错，响应里带 `warnings`，上传照常成功。`sharp` 默认沿 Node 模块解析向上找到博客仓库的 `node_modules/sharp`，也可以用 `IMG_SHARP_PATH` 显式指定。MOV 自身不生成缩略图（它配在静帧上，缩略图来自静帧）；HEIC 静帧 sharp 通常解不了，会改用 `ffmpeg`（`IMG_FFMPEG_BIN`，默认 `ffmpeg`）抽配对 MOV 的首帧再压 webp，失败只记 warning。
+- **画廊索引**：`IMG_INDEX=1` 时增量更新 `images.json` —— 保留既有条目顺序、删掉磁盘上已不存在的条目、新图按日期倒序插入（同一天的新图插在同日期既有条目之后）；忽略 `_t`、`recycle`、`cache`、`gallery-meow` 目录以及 `images.json` / `index.html` / `favicon.ico`。`.mov` 不单独成条目，扫描时按「同目录同 basename」配回静帧条目的 `live.video`；孤立 MOV 不入索引。`images.json` 里的 `url` 与上传响应使用同一规则：去掉开头 `public/`（自定义 `IMG_IMAGE_DIR` 如 `images/gallery` 则为 `/images/gallery/...`），每个路径段 `encodeURIComponent`。
 
 ## HTTP 接口
 
@@ -48,6 +49,7 @@ img-bed-service/
 
 - 请求体：`multipart/form-data`
 - 文件字段：`image`（可重复；也接受 `image[]`、`file`、`files`），一次可传多张，默认最多 20 张（`IMG_MAX_FILES`），超出返回 400
+- 实况照片：静帧放 `image`，伴生 `.mov` 放 `image` 或 `video` / `liveVideo` / `live_video` 字段均可；原始文件名相同（忽略扩展名与大小写）即自动配对，或带表单字段 `live=1` 按顺序配对。两者合计计入 `IMG_MAX_FILES`
 - 令牌来源（三选一）：
   - 表单字段 `token`
   - 请求头 `X-Img-Token: <token>`
@@ -70,6 +72,7 @@ img-bed-service/
 ```
 
 - `thumbnail`：未开启缩略图或 `sharp` 不可用时为空字符串。
+- `live`：仅实况照片会带，形如 `{ "video": "https://.../api/i/2026/12/27/example.mov" }`；普通单图响应无此字段（与旧版一致）。
 - `commit`：本次提交的短 sha（无改动时为 `null`）；`pushed`：是否真正推送成功。
 - `warnings`：可选数组，例如 `sharp` 不可用、单张缩略图失败等。
 
@@ -103,7 +106,7 @@ img-bed-service/
 ### 其它接口
 
 - `GET /healthz`：探活，返回 `{ ok, repo, branch, baseUrl }`，不含任何令牌。
-- `GET` / `HEAD /api/i/<...>`：从本地仓库图片目录只读直出，方便本地自测。会拒绝 `..`、`.`、空段、NUL、反斜杠穿越；图片根目录、中间路径与目标文件逐级校验不允许符号链接，并确认真实路径落在 `realpath(repoPath)` 内。`images.json` 返回 `application/json; charset=utf-8` 且 `Cache-Control: no-cache`，其它图片保留 `public, max-age=604800, immutable`。
+- `GET` / `HEAD /api/i/<...>`：从本地仓库图片目录只读直出，方便本地自测。会拒绝 `..`、`.`、空段、NUL、反斜杠穿越；图片根目录、中间路径与目标文件逐级校验不允许符号链接，并确认真实路径落在 `realpath(repoPath)` 内。`images.json` 返回 `application/json; charset=utf-8` 且 `Cache-Control: no-cache`，其它图片保留 `public, max-age=604800, immutable`。视频（`.mov`/`.mp4`/`.webm`）按 `Accept-Ranges: bytes` 支持单段 `Range`（206 / 416），`.heic` 返回 `image/heic`、`.mov` 返回 `video/quicktime`。
 - `OPTIONS <任意路径>`：CORS 预检，返回 204，允许头 `content-type, authorization, x-img-token`。
 
 ### curl 示例
@@ -123,6 +126,16 @@ curl -X POST http://127.0.0.1:8787/ \
 curl -X POST http://127.0.0.1:8787/ \
   -H "X-Img-Token: $IMG_UPLOAD_TOKEN" \
   -F image=@./a.png -F image=@./b.jpg
+
+# 实况照片：同名静帧 + MOV（不需要额外字段）
+curl -X POST http://127.0.0.1:8787/ \
+  -H "X-Img-Token: $IMG_UPLOAD_TOKEN" \
+  -F image=@./IMG_0001.JPG -F video=@./IMG_0001.MOV
+
+# 实况照片：文件名不同时带 live=1 按顺序配对
+curl -X POST http://127.0.0.1:8787/ \
+  -H "X-Img-Token: $IMG_UPLOAD_TOKEN" \
+  -F live=1 -F image=@./still.jpg -F image=@./clip.mov
 
 # 错误示例：缺图 400 / 令牌错 403 / 非图片 400 / 超大 413
 curl -i -X POST http://127.0.0.1:8787/ -F token="$IMG_UPLOAD_TOKEN"
@@ -149,7 +162,7 @@ curl http://127.0.0.1:8787/healthz
 | `IMG_IMAGE_DIR` | `public/api/i` | 仓库内图片目录（相对仓库、不可含 `..`） |
 | `IMG_HOST` | `127.0.0.1` | 监听地址 |
 | `IMG_PORT` | `8787` | 监听端口 |
-| `IMG_MAX_BYTES` | `5242880` | 单张大小上限（字节） |
+| `IMG_MAX_BYTES` | `20971520` | 单文件大小上限（字节，20MB；实况照片的 JPEG/HEIC 与 MOV 各按此上限） |
 | `IMG_MAX_FILES` | `20` | 单次请求最多文件数，超出返回 400 |
 | `IMG_KEEP_NAME` | `0` | 0 用 `<6位随机>-1.<ext>`（与 EasyImage 默认一致），1 保留清洗后的原文件名 |
 | `IMG_THUMB` | `1` | 1 生成 `_t/` 缩略图 |
@@ -157,6 +170,7 @@ curl http://127.0.0.1:8787/healthz
 | `IMG_GIT_TOKEN` | 空 | 可选，CNB 访问令牌；走 `GIT_ASKPASS` |
 | `IMG_CNB_BIN` | 空 | 可选，cnb 可执行文件绝对路径；优先级高于 PATH 查找，适合 systemd |
 | `IMG_SHARP_PATH` | 空 | 可选，显式指定 sharp 模块入口或包目录 |
+| `IMG_FFMPEG_BIN` | `ffmpeg` | 可选，ffmpeg 可执行文件（HEIC 静帧用 MOV 首帧做缩略图）；不存在时只记 warning |
 
 ### git 认证策略
 
@@ -240,7 +254,7 @@ journalctl -u img-bed -f
 ## 安全说明
 
 - 上传令牌支持多个（逗号分隔），比较使用 `crypto.timingSafeEqual`，长度补齐避免按长度短路。
-- 图片类型只认 magic bytes，拒绝 `svg`（可携带脚本）与 `heic`，拒绝空文件；落盘文件名清洗掉路径分隔符、控制字符与 URL 保留字符，防止目录穿越与链接错位；外链与 `images.json` 对每个路径段 `encodeURIComponent`。
+- 图片类型只认 magic bytes，拒绝 `svg`（可携带脚本），拒绝空文件；`heic` 只在作为实况照片静帧并配有 `.mov` 时接受，`mov` 只在配有静帧时接受；落盘文件名清洗掉路径分隔符、控制字符与 URL 保留字符，防止目录穿越与链接错位；外链与 `images.json` 对每个路径段 `encodeURIComponent`。
 - 写盘前逐级 `lstat` 拒绝符号链接目录/文件，文件用 `flag: 'wx'` 原子新建，缩略图与索引走临时文件 + rename；上传无法通过符号链接写到仓库外。
 - `IMG_IMAGE_DIR` 必须是仓库内相对路径，拒绝绝对路径与 `..`。
 - 本地只读接口 `/api/i/*` 在解码后拒绝 `.` / `..` / 空段 / 反斜杠 / NUL，并用 `resolve` 前缀与 `realpath` 双重校验，防止路径穿越与符号链接逃逸。

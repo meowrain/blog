@@ -22,6 +22,10 @@ import { createAuth, ensureRepo, syncRepo } from "./git.js";
 import { tokenMatches, uploadBatch } from "./upload.js";
 
 export const FILE_FIELDS = ["image", "image[]", "file", "files"];
+/** 实况照片伴生视频字段（与 image 同批提交时可直接点名） */
+export const LIVE_VIDEO_FIELDS = ["video", "liveVideo", "live_video"];
+/** 实况照片标记字段：live=1 / true 时把本批 MOV 按顺序配给静帧 */
+export const LIVE_FLAG_FIELD = "live";
 export const UPLOAD_PATHS = new Set(["/", "/upload", "/api/upload"]);
 /** 单次请求最多文件数默认值（IMG_MAX_FILES 可覆盖） */
 export const DEFAULT_MAX_FILES = 20;
@@ -35,11 +39,19 @@ const MIME_BY_EXT = {
   ".gif": "image/gif",
   ".webp": "image/webp",
   ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+  ".mov": "video/quicktime",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
   ".bmp": "image/bmp",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
   ".json": "application/json; charset=utf-8",
 };
+
+/** 支持 Range 直出的扩展名（本地自测视频拖动进度用） */
+const VIDEO_EXTENSIONS = new Set([".mov", ".mp4", ".webm"]);
 
 export const CORS_HEADERS = {
   "access-control-allow-origin": "*",
@@ -155,10 +167,11 @@ function countParts(form) {
   return n;
 }
 
-/** 按字段顺序收集文件；同一字段可重复出现多张。超过 maxFiles 由调用方报错 */
+/** 按字段顺序收集文件；同一字段可重复出现多张。超过 maxFiles 由调用方报错。
+ *  实况照片的伴生视频可以放 image 字段，也可以单独放 video/liveVideo 字段。 */
 export async function collectFiles(form) {
   const files = [];
-  for (const field of FILE_FIELDS) {
+  for (const field of [...FILE_FIELDS, ...LIVE_VIDEO_FIELDS]) {
     const values = form.getAll(field);
     for (const value of values) {
       if (typeof value === "string") continue;
@@ -168,6 +181,15 @@ export async function collectFiles(form) {
     }
   }
   return files;
+}
+
+/** 从表单读取实况标记（live=1 / true / yes 等非假值视为开启） */
+export function readLiveFlag(form) {
+  if (!form || typeof form.get !== "function") return false;
+  const value = form.get(LIVE_FLAG_FIELD);
+  if (value === undefined || value === null || typeof value !== "string") return false;
+  const raw = value.trim();
+  return raw !== "" && !/^(0|false|no|off)$/i.test(raw);
 }
 
 /**
@@ -250,23 +272,49 @@ async function serveLocalImage(req, res, config, pathname) {
   }
 
   const isIndex = resolved.ext === ".json" && path.basename(resolved.abs) === "images.json";
+  const isVideo = VIDEO_EXTENSIONS.has(resolved.ext);
   const headers = {
     "content-type": MIME_BY_EXT[resolved.ext] || "application/octet-stream",
-    // images.json 可能被频繁更新，不做长缓存；图片内容不可变，长缓存
+    // images.json 可能被频繁更新，不做长缓存；图片/视频内容不可变，长缓存
     "cache-control": isIndex ? "no-cache" : "public, max-age=604800, immutable",
+    "accept-ranges": "bytes",
     "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET, HEAD, OPTIONS",
     "x-content-type-options": "nosniff",
-    "content-length": stat.size,
   };
-  if (req.method === "HEAD") {
-    res.writeHead(200, headers);
+
+  // 视频（MOV）需要 Range：不支持的客户端拿完整 200，支持的可按区间取，拖动进度条才正常
+  const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+  const range = isVideo ? parseRangeHeader(rangeHeader, stat.size) : null;
+  if (range === "invalid") {
+    res.writeHead(416, { ...headers, "content-range": `bytes */${stat.size}` });
     res.end();
     return;
   }
-  res.writeHead(200, headers);
+  const start = range ? range.start : 0;
+  const end = range ? range.end : stat.size - 1;
+  const length = end - start + 1;
+
+  if (req.method === "HEAD") {
+    res.writeHead(range ? 206 : 200, {
+      ...headers,
+      "content-length": length,
+      ...(range ? { "content-range": `bytes ${start}-${end}/${stat.size}` } : {}),
+    });
+    res.end();
+    return;
+  }
+  res.writeHead(range ? 206 : 200, {
+    ...headers,
+    "content-length": length,
+    ...(range ? { "content-range": `bytes ${start}-${end}/${stat.size}` } : {}),
+  });
+  if (length <= 0) {
+    res.end();
+    return;
+  }
   await new Promise((resolve) => {
-    const stream = fs.createReadStream(fileReal);
+    const stream = fs.createReadStream(fileReal, length === stat.size ? undefined : { start, end });
     stream.on("error", () => {
       res.destroy();
       resolve();
@@ -278,6 +326,35 @@ async function serveLocalImage(req, res, config, pathname) {
     });
     stream.pipe(res);
   });
+}
+
+/**
+ * 解析单段 Range 头（`bytes=start-end` / `bytes=start-` / `bytes=-suffix`）。
+ * 返回 null（无 Range 或无法按字节处理，退回 200 整文件） / "invalid"（416） / { start, end }。
+ */
+export function parseRangeHeader(header, size) {
+  const raw = String(header || "").trim();
+  if (!raw) return null;
+  const m = raw.match(/^bytes=(\d*)-(\d*)$/);
+  if (!m) return null; // 多段或非 bytes 单位：退回整文件
+  if (size <= 0) return "invalid";
+  const [, startStr, endStr] = m;
+  if (!startStr && !endStr) return "invalid";
+  let start;
+  let end;
+  if (!startStr) {
+    const suffix = Number.parseInt(endStr, 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return "invalid";
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number.parseInt(startStr, 10);
+    end = endStr ? Number.parseInt(endStr, 10) : size - 1;
+    if (!Number.isFinite(start) || start >= size) return "invalid";
+    if (!Number.isFinite(end) || end >= size) end = size - 1;
+    if (end < start) return "invalid";
+  }
+  return { start, end };
 }
 
 /**
@@ -375,7 +452,15 @@ async function handleRequest(req, res, config, deps) {
 
   let batch;
   try {
-    batch = await uploadBatch({ config, files, auth, log, env, ...(sharpLoader ? { sharpLoader } : {}) });
+    batch = await uploadBatch({
+      config,
+      files,
+      live: readLiveFlag(form),
+      auth,
+      log,
+      env,
+      ...(sharpLoader ? { sharpLoader } : {}),
+    });
   } catch (err) {
     const status = Number.isInteger(err?.status) ? err.status : 500;
     log(`上传失败: ${err.message}`);
@@ -391,7 +476,7 @@ async function handleRequest(req, res, config, deps) {
     return;
   }
 
-  // 单张：EasyImage 平铺结构
+  // 单张（含 1 静帧 + 1 MOV 的实况照片）：EasyImage 平铺结构
   if (results.length === 1) {
     const r = ok[0];
     const body = {
@@ -404,6 +489,7 @@ async function handleRequest(req, res, config, deps) {
       commit: r.commit ? r.commit.slice(0, 7) : null,
       pushed: Boolean(r.pushed),
     };
+    if (r.live) body.live = r.live;
     if (r.warnings?.length) body.warnings = r.warnings;
     json(res, body, 200);
     return;
@@ -423,12 +509,14 @@ async function handleRequest(req, res, config, deps) {
             srcName: r.srcName,
             thumbnail: r.thumbnail || "",
             size: r.size,
+            ...(r.live ? { live: r.live } : {}),
           }
         : { result: "failed", code: r.status || 400, message: r.error },
     ),
     commit: ok[0].commit ? ok[0].commit.slice(0, 7) : null,
     pushed: Boolean(ok[0].pushed),
   };
+  if (ok[0].live) body.live = ok[0].live;
   if (ok[0].warnings?.length) body.warnings = ok[0].warnings;
   json(res, body, 200);
 }

@@ -10,9 +10,13 @@ import {
   Res,
   ServiceUnavailableException,
   UploadedFile,
+  UploadedFiles,
   UseInterceptors,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import {
+  FileFieldsInterceptor,
+  FileInterceptor,
+} from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { IMGBED, UPLOAD } from '../common/constants';
@@ -25,6 +29,12 @@ export interface UploadedFileLike {
   buffer: Buffer;
 }
 
+/**
+ * 允许透传给图床的文件类型：
+ * - 普通图片 png / jpeg / gif / webp / avif / svg
+ * - 实况照片（Live Photo）静帧 HEIC（image/heic / image/heif）与伴生视频 MOV（video/quicktime）
+ * 这里只做白名单初筛，真正的格式识别仍由图床按 magic bytes 判断。
+ */
 const ALLOWED_MIME = new Set([
   'image/png',
   'image/jpeg',
@@ -32,6 +42,24 @@ const ALLOWED_MIME = new Set([
   'image/webp',
   'image/avif',
   'image/svg+xml',
+  'image/heic',
+  'image/heif',
+  'video/quicktime',
+  'video/mov',
+]);
+
+/** 实况照片伴生视频允许的类型（MOV / QuickTime） */
+const LIVE_VIDEO_MIME = new Set(['video/quicktime', 'video/mov']);
+
+/** 实况照片静帧允许的类型：普通图片 + HEIC */
+const LIVE_STILL_MIME = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/heic',
+  'image/heif',
 ]);
 
 /**
@@ -102,26 +130,154 @@ export class UploadsController {
       );
     }
 
-    const form = new FormData();
     const fileName =
       sanitizeFileName(file.originalname) || `upload-${randomUUID()}.png`;
-    const bytes = new Uint8Array(file.buffer);
-    form.append(
-      UPLOAD.FILE_FIELD,
-      new Blob([bytes], { type: file.mimetype }),
-      fileName,
+    const appendExtraFields = (form: FormData) => {
+      // Forward any extra fields the admin sent (e.g. album / format hints),
+      // except ones that could collide with the file or token.
+      for (const [key, value] of Object.entries(body ?? {})) {
+        if (
+          key === UPLOAD.FILE_FIELD ||
+          key === UPLOAD.TOKEN_FIELD ||
+          key === 'live' ||
+          key === 'video'
+        ) {
+          continue;
+        }
+        if (typeof value === 'string' && value.length < 500) {
+          form.append(key, value);
+        }
+      }
+    };
+
+    await this.forwardUpload([{ name: fileName, mimetype: file.mimetype, bytes: file.buffer }], {
+      body,
+      req,
+      res,
+      appendExtraFields,
+      size: file.size,
+      fallbackName: fileName,
+    });
+  }
+
+  /**
+   * 实况照片（Live Photo）上传代理：multipart 字段 `image`（静帧）+ `video`（伴生 MOV）一次提交。
+   * 转发到图床时用 `image` + `video` + `live=1`，返回 `{ url, name, size, live: { video } }`。
+   */
+  @Post('live')
+  @HttpCode(200)
+  @UseInterceptors(
+    FileFieldsInterceptor(
+      [
+        { name: 'image', maxCount: 1 },
+        { name: 'video', maxCount: 1 },
+      ],
+      { limits: { fileSize: UPLOAD.MAX_BYTES, files: 2 } },
+    ),
+  )
+  async uploadLive(
+    @UploadedFiles()
+    files:
+      | { image?: UploadedFileLike[]; video?: UploadedFileLike[] }
+      | undefined,
+    @Body() body: Record<string, string>,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    if (!UPLOAD.ENDPOINT) {
+      throw new ServiceUnavailableException(
+        '图片上传未配置：请在服务端设置 UPLOAD_ENDPOINT（以及按需设置 UPLOAD_TOKEN）',
+      );
+    }
+    const still = files?.image?.[0];
+    const video = files?.video?.[0];
+    if (!still || !still.buffer || still.buffer.length === 0) {
+      throw new BadRequestException('未收到实况照片静帧（表单字段名应为 image）');
+    }
+    if (!video || !video.buffer || video.buffer.length === 0) {
+      throw new BadRequestException('未收到实况照片伴生视频（表单字段名应为 video）');
+    }
+    if (!LIVE_STILL_MIME.has(still.mimetype)) {
+      throw new BadRequestException(`不支持的实况照片静帧类型：${still.mimetype}`);
+    }
+    if (!LIVE_VIDEO_MIME.has(video.mimetype)) {
+      throw new BadRequestException(`不支持的实况照片视频类型：${video.mimetype}`);
+    }
+    if (still.size > UPLOAD.MAX_BYTES || video.size > UPLOAD.MAX_BYTES) {
+      throw new BadRequestException(
+        `文件超过上限 ${(UPLOAD.MAX_BYTES / (1024 * 1024)).toFixed(1)} MB`,
+      );
+    }
+
+    const stillName =
+      sanitizeFileName(still.originalname) || `live-${randomUUID()}.jpg`;
+    const videoName =
+      sanitizeFileName(video.originalname) ||
+      `${stillName.replace(/\.[^.]+$/, '')}.mov`;
+
+    await this.forwardUpload(
+      [
+        { name: stillName, mimetype: still.mimetype, bytes: still.buffer },
+        { name: videoName, mimetype: video.mimetype, bytes: video.buffer, field: 'video' },
+      ],
+      {
+        body,
+        req,
+        res,
+        live: true,
+        appendExtraFields: (form) => {
+          for (const [key, value] of Object.entries(body ?? {})) {
+            if (
+              key === UPLOAD.FILE_FIELD ||
+              key === UPLOAD.TOKEN_FIELD ||
+              key === 'live' ||
+              key === 'video'
+            ) {
+              continue;
+            }
+            if (typeof value === 'string' && value.length < 500) {
+              form.append(key, value);
+            }
+          }
+          form.append('live', '1');
+        },
+        size: still.size + video.size,
+        fallbackName: stillName,
+      },
     );
+  }
+
+  /** 公共转发逻辑：组装 FormData、带服务端令牌请求上游、解析 url 与 live 信息 */
+  private async forwardUpload(
+    entries: Array<{
+      name: string;
+      mimetype: string;
+      bytes: Buffer;
+      field?: string;
+    }>,
+    opts: {
+      body: Record<string, string>;
+      req: Request;
+      res: Response;
+      appendExtraFields: (form: FormData) => void;
+      size: number;
+      fallbackName: string;
+      live?: boolean;
+    },
+  ): Promise<void> {
+    const { req, res } = opts;
+    const form = new FormData();
+    for (const entry of entries) {
+      form.append(
+        entry.field ?? UPLOAD.FILE_FIELD,
+        new Blob([new Uint8Array(entry.bytes)], { type: entry.mimetype }),
+        entry.name,
+      );
+    }
     if (UPLOAD.TOKEN) {
       form.append(UPLOAD.TOKEN_FIELD, UPLOAD.TOKEN);
     }
-    // Forward any extra fields the admin sent (e.g. album / format hints),
-    // except ones that could collide with the file or token.
-    for (const [key, value] of Object.entries(body ?? {})) {
-      if (key === UPLOAD.FILE_FIELD || key === UPLOAD.TOKEN_FIELD) continue;
-      if (typeof value === 'string' && value.length < 500) {
-        form.append(key, value);
-      }
-    }
+    opts.appendExtraFields(form);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), UPLOAD.TIMEOUT_MS);
@@ -154,10 +310,12 @@ export class UploadsController {
         });
         return;
       }
+      const live = extractLive(payload);
       res.status(200).json({
         url,
-        name: fileName,
-        size: file.size,
+        name: opts.fallbackName,
+        size: opts.size,
+        ...(live ? { live } : {}),
       });
     } catch (error) {
       const aborted = (error as Error).name === 'AbortError';
@@ -223,4 +381,15 @@ function extractUrl(
     }
   }
   return undefined;
+}
+
+/** 从上游响应里取实况配对信息（`live: { video }`）；没有或格式不对返回 undefined */
+function extractLive(
+  payload: Record<string, unknown> | null,
+): { video: string } | undefined {
+  if (!payload) return undefined;
+  const live = payload.live;
+  if (!live || typeof live !== 'object') return undefined;
+  const video = (live as Record<string, unknown>).video;
+  return typeof video === 'string' && video.length > 0 ? { video } : undefined;
 }

@@ -17,6 +17,7 @@ import { AdmonitionComponent } from "./src/plugins/rehype-component-admonition.m
 import { GithubCardComponent } from "./src/plugins/rehype-component-github-card.mjs";
 import rehypeImageFallback from "./src/plugins/rehype-image-fallback.mjs";
 import rehypeLinkCard from "./src/plugins/rehype-link-card.mjs";
+import rehypeLivePhoto from "./src/plugins/rehype-live-photo.mjs";
 import rehypeNoteImages from "./src/plugins/rehype-note-images.mjs";
 import { parseDirectiveNode } from "./src/plugins/remark-directive-rehype.js";
 import { remarkExcerpt } from "./src/plugins/remark-excerpt.js";
@@ -173,6 +174,9 @@ export default defineConfig({
       rehypeTableWrap,
       // 碎碎念正文独占段落的图片包成 figure + figcaption（只认 src/content/notes/，见插件说明）
       rehypeNoteImages,
+      // 实况照片：带 live 标记（title="live" 或 data-live）的 <img> 包成 <span data-live-photo>
+      // 必须放在 rehypeNoteImages 之后，碎碎念的 figure 包裹仍能生效
+      rehypeLivePhoto,
       [rehypeImageFallback, imageFallbackConfig],
       [
         rehypeComponents,

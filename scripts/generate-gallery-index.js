@@ -1,7 +1,9 @@
 // 相册索引：扫描图床目录，生成 `images.json` 给 /gallery/ 读取。
 //
 // 图片按 public/api/i/YYYY/MM/DD/<filename>.<ext> 组织，索引写到同目录下的
-// images.json，字段为 { url, filename, year, month, day, date }。
+// images.json，字段为 { url, filename, year, month, day, date }，
+// 实况照片额外带 `live: { video }`（同目录同名的 .mov 伴生视频）。
+// .mov 本身不单独成条目，只用来给同 basename 的静帧补 live.video。
 //
 // 扫描目录默认是 public/api/i（本地 EasyImage 或直接放图），要扫别处就用：
 //
@@ -24,10 +26,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
-// 支持的图片扩展名
+// 支持的图片扩展名（heic 仅作实况静帧；普通浏览器可能无法直接显示，但卡片会走缩略图）
 const IMAGE_EXTENSIONS = new Set([
-  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp', '.ico', '.avif'
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp', '.ico', '.avif', '.heic'
 ]);
+// 实况照片的伴生视频扩展名：只用于配对，不单独成条目
+const LIVE_VIDEO_EXTENSIONS = new Set(['.mov', '.mp4']);
 
 function parseImagePath(relativePath) {
   // 路径格式: public/api/i/YYYY/MM/DD/filename.ext
@@ -60,6 +64,46 @@ function resolveImageDir(argv = process.argv.slice(2)) {
   return fs.existsSync(dir) ? dir : null;
 }
 
+/** 相对路径（YYYY/MM/DD/<name>.<ext>）的配对键：目录 + 去扩展名的文件名（忽略大小写） */
+export function livePairKey(relativePath) {
+  return relativePath.replace(/\.[^./]+$/, '').toLowerCase();
+}
+
+/**
+ * 把扫描结果整理成索引数组（导出便于单测）：
+ * 输入相对路径列表（相对 imageDir），输出按日期倒序的条目。
+ * - .mov 等视频只进配对表，不单独成条目；
+ * - 静帧按同目录同 basename 配到视频，写入 live: { video: url }；
+ * - 没有静帧的孤立视频丢弃；
+ * - 同一配对键多静帧（a.jpg 与 a.png）时都能配上同一个 .mov。
+ */
+export function buildGalleryIndex(relativePaths) {
+  const videos = new Map();
+  const stills = [];
+  for (const raw of relativePaths) {
+    const rel = raw.replace(/\\/g, '/');
+    const ext = path.extname(rel).toLowerCase();
+    if (LIVE_VIDEO_EXTENSIONS.has(ext)) {
+      const parsed = parseImagePath(rel);
+      if (!parsed) continue;
+      const key = livePairKey(rel);
+      if (!videos.has(key)) videos.set(key, parsed.url);
+      continue;
+    }
+    if (!IMAGE_EXTENSIONS.has(ext)) continue;
+    const parsed = parseImagePath(rel);
+    if (parsed) stills.push({ rel, parsed });
+  }
+  const images = [];
+  for (const { rel, parsed } of stills) {
+    const video = videos.get(livePairKey(rel));
+    if (video) parsed.live = { video };
+    images.push(parsed);
+  }
+  images.sort((a, b) => b.date.localeCompare(a.date));
+  return images;
+}
+
 async function generateGalleryIndex() {
   const imageDir = resolveImageDir();
   if (!imageDir) {
@@ -83,27 +127,9 @@ async function generateGalleryIndex() {
     ]
   });
 
-  // 解析并过滤图片
-  const images = [];
-  for (const file of files) {
-    // 获取相对路径
-    const relativePath = path.relative(imageDir, file).replace(/\\/g, '/');
-
-    // 检查文件扩展名
-    const ext = path.extname(file).toLowerCase();
-    if (!IMAGE_EXTENSIONS.has(ext)) {
-      continue;
-    }
-
-    // 解析路径信息
-    const parsed = parseImagePath(relativePath);
-    if (parsed) {
-      images.push(parsed);
-    }
-  }
-
-  // 按日期倒序排序
-  images.sort((a, b) => b.date.localeCompare(a.date));
+  // 解析并过滤图片（含实况配对）
+  const relativePaths = files.map(file => path.relative(imageDir, file).replace(/\\/g, '/'));
+  const images = buildGalleryIndex(relativePaths);
 
   // 写入 JSON 文件
   fs.writeFileSync(outputFile, JSON.stringify(images, null, 2), 'utf-8');
@@ -111,7 +137,10 @@ async function generateGalleryIndex() {
   console.log(`[gallery] 已生成索引: ${outputFile}`);
 }
 
-generateGalleryIndex().catch(error => {
-  console.error('[gallery] 生成相册索引失败:', error);
-  process.exitCode = 1;
-});
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  generateGalleryIndex().catch(error => {
+    console.error('[gallery] 生成相册索引失败:', error);
+    process.exitCode = 1;
+  });
+}
