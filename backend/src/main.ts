@@ -28,6 +28,21 @@ async function bootstrap() {
   app.useLogger(new AppLogger());
 
   app.enableCors(HTTP.CORS_CONFIG);
+
+  // 访问后端根路径直接跳到管理后台，省得手工敲 /admin/
+  const express = app.getHttpAdapter().getInstance();
+  express.get(
+    ['/', '/admin'],
+    (req: Request, res: Response, next: NextFunction) => {
+      // /admin 交给 ServeStaticModule 处理（它会补齐斜杠）；根路径才重定向
+      if (req.path === '/') {
+        res.redirect(302, '/admin/');
+        return;
+      }
+      next();
+    },
+  );
+
   app.setGlobalPrefix('api');
 
   // Express runs middleware in registration order and useBodyParser registers
@@ -67,6 +82,8 @@ async function bootstrap() {
   logger.log(`listening on http://localhost:${HTTP.PORT}`);
   logger.log(`postsDir=${process.env.POSTS_DIR ?? 'default'}`);
   logger.log(`backupsDir=${process.env.BACKUPS_DIR ?? 'default'}`);
-  logger.log(`uploadEndpoint=${process.env.UPLOAD_ENDPOINT ? 'configured' : 'not configured'}`);
+  logger.log(
+    `uploadEndpoint=${process.env.UPLOAD_ENDPOINT ? 'configured' : 'not configured'}`,
+  );
 }
 bootstrap();
