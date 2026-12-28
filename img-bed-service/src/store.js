@@ -20,7 +20,9 @@ const NAME_CHARSET = "0123456789abcdefghijklmnopqrstuvwxyz";
 export const INDEX_IGNORE_DIRS = new Set(["_t", "recycle", "cache", "gallery-meow"]);
 export const INDEX_IGNORE_FILES = new Set(["images.json", "index.html", "favicon.ico"]);
 /** 画廊索引认的扩展名（仓库里可能已有 svg/bmp/ico 旧图） */
-export const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif"]);
+export const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif", ".heic"]);
+/** 实况照片的伴生视频（QuickTime MOV）：不单独进画廊索引，只按同 basename 配到静帧上 */
+export const LIVE_VIDEO_EXTENSIONS = new Set([".mov"]);
 /** 能压 webp 缩略图的源格式 */
 export const THUMB_SOURCE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp"]);
 export const THUMB_DIR = "_t";
@@ -42,14 +44,21 @@ function ascii(bytes, start, end) {
   return String.fromCharCode(...bytes.subarray(start, end));
 }
 
+/** HEIC / HEIF 的 ISO BMFF brand（iPhone 实况照片的静帧常见） */
+const HEIC_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"]);
+
 /**
  * 只认 magic bytes，输出 { ext, mime } 或 null。
  * 扩展名与 Content-Type 都是客户端说了算的，不可信；
- * svg / heic 一律拒绝（svg 可带脚本，heic 浏览器外链大多不可用）。
+ * svg 一律拒绝（可带脚本）；heic 与 mov 只做类型识别（是否接受由 upload 校验，
+ * heic 仅作为实况照片静帧接受），返回值与普通图片结构一致。
  */
 export function sniffImage(bytes) {
   if (!bytes || bytes.length < 12) return null;
-  const b = bytes;
+  // 兼容 Uint8Array（multipart 解析拿到的就是 Uint8Array，没有 readUInt32BE）
+  const b = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (
     b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 &&
@@ -69,16 +78,25 @@ export function sniffImage(bytes) {
   if (ascii(b, 0, 4) === "RIFF" && ascii(b, 8, 12) === "WEBP") {
     return { ext: ".webp", mime: "image/webp" };
   }
-  // AVIF: ISO BMFF ftyp box，主 brand 或兼容 brand 含 avif/avis。
-  // heic/heix/mif1 等其他 brand 明确不认。
+  // ISO BMFF ftyp box：AVIF / QuickTime MOV / HEIC 共用同一种容器头。
   if (ascii(b, 4, 8) === "ftyp") {
     const size = b.readUInt32BE(0);
     if (size >= 16 && size <= b.length && size <= 512) {
-      const brands = [ascii(b, 8, 12)];
+      const major = ascii(b, 8, 12);
+      const brands = [major];
       // major brand 之后：4 字节 minor version，然后 4 字节一组兼容 brand
       for (let off = 16; off + 4 <= size; off += 4) brands.push(ascii(b, off, off + 4));
+      // avif 优先判定（兼容 brand 常同时带 mif1，不能被 HEIC 分支抢走）
       if (brands.some((x) => x === "avif" || x === "avis")) {
         return { ext: ".avif", mime: "image/avif" };
+      }
+      // QuickTime MOV：主 brand `qt  `（4 字节含两个尾空格）
+      if (major === "qt  " || brands.includes("qt  ")) {
+        return { ext: ".mov", mime: "video/quicktime" };
+      }
+      // HEIC / HEIF：heic/heix/hevc/hevx 等，或通用 mif1/msf1 容器
+      if (HEIC_BRANDS.has(major) || brands.some((x) => HEIC_BRANDS.has(x)) || major === "mif1" || major === "msf1") {
+        return { ext: ".heic", mime: "image/heic" };
       }
     }
   }
@@ -141,12 +159,14 @@ export function existsNoFollow(absPath) {
  * 占用判断：lstat（不跟随符号链接，悬空链接也算占用）、reserved（同批已选名字与其缩略图名）、
  * 以及 thumbDir 下同名 .webp（a.png 与 a.jpg 的缩略图都叫 a.webp，必须错开）。
  */
-export function pickName(dir, { keepName, originalName, ext, reserved, thumbDir } = {}) {
+export function pickName(dir, { keepName, originalName, ext, reserved, thumbDir, isTaken } = {}) {
   const taken = (name) => {
     const t = thumbNameFor(name);
     if (reserved && (reserved.has(name) || reserved.has(t))) return true;
     if (existsNoFollow(path.join(dir, name))) return true;
     if (thumbDir && existsNoFollow(path.join(thumbDir, t))) return true;
+    // 额外占用判断：实况照片要让静帧与同 basename 的 .mov 一起可用
+    if (typeof isTaken === "function" && isTaken(name)) return true;
     return false;
   };
   if (!keepName) {
@@ -277,9 +297,36 @@ export function resetSharpCache() {
 }
 
 /**
+ * 用 ffmpeg 抽视频首帧为 PNG Buffer（HEIC 静帧 sharp 解不了时，用配对 MOV 的首帧做缩略图）。
+ * 失败抛错，由调用方记为 warning 不阻断上传。
+ */
+export async function extractFirstFrame(videoAbs, { ffmpegBin = "ffmpeg", timeoutMs = 15000 } = {}) {
+  const { execFile } = await import("node:child_process");
+  return new Promise((resolve, reject) => {
+    execFile(
+      ffmpegBin,
+      ["-v", "error", "-ss", "0", "-i", videoAbs, "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+      { encoding: "buffer", timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        if (!stdout || stdout.length === 0) {
+          reject(new Error("ffmpeg 未输出首帧"));
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
+
+/**
  * 用 sharp 生成 400px 宽 webp 缩略图（不放大、按 EXIF 方向旋转）。
  * 安全：传入 root 时逐级校验目标目录无符号链接；目标本身若是符号链接/目录则拒绝；
  * 临时文件用 O_EXCL 新建后再 rename 原子替换。
+ * src 可以是文件路径或 Buffer（实况照片从 MOV 抽帧后直接传 PNG Buffer）。
  */
 export async function writeThumb(sharp, srcAbs, dstAbs, width = THUMB_WIDTH, quality = THUMB_QUALITY, { root } = {}) {
   const dir = path.dirname(path.resolve(dstAbs));
@@ -350,7 +397,8 @@ function walkImages(dir, root, out, isRoot = false) {
       continue;
     }
     if (INDEX_IGNORE_FILES.has(entry.name)) continue;
-    if (!IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+    const ext = path.extname(entry.name).toLowerCase();
+    if (!IMAGE_EXTENSIONS.has(ext) && !LIVE_VIDEO_EXTENSIONS.has(ext)) continue;
     out.push(path.relative(root, path.join(dir, entry.name)).replace(/\\/g, "/"));
   }
   return out;
@@ -378,12 +426,31 @@ export function parseImagePath(relativePath, imageDir = "public/api/i") {
   };
 }
 
-/** 扫描图片目录，返回 Map<url, meta>；目录不存在视为空，其它读目录错误向上抛 */
+/**
+ * 扫描图片目录，返回 Map<url, meta>；目录不存在视为空，其它读目录错误向上抛。
+ * 实况照片的伴生 .mov 不单独成条目，按「同目录同 basename」配到静帧条目的
+ * `live: { video }` 字段（重建索引时配对关系不丢）。
+ */
 export function scanImages(imageDirAbs, imageDir = "public/api/i") {
   const present = new Map();
+  const videos = new Map();
+  const images = [];
   for (const rel of walkImages(imageDirAbs, imageDirAbs, [], true)) {
     const parsed = parseImagePath(rel, imageDir);
-    if (parsed) present.set(parsed.url, parsed);
+    if (!parsed) continue;
+    const ext = path.extname(rel).toLowerCase();
+    if (LIVE_VIDEO_EXTENSIONS.has(ext)) {
+      const key = rel.slice(0, -ext.length).toLowerCase();
+      if (!videos.has(key)) videos.set(key, parsed.url);
+      continue;
+    }
+    images.push({ rel, parsed });
+  }
+  for (const { rel, parsed } of images) {
+    const key = rel.replace(/\.[^./]+$/, "").toLowerCase();
+    const video = videos.get(key);
+    if (video) parsed.live = { video };
+    present.set(parsed.url, parsed);
   }
   return present;
 }

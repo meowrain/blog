@@ -704,7 +704,15 @@ const bannerOffset =
           draggable="false"
           class="max-w-[90vw] max-h-[85vh] object-contain transition-transform duration-300 select-none will-change-transform"
         />
-      </div>
+        <!-- 实况照片：灯箱里播放伴生短视频；普通图片时隐藏 -->
+        <video
+          id="lightbox-video"
+          class="hidden max-w-[90vw] max-h-[85vh] object-contain transition-transform duration-300 select-none will-change-transform"
+          muted
+          loop
+          playsinline
+          preload="metadata"
+        ></video>      </div>
 
       <!-- 导航按钮 -->
       <button
@@ -1558,7 +1566,8 @@ function disableAnimation() {
     openShareSheet,
   } from "../scripts/image-share";
 
-  const SELECTOR = ".custom-md img, #post-cover img";
+  // 实况照片容器里的静帧交给 live-photo.ts 接管点击播放，不再进 Fancybox 预览
+  const SELECTOR = ".custom-md img:not(.live-photo-still), #post-cover img";
 
   // 工具栏按钮：fancybox 会给 <svg> 补上尺寸，这里只写路径
   const ICON_DOWNLOAD =
@@ -1769,4 +1778,12 @@ function disableAnimation() {
   } else {
     document.addEventListener("swup:enable", bindReading, { once: true });
   }
+</script>
+
+<script>
+  // 实况照片（Markdown 正文 / 碎碎念里的 [data-live-photo]）：悬停或点击播放伴生短视频。
+  // Swup 换页后 DOM 会替换，需要在 page:view 时重新扫描绑定。
+  import { initLivePhoto } from "../scripts/live-photo";
+
+  initLivePhoto();
 </script>

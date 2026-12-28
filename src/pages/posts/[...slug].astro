@@ -298,6 +298,8 @@ const ogImage =
         images.forEach(img => {
             // 跳过已经处理过的图片
             if (img.parentElement.classList.contains('image-loading-wrapper')) return;
+            // 实况照片的静帧由 live-photo 组件管理，不再包加载动画，避免破坏 img+video 结构
+            if (img.closest('.live-photo')) return;
 
             // 创建包裹容器
             const wrapper = document.createElement('div');

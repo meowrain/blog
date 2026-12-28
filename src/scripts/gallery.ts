@@ -14,6 +14,8 @@ type GalleryImage = {
 	day: string;
 	date: string;
 	yearMonth: string;
+	/** 实况照片（Live Photo）：伴生短视频地址（.mov）；普通图片没有该字段 */
+	live?: { video?: string };
 };
 
 type DayOption = { day: string; value: string };
@@ -52,6 +54,7 @@ const THUMBABLE_EXTENSIONS = new Set([
 	"gif",
 	"avif",
 	"bmp",
+	"heic",
 ]);
 
 let sortedImages: GalleryImage[] = [];
@@ -84,6 +87,7 @@ function getElements() {
 		initialLoading: byId<HTMLDivElement>("initial-loading"),
 		lightbox: byId<HTMLDivElement>("lightbox"),
 		lightboxImg: byId<HTMLImageElement>("lightbox-img"),
+		lightboxVideo: byId<HTMLVideoElement>("lightbox-video"),
 		lightboxCounter: byId<HTMLDivElement>("lightbox-counter"),
 		lightboxInfo: byId<HTMLDivElement>("lightbox-info"),
 		prevBtn: byId<HTMLButtonElement>("lightbox-prev"),
@@ -448,6 +452,8 @@ function pageImages(page: number) {
 function initGrid() {
 	const { grid, emptyState } = getElements();
 	if (!grid) return;
+	// 重绘网格前停掉旧卡片上的实况视频，避免被移除的 video 继续在后台播放
+	pauseGridLiveVideos();
 
 	currentPage = clampPage(currentPage);
 
@@ -504,6 +510,11 @@ function createCard(imageData: GalleryImage, index: number) {
 
 	const dateLabel = `${year}年${Number.parseInt(month)}月`;
 	const thumb = thumbUrlFor(url);
+	const liveVideo = imageData.live?.video || "";
+	if (liveVideo) {
+		div.classList.add("is-live");
+		div.dataset.liveVideo = liveVideo;
+	}
 
 	div.innerHTML = `
       <div class="loading-bar absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 w-16 h-1 bg-black/10 dark:bg-white/10 z-10 rounded-full overflow-hidden">
@@ -517,6 +528,12 @@ function createCard(imageData: GalleryImage, index: number) {
         class="w-full h-full object-cover opacity-0 transition-all duration-500 group-hover/img:scale-105"
         alt="Gallery Image"
       />
+      ${
+				liveVideo
+					? `<video class="gallery-live-video" src="${liveVideo}" muted loop playsinline preload="none" aria-hidden="true"></video>
+      <span class="gallery-live-badge">LIVE</span>`
+					: ""
+			}
       <div class="absolute inset-0 bg-black/0 group-hover/img:bg-black/20 transition-all duration-300 flex items-center justify-center opacity-0 group-hover/img:opacity-100">
         <div class="absolute bottom-2 right-2 text-white/90 text-xs font-bold px-2 py-1 bg-black/50 rounded backdrop-blur-sm">
             ${dateLabel}
@@ -526,6 +543,7 @@ function createCard(imageData: GalleryImage, index: number) {
 
 	const img = div.querySelector<HTMLImageElement>("img");
 	const loadingBar = div.querySelector<HTMLElement>(".loading-bar");
+	const video = div.querySelector<HTMLVideoElement>(".gallery-live-video");
 
 	if (img) {
 		const settle = () => {
@@ -549,6 +567,37 @@ function createCard(imageData: GalleryImage, index: number) {
 			img.style.opacity = "0.25";
 		});
 		if (img.complete && img.naturalWidth > 0) settle();
+	}
+
+	// 实况照片：鼠标悬停播放伴生短视频，离开暂停并回到静态帧
+	if (video && liveVideo) {
+		const start = () => {
+			// 懒加载：第一次悬停才真正拉视频数据
+			if (video.preload !== "auto") {
+				video.preload = "auto";
+				video.load();
+			}
+			div.classList.add("is-live-playing");
+			const played = video.play();
+			if (played && typeof played.catch === "function") {
+				played.catch(() => div.classList.remove("is-live-playing"));
+			}
+		};
+		const stop = () => {
+			video.pause();
+			try {
+				video.currentTime = 0;
+			} catch {
+				/* 元数据未就绪时可能抛错 */
+			}
+			div.classList.remove("is-live-playing");
+		};
+		div.addEventListener("mouseenter", start);
+		div.addEventListener("mouseleave", stop);
+		video.addEventListener("error", () => {
+			div.classList.remove("is-live-playing");
+			div.classList.add("live-unavailable");
+		});
 	}
 
 	div.addEventListener("click", () => openLightbox(index));
@@ -830,6 +879,21 @@ let pinchState: {
 } | null = null;
 let lightboxTools: LightboxTools | null = null;
 
+/** 当前灯箱里是否在展示实况视频（true 时缩放/平移作用在 video 上） */
+let lightboxLive = false;
+
+/** 当前可被缩放/平移的媒体元素：实况视频或普通图片 */
+function activeLightboxMedia(): HTMLElement | null {
+	const { lightboxImg, lightboxVideo } = getElements();
+	if (
+		lightboxLive &&
+		lightboxVideo &&
+		!lightboxVideo.classList.contains("hidden")
+	) {
+		return lightboxVideo;
+	}
+	return lightboxImg;
+}
 type LightboxTools = {
 	stage: HTMLDivElement | null;
 	downloadBtn: HTMLButtonElement | null;
@@ -857,29 +921,29 @@ function tools(): LightboxTools {
 /* ---------------------------------- 缩放平移 ---------------------------------- */
 
 function clampZoom() {
-	const { lightboxImg } = getElements();
+	const media = activeLightboxMedia();
 	const { stage } = tools();
-	if (!lightboxImg || !stage) return;
+	if (!media || !stage) return;
 	const maxX = Math.max(
 		0,
-		(lightboxImg.clientWidth * zoomScale - stage.clientWidth) / 2,
+		(media.clientWidth * zoomScale - stage.clientWidth) / 2,
 	);
 	const maxY = Math.max(
 		0,
-		(lightboxImg.clientHeight * zoomScale - stage.clientHeight) / 2,
+		(media.clientHeight * zoomScale - stage.clientHeight) / 2,
 	);
 	zoomX = Math.min(maxX, Math.max(-maxX, zoomX));
 	zoomY = Math.min(maxY, Math.max(-maxY, zoomY));
 }
 
 function renderZoom(animate: boolean) {
-	const { lightboxImg } = getElements();
+	const media = activeLightboxMedia();
 	const { zoomLevelBtn } = tools();
-	if (!lightboxImg) return;
+	if (!media) return;
 	// 拖动/捏合期间要关掉过渡，否则每帧都在追上一帧的位置，手感发飘
-	lightboxImg.style.transition = animate ? "" : "none";
-	lightboxImg.style.transform = `translate3d(${zoomX.toFixed(2)}px, ${zoomY.toFixed(2)}px, 0) scale(${zoomScale})`;
-	lightboxImg.style.cursor =
+	media.style.transition = animate ? "" : "none";
+	media.style.transform = `translate3d(${zoomX.toFixed(2)}px, ${zoomY.toFixed(2)}px, 0) scale(${zoomScale})`;
+	media.style.cursor =
 		zoomScale > 1 ? (dragging ? "grabbing" : "grab") : "zoom-in";
 	if (zoomLevelBtn)
 		zoomLevelBtn.textContent = `${Math.round(zoomScale * 100)}%`;
@@ -1031,7 +1095,6 @@ function downloadOriginal() {
 	if (!image) return;
 	void downloadImage(image.url, image.filename);
 }
-
 /** 面板由 image-share.ts 承载，相册和正文预览共用同一个 */
 function openCurrentShare() {
 	const image = currentImage;
@@ -1040,6 +1103,90 @@ function openCurrentShare() {
 }
 
 /* ---------------------------------- 打开 / 关闭 --------------------------------- */
+
+/** 停掉网格里所有正在悬停播放的实况视频（打开灯箱/离开页面时） */
+function pauseGridLiveVideos() {
+	for (const video of document.querySelectorAll<HTMLVideoElement>(
+		"#gallery-grid .gallery-live-video",
+	)) {
+		video.pause();
+		try {
+			video.currentTime = 0;
+		} catch {
+			/* 忽略 */
+		}
+		video.closest(".gallery-item")?.classList.remove("is-live-playing");
+	}
+}
+
+/** 把灯箱里的实况视频/静态图切到指定条目：有 live.video 播视频，没有则显示原图 */
+function setLightboxMedia(
+	els: ReturnType<typeof getElements>,
+	imageData: GalleryImage,
+) {
+	const videoUrl = imageData.live?.video || "";
+	const video = els.lightboxVideo;
+	const img = els.lightboxImg;
+	if (!img) return;
+
+	if (!videoUrl) {
+		// 普通图片（或非实况）：清掉上一张实况视频的状态，只显示原图
+		lightboxLive = false;
+		if (video) {
+			video.pause();
+			video.classList.add("hidden");
+			video.removeAttribute("src");
+			video.dataset.src = "";
+			video.load();
+		}
+		img.classList.remove("hidden");
+		img.src = imageData.url;
+		img.dataset.original = imageData.url;
+		return;
+	}
+
+	lightboxLive = true;
+	img.src = imageData.url;
+	img.dataset.original = imageData.url;
+	if (!video) return;
+
+	// 实况视频接管舞台：静态图先隐藏，视频加载失败再退回（HEIC 静态图退回缩略图）
+	img.classList.add("hidden");
+	video.classList.remove("hidden");
+
+	// 切到另一张实况：先暂停旧视频再换源，避免旧声音/画面残留
+	video.pause();
+	if (video.dataset.src !== videoUrl) {
+		video.dataset.src = videoUrl;
+		video.src = videoUrl;
+		video.muted = true;
+		video.loop = true;
+		video.playsInline = true;
+		video.load();
+	} else {
+		try {
+			video.currentTime = 0;
+		} catch {
+			/* 元数据未就绪 */
+		}
+	}
+	video.onerror = () => {
+		lightboxLive = false;
+		video.classList.add("hidden");
+		img.classList.remove("hidden");
+		// HEIC 浏览器多半解不了：退回缩略图 webp（如果存在）
+		const ext = imageData.url.split(".").pop()?.toLowerCase() ?? "";
+		if (ext === "heic" || ext === "heif") img.src = thumbUrlFor(imageData.url);
+		clampZoom();
+		renderZoom(false);
+	};
+	const played = video.play();
+	if (played && typeof played.catch === "function") {
+		played.catch(() => {
+			// 自动播放被拦截：仍保留视频画面，不崩
+		});
+	}
+}
 
 function openLightbox(index: number) {
 	const els = getElements();
@@ -1053,15 +1200,16 @@ function openLightbox(index: number) {
 		writeUrlState(page, filterState);
 		initGrid();
 	}
+	// 打开灯箱前停掉网格卡片里悬停播放的视频，避免两处同时出声/耗电
+	pauseGridLiveVideos();
 
 	lightboxIndex = index;
 	currentImage = imageData;
 	closeShareSheet();
 	resetZoom(false);
 
-	// 预览必须是原图，缩略图只负责网格
-	els.lightboxImg.src = imageData.url;
-	els.lightboxImg.dataset.original = imageData.url;
+	// 预览必须是原图（实况照片用伴生视频），缩略图只负责网格
+	setLightboxMedia(els, imageData);
 	if (els.lightboxCounter) {
 		els.lightboxCounter.textContent = `${index + 1} / ${filteredImages.length}`;
 	}
@@ -1079,9 +1227,13 @@ function openLightbox(index: number) {
 }
 
 function closeLightbox() {
-	const { lightbox } = getElements();
+	const { lightbox, lightboxImg, lightboxVideo } = getElements();
 	if (!lightbox) return;
 	closeShareSheet();
+	if (lightboxVideo) {
+		lightboxVideo.pause();
+	}
+	if (lightboxImg) lightboxImg.classList.remove("hidden");
 	lightbox.classList.add("hidden");
 	lightbox.classList.remove("flex");
 	document.body.style.overflow = "";
@@ -1228,6 +1380,8 @@ async function initGallery(id: number) {
 function teardown() {
 	for (const fn of cleanups) fn();
 	cleanups = [];
+	pauseGridLiveVideos();
+	lightboxLive = false;
 	sortedImages = [];
 	filteredImages = [];
 	currentPage = 1;

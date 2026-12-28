@@ -100,7 +100,8 @@ export function loadConfig(env = process.env) {
     // 注意：8787 等端口用 str 会丢成 0，这里单独处理字符串端口
     host: str(env.IMG_HOST, "127.0.0.1"),
     port,
-    maxBytes: int(env.IMG_MAX_BYTES, 5 * MB),
+    // 单文件上限：默认 20MB，放得下实况照片的 JPEG/HEIC 静帧与 3 秒左右 MOV 伴生视频
+    maxBytes: int(env.IMG_MAX_BYTES, 20 * MB),
     maxFiles: int(env.IMG_MAX_FILES, DEFAULT_MAX_FILES),
     // 默认与 EasyImage / PicList 插件一致：用 <6位随机>-1.<ext>，避免原名泄露信息或撞名
     keepName: bool(env.IMG_KEEP_NAME, false),
@@ -110,5 +111,7 @@ export function loadConfig(env = process.env) {
     gitToken: str(env.IMG_GIT_TOKEN, ""),
     // 可选：cnb 可执行文件绝对路径（systemd 等 PATH 精简环境下用）
     cnbBin: str(env.IMG_CNB_BIN, ""),
+    // 可选：ffmpeg 可执行文件（HEIC 静帧 sharp 解码失败时从配对 MOV 抽首帧做缩略图）
+    ffmpegBin: str(env.IMG_FFMPEG_BIN, "ffmpeg"),
   };
 }

@@ -54,6 +54,9 @@ const CACHEABLE_EXTENSIONS = new Set([
 	"bmp",
 	"svg",
 	"ico",
+	"heic",
+	"heif",
+	"mov",
 	"mp4",
 	"webm",
 	"mp3",
@@ -78,10 +81,19 @@ const EXT_CONTENT_TYPES = {
 	bmp: "image/bmp",
 	svg: "image/svg+xml",
 	ico: "image/x-icon",
+	heic: "image/heic",
+	heif: "image/heif",
+	mov: "video/quicktime",
 	mp4: "video/mp4",
 	webm: "video/webm",
 	mp3: "audio/mpeg",
 };
+
+/** 需要透传 Range / 206 的响应头（视频拖动进度用） */
+const RANGE_RESPONSE_HEADERS = [
+	"content-range",
+	"accept-ranges",
+];
 const FALLBACK_CONTENT_TYPE = "application/octet-stream";
 
 function contentTypeFor(path) {
@@ -114,11 +126,17 @@ export async function onRequest(context) {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
+	// 浏览器对 <video> 的拖动进度 / 分段加载会带 Range；原样转给上游，
+	// 上游支持就回 206，不支持时退回完整 200（不影响整段播放）。
+	const upstreamHeaders = { Accept: "*/*" };
+	const range = request.headers.get("range");
+	if (range) upstreamHeaders.Range = range;
+
 	try {
 		const upstream = await fetch(upstreamUrl, {
 			method: request.method,
 			// 不带 Origin / Referer / Cookie，只声明预期内容类型。
-			headers: { Accept: "*/*" },
+			headers: upstreamHeaders,
 			signal: controller.signal,
 		});
 
@@ -129,6 +147,15 @@ export async function onRequest(context) {
 				headers.set(name, value);
 			}
 		}
+		for (const name of RANGE_RESPONSE_HEADERS) {
+			const value = upstream.headers.get(name);
+			if (value) {
+				headers.set(name, value);
+			}
+		}
+		if (!headers.has("accept-ranges")) {
+			headers.set("Accept-Ranges", "bytes");
+		}
 		if (!headers.has("content-type")) {
 			headers.set("Content-Type", contentTypeFor(rest));
 		}
@@ -137,8 +164,8 @@ export async function onRequest(context) {
 			headers.set(name, value);
 		}
 
-		// 流式透传响应体，图片不整个读进内存；上游 404 等状态原样带回。
-		return new Response(upstream.body, {
+		// 流式透传响应体，图片/视频不整个读进内存；上游 404 / 416 等状态原样带回。
+		return new Response(request.method === "HEAD" ? null : upstream.body, {
 			status: upstream.status,
 			headers,
 		});

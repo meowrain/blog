@@ -187,4 +187,117 @@ describe('UploadsController', () => {
     expect(res.statusCode).toBe(502);
     expect(JSON.stringify(res.body)).not.toContain('secret-token');
   });
+
+  it('allows HEIC and MOV mime types through the image upload whitelist', async () => {
+    UPLOAD.ENDPOINT = 'https://bed.example/upload';
+    UPLOAD.TOKEN = 'secret-token';
+    UPLOAD.TOKEN_FIELD = 'token';
+    UPLOAD.FILE_FIELD = 'image';
+    jest.spyOn(global, 'fetch' as never).mockImplementation((() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ url: 'https://cdn.example/live.heic' }), {
+          status: 200,
+        }),
+      )) as never);
+
+    const controller = new UploadsController();
+    for (const mimetype of ['image/heic', 'video/quicktime']) {
+      const res = fakeRes();
+      await controller.uploadImage(
+        {
+          originalname: `live-${mimetype.includes('quicktime') ? 'mov' : 'heic'}`,
+          mimetype,
+          size: 4,
+          buffer: Buffer.from('1234'),
+        },
+        {},
+        req,
+        res as unknown as Response,
+      );
+      expect(res.statusCode).toBe(200);
+    }
+  });
+
+  it('forwards a live photo pair (image + video) with live flag and returns live.video', async () => {
+    UPLOAD.ENDPOINT = 'https://bed.example/upload';
+    UPLOAD.TOKEN = 'secret-token';
+    UPLOAD.TOKEN_FIELD = 'token';
+    UPLOAD.FILE_FIELD = 'image';
+    let captured: FormData | undefined;
+    jest.spyOn(global, 'fetch' as never).mockImplementation(((
+      _url: string,
+      init: RequestInit,
+    ) => {
+      captured = init.body as FormData;
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            url: 'https://cdn.example/live.jpg',
+            live: { video: 'https://cdn.example/live.mov' },
+          }),
+          { status: 200 },
+        ),
+      );
+    }) as never);
+
+    const controller = new UploadsController();
+    const res = fakeRes();
+    await controller.uploadLive(
+      {
+        image: [
+          {
+            originalname: 'live.jpg',
+            mimetype: 'image/jpeg',
+            size: 4,
+            buffer: Buffer.from('1234'),
+          },
+        ],
+        video: [
+          {
+            originalname: 'live.mov',
+            mimetype: 'video/quicktime',
+            size: 5,
+            buffer: Buffer.from('12345'),
+          },
+        ],
+      },
+      {},
+      req,
+      res as unknown as Response,
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(captured?.get('token')).toBe('secret-token');
+    expect(captured?.get('image')).toBeInstanceOf(Blob);
+    expect(captured?.get('video')).toBeInstanceOf(Blob);
+    expect(captured?.get('live')).toBe('1');
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({
+      url: 'https://cdn.example/live.jpg',
+      name: 'live.jpg',
+      live: { video: 'https://cdn.example/live.mov' },
+    });
+  });
+
+  it('rejects a live photo upload when the companion video is missing', async () => {
+    UPLOAD.ENDPOINT = 'https://bed.example/upload';
+    const controller = new UploadsController();
+    const res = fakeRes();
+    await expect(
+      controller.uploadLive(
+        {
+          image: [
+            {
+              originalname: 'live.jpg',
+              mimetype: 'image/jpeg',
+              size: 4,
+              buffer: Buffer.from('1234'),
+            },
+          ],
+        },
+        {},
+        req,
+        res as unknown as Response,
+      ),
+    ).rejects.toThrow(BadRequestException);
+  });
 });

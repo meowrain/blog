@@ -19,12 +19,12 @@ import {
 } from "../src/store.js";
 import { TINY_PNG, findSharp, tmpDir } from "./helpers.js";
 
-test("sniffImage 只认 png/jpeg/webp/gif/avif 的 magic bytes", () => {
+test("sniffImage 识别 png/jpeg/webp/gif/avif/mov/heic 的 magic bytes", () => {
   assert.equal(sniffImage(TINY_PNG)?.ext, ".png");
   assert.equal(sniffImage(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]))?.ext, ".jpg");
   assert.equal(sniffImage(Buffer.from("GIF89a0000000000"))?.ext, ".gif");
   assert.equal(sniffImage(Buffer.from("RIFF0000WEBPVP8 0000"))?.ext, ".webp");
-  // avif：ftyp 盒子，兼容 brand 含 avif
+  // avif：ftyp 盒子，兼容 brand 含 avif（即使同时带 mif1 也优先判 avif）
   const avif = Buffer.concat([
     Buffer.from([0, 0, 0, 0x18]),
     Buffer.from("ftypmif1"),
@@ -32,21 +32,43 @@ test("sniffImage 只认 png/jpeg/webp/gif/avif 的 magic bytes", () => {
     Buffer.from("mif1avif"),
   ]);
   assert.equal(sniffImage(avif)?.ext, ".avif");
+  assert.equal(sniffImage(avif)?.mime, "image/avif");
 
-  // 拒绝：svg、heic、文本、空、过短
-  assert.equal(sniffImage(Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>")), null);
+  // QuickTime MOV：主 brand `qt  `（4 字节，含两个尾空格）
+  const mov = Buffer.concat([
+    Buffer.from([0, 0, 0, 0x10]),
+    Buffer.from("ftypqt  "),
+    Buffer.from([0, 0, 0, 0]),
+  ]);
+  assert.equal(sniffImage(mov)?.ext, ".mov");
+  assert.equal(sniffImage(mov)?.mime, "video/quicktime");
+
+  // HEIC：ftypheic / ftypheix / mif1 容器
   const heic = Buffer.concat([
     Buffer.from([0, 0, 0, 0x18]),
     Buffer.from("ftypheic"),
     Buffer.from([0, 0, 0, 0]),
     Buffer.from("mif1heic"),
   ]);
-  assert.equal(sniffImage(heic), null);
+  assert.equal(sniffImage(heic)?.ext, ".heic");
+  assert.equal(sniffImage(heic)?.mime, "image/heic");
+  const heicMif1 = Buffer.concat([
+    Buffer.from([0, 0, 0, 0x10]),
+    Buffer.from("ftypmif1"),
+    Buffer.from([0, 0, 0, 0]),
+  ]);
+  assert.equal(sniffImage(heicMif1)?.ext, ".heic");
+
+  // 拒绝：svg、文本、空、过短
+  assert.equal(sniffImage(Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>")), null);
   assert.equal(sniffImage(Buffer.from("hello world, not an image")), null);
   assert.equal(sniffImage(Buffer.alloc(0)), null);
   assert.equal(sniffImage(Buffer.from("png")), null);
   // 扩展名伪装成 png 的文本不是图片（由调用方按 magic 判断）
   assert.equal(sniffImage(Buffer.from("not really a png file at all")), null);
+  // 其它 ftyp（如 mp4）不认
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x10]), Buffer.from("ftypisom"), Buffer.from([0, 0, 0, 0])]);
+  assert.equal(sniffImage(mp4), null);
 });
 
 test("sanitizeBaseName 清洗路径分隔符、控制字符、空白并保留中文", () => {
@@ -231,7 +253,7 @@ test("配置加载：必填校验与默认值", () => {
   assert.equal(cfg.imageDir, "public/api/i");
   assert.equal(cfg.host, "127.0.0.1");
   assert.equal(cfg.port, 8787);
-  assert.equal(cfg.maxBytes, 5242880);
+  assert.equal(cfg.maxBytes, 20 * 1024 * 1024);
   // 默认与 EasyImage 一致：随机名（IMG_KEEP_NAME=0）
   assert.equal(cfg.keepName, false);
   assert.equal(cfg.thumb, true);
