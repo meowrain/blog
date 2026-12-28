@@ -1,0 +1,915 @@
+---
+import MainGridLayout from "@layouts/MainGridLayout.astro";
+import {
+	BACKGROUND_OPTIONS,
+	ICON_PRESETS,
+	PALETTES,
+	SIZE_PRESETS,
+	WEIGHT_OPTIONS,
+	createDefaultConfig,
+} from "@utils/wallpaper-core";
+import { Icon } from "astro-icon/components";
+
+// 首屏控件的初值来自默认配置；真正的状态由 src/scripts/wallpaper.ts 接管
+// （会优先恢复 localStorage 里上次的配置）。
+const defaultConfig = createDefaultConfig();
+const defaultJson = JSON.stringify(defaultConfig);
+---
+
+<MainGridLayout
+	title="封面 / 壁纸生成器"
+	description="纯前端生成 TG 风格封面与壁纸：自定义标题、配色、尺寸与背景，实时预览并导出 PNG / WebP。"
+>
+	<div id="wallpaper-page" class="space-y-4" data-default-config={defaultJson}>
+		<header class="card-base wp-panel p-6 md:p-8">
+			<div class="flex items-start gap-3">
+				<div
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[var(--primary)] text-white dark:text-black/70"
+				>
+					<Icon name="material-symbols:wallpaper-rounded" class="text-[1.6rem]" />
+				</div>
+				<div class="min-w-0">
+					<h1 class="text-2xl font-black text-90">封面 / 壁纸生成器</h1>
+					<p class="mt-1 text-sm leading-relaxed text-50">
+						深色模糊底图 + 超大粗体标题 + 高饱和光晕的 TG 风格海报，全部在浏览器本地用 Canvas 生成，
+						不上传、不依赖外部接口。填好文字、选尺寸与配色，下载原分辨率 PNG 或 WebP 就能直接用。
+					</p>
+				</div>
+			</div>
+		</header>
+
+		<div
+			class="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_22rem] xl:grid-cols-[minmax(0,1fr)_25rem] lg:items-start"
+		>
+			{/* 左列：实时预览 + 导出 */}
+			<section class="card-base wp-panel min-w-0 p-4 md:p-6">
+				<div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+					<h2 class="text-base font-bold text-90">实时预览</h2>
+					<span id="wp-preview-meta" class="font-mono text-xs text-50">
+						{defaultConfig.width} × {defaultConfig.height}
+					</span>
+				</div>
+
+				<div id="wp-preview-frame" class="wp-preview-frame">
+					<canvas
+						id="wp-canvas"
+						width="960"
+						height="320"
+						role="img"
+						aria-label="封面预览图"
+					></canvas>
+				</div>
+
+				<div class="mt-4 flex flex-wrap items-center gap-2">
+					<button id="wp-download-png" type="button" class="wp-primary">
+						<Icon name="material-symbols:download-rounded" class="text-[1.1rem]" />
+						下载 PNG
+					</button>
+					<button id="wp-download-webp" type="button" class="wp-btn">
+						<Icon name="material-symbols:download-rounded" class="text-[1.1rem]" />
+						下载 WebP
+					</button>
+					<button id="wp-random-colors" type="button" class="wp-btn">
+						<Icon name="material-symbols:palette" class="text-[1.1rem]" />
+						随机配色
+					</button>
+					<button id="wp-random-layout" type="button" class="wp-btn">
+						<Icon name="material-symbols:shuffle-rounded" class="text-[1.1rem]" />
+						随机布局
+					</button>
+					<button id="wp-reset" type="button" class="wp-btn">
+						<Icon name="material-symbols:refresh-rounded" class="text-[1.1rem]" />
+						重置
+					</button>
+				</div>
+				<p class="mt-2 text-xs leading-5 text-50">
+					下载时按所选的原分辨率输出；配置会自动记在本地浏览器，下次打开自动恢复。
+				</p>
+
+				<div class="wp-export mt-4 rounded-xl border border-black/10 p-3 dark:border-white/10">
+					<label for="wp-export-url" class="wp-label">图床地址（可选）</label>
+					<input
+						id="wp-export-url"
+						type="url"
+						class="wp-input mt-1.5"
+						placeholder="上传图床后粘贴图片 URL，用来生成下面要复制的片段"
+						autocomplete="off"
+						spellcheck="false"
+					/>
+					<div class="mt-2 flex flex-wrap gap-2">
+						<button id="wp-copy-markdown" type="button" class="wp-btn wp-btn-sm">
+							<Icon name="material-symbols:content-copy-outline-rounded" class="text-[1rem]" />
+							复制 Markdown 图片
+						</button>
+						<button id="wp-copy-frontmatter" type="button" class="wp-btn wp-btn-sm">
+							<Icon name="material-symbols:content-copy-outline-rounded" class="text-[1rem]" />
+							复制 frontmatter
+						</button>
+						<button id="wp-copy-html" type="button" class="wp-btn wp-btn-sm">
+							<Icon name="material-symbols:content-copy-outline-rounded" class="text-[1rem]" />
+							复制 HTML
+						</button>
+					</div>
+					<p class="mt-2 text-xs leading-5 text-50">
+						生成的是 <code class="wp-code">![标题](地址)</code> / <code class="wp-code">image: 地址</code>
+						片段，图片本身需要先传到图床。
+					</p>
+				</div>
+			</section>
+
+			{/* 右列：控件 */}
+			<aside class="min-w-0 space-y-4">
+				<section class="card-base wp-panel p-4 md:p-5">
+					<h2 class="wp-section-title">
+						<Icon name="material-symbols:text-fields-rounded" class="text-[1.15rem] text-[var(--primary)]" />
+						文字内容
+					</h2>
+
+					<div class="mt-3 space-y-3">
+						<div>
+							<label for="wp-title" class="wp-label">主标题</label>
+							<textarea
+								id="wp-title"
+								class="wp-input mt-1.5 wp-textarea"
+								rows="2"
+								maxlength="80"
+								placeholder="支持中英文，回车或 / 可手动断行"
+							>{defaultConfig.title}</textarea>
+						</div>
+						<div>
+							<label for="wp-subtitle" class="wp-label">副标题</label>
+							<input
+								id="wp-subtitle"
+								type="text"
+								class="wp-input mt-1.5"
+								maxlength="120"
+								value={defaultConfig.subtitle}
+								placeholder="一两句话介绍（可留空）"
+							/>
+						</div>
+						<div class="grid grid-cols-2 gap-3">
+							<div>
+								<label for="wp-badge" class="wp-label">小标签</label>
+								<input
+									id="wp-badge"
+									type="text"
+									class="wp-input mt-1.5"
+									maxlength="24"
+									value={defaultConfig.badge}
+									placeholder="如 ★ 全站推荐"
+								/>
+							</div>
+							<div>
+								<label for="wp-footer" class="wp-label">底栏文字</label>
+								<input
+									id="wp-footer"
+									type="text"
+									class="wp-input mt-1.5"
+									maxlength="60"
+									value={defaultConfig.footer}
+									placeholder="如 网址 · 2026"
+								/>
+							</div>
+						</div>
+
+						<div>
+							<label for="wp-icon" class="wp-label">图标 / Emoji</label>
+							<div class="mt-1.5 flex items-center gap-2">
+								<input
+									id="wp-icon"
+									type="text"
+									class="wp-input flex-1"
+									maxlength="8"
+									value={defaultConfig.icon}
+									placeholder="留空则不显示图标"
+								/>
+							</div>
+							<div class="mt-2 flex flex-wrap gap-1.5">
+								{
+									ICON_PRESETS.map((icon) => (
+										<button
+											type="button"
+											class:list={["wp-icon-chip", { "is-active": icon === defaultConfig.icon }]}
+											data-icon-preset={icon}
+											aria-label={`使用图标 ${icon}`}
+											aria-pressed={icon === defaultConfig.icon ? "true" : "false"}
+										>
+											{icon}
+										</button>
+									))
+								}
+							</div>
+							<p class="mt-1.5 text-xs leading-5 text-50">
+								点击同款图标可取消；上传 Logo 后会优先显示 Logo。
+							</p>
+						</div>
+
+						<div>
+							<span class="wp-label">Logo 图片</span>
+							<div class="mt-1.5 flex flex-wrap items-center gap-2">
+								<label for="wp-logo" class="wp-btn wp-btn-sm cursor-pointer">
+									<Icon name="material-symbols:upload-rounded" class="text-[1rem]" />
+									上传 Logo
+								</label>
+								<input id="wp-logo" type="file" accept="image/*" class="wp-file-input" />
+								<button id="wp-logo-clear" type="button" class="wp-btn wp-btn-sm" hidden>
+									清除
+								</button>
+							</div>
+							<p id="wp-logo-name" class="mt-1.5 truncate text-xs text-50">
+								未上传 Logo（使用 emoji / 字形）
+							</p>
+						</div>
+					</div>
+				</section>
+
+				<section class="card-base wp-panel p-4 md:p-5">
+					<h2 class="wp-section-title">
+						<Icon name="material-symbols:aspect-ratio-rounded" class="text-[1.15rem] text-[var(--primary)]" />
+						尺寸
+					</h2>
+
+					<div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+						{
+							SIZE_PRESETS.map((preset) => (
+								<button
+									type="button"
+									class:list={["wp-preset", { "is-active": preset.id === defaultConfig.presetId }]}
+									data-preset={preset.id}
+									aria-pressed={preset.id === defaultConfig.presetId ? "true" : "false"}
+								>
+									<span class="wp-preset-label">{preset.label}</span>
+									<span class="wp-preset-note">
+										{preset.width}×{preset.height} · {preset.note}
+									</span>
+								</button>
+							))
+						}
+					</div>
+
+					<div class="mt-3 grid grid-cols-2 gap-3">
+						<div>
+							<label for="wp-width" class="wp-label">自定义宽（px）</label>
+							<input
+								id="wp-width"
+								type="number"
+								class="wp-input mt-1.5"
+								min="64"
+								max="4096"
+								step="1"
+								value={String(defaultConfig.width)}
+							/>
+						</div>
+						<div>
+							<label for="wp-height" class="wp-label">自定义高（px）</label>
+							<input
+								id="wp-height"
+								type="number"
+								class="wp-input mt-1.5"
+								min="64"
+								max="4096"
+								step="1"
+								value={String(defaultConfig.height)}
+							/>
+						</div>
+					</div>
+					<p class="mt-1.5 text-xs leading-5 text-50">范围 64–4096 px，修改后自动切换为自定义尺寸。</p>
+				</section>
+
+				<section class="card-base wp-panel p-4 md:p-5">
+					<h2 class="wp-section-title">
+						<Icon name="material-symbols:palette" class="text-[1.15rem] text-[var(--primary)]" />
+						配色与背景
+					</h2>
+
+					<div class="mt-3 grid grid-cols-2 gap-2">
+						{
+							PALETTES.map((palette) => (
+								<button
+									type="button"
+									class:list={["wp-palette", { "is-active": palette.id === defaultConfig.paletteId }]}
+									data-palette={palette.id}
+									aria-pressed={palette.id === defaultConfig.paletteId ? "true" : "false"}
+								>
+									<span
+										class="wp-swatch"
+										style={`background: linear-gradient(135deg, ${palette.background[0]}, ${palette.background[1]} 45%, ${palette.glow[0]} 75%, ${palette.glow[1]})`}
+									></span>
+									<span class="wp-palette-name">{palette.name}</span>
+								</button>
+							))
+						}
+						<button type="button" class="wp-palette" data-palette="custom" aria-pressed="false">
+							<span
+								class="wp-swatch wp-swatch-custom"
+								style={`background: conic-gradient(from 0deg, #ff5a1f, #a3f019, #22d3a5, #4f6bff, #b34dff, #ff4fb8, #ff5a1f)`}
+							></span>
+							<span class="wp-palette-name">自定义取色</span>
+						</button>
+					</div>
+
+					<div id="wp-custom-colors" class="mt-3 grid grid-cols-3 gap-2" hidden>
+						<label class="wp-color-field">
+							<span>底色</span>
+							<input id="wp-custom-bg" type="color" value={defaultConfig.customColors.background} />
+						</label>
+						<label class="wp-color-field">
+							<span>光晕</span>
+							<input id="wp-custom-glow" type="color" value={defaultConfig.customColors.glow} />
+						</label>
+						<label class="wp-color-field">
+							<span>强调</span>
+							<input id="wp-custom-accent" type="color" value={defaultConfig.customColors.accent} />
+						</label>
+					</div>
+
+					<div class="mt-3">
+						<label for="wp-background" class="wp-label">背景纹理</label>
+						<select id="wp-background" class="wp-select mt-1.5">
+							{
+								BACKGROUND_OPTIONS.map((option) => (
+									<option value={option.id} selected={option.id === defaultConfig.background}>
+										{option.label} · {option.description}
+									</option>
+								))
+							}
+						</select>
+					</div>
+
+					<div class="mt-3">
+						<span class="wp-label">背景图片</span>
+						<div class="mt-1.5 flex flex-wrap items-center gap-2">
+							<label for="wp-photo" class="wp-btn wp-btn-sm cursor-pointer">
+								<Icon name="material-symbols:image-outline-rounded" class="text-[1rem]" />
+								上传背景图
+							</label>
+							<input id="wp-photo" type="file" accept="image/*" class="wp-file-input" />
+							<button id="wp-photo-clear" type="button" class="wp-btn wp-btn-sm" hidden>
+								清除
+							</button>
+						</div>
+						<p id="wp-photo-name" class="mt-1.5 truncate text-xs text-50">
+							未选择背景图（使用程序化背景）
+						</p>
+						<p class="mt-1 text-xs leading-5 text-50">
+							本地上传，只在浏览器里读取，不会离开这台设备；会自动压暗并轻度模糊。
+						</p>
+					</div>
+				</section>
+
+				<section class="card-base wp-panel p-4 md:p-5">
+					<h2 class="wp-section-title">
+						<Icon name="material-symbols:tune-rounded" class="text-[1.15rem] text-[var(--primary)]" />
+						文字样式
+					</h2>
+
+					<div class="mt-3 grid grid-cols-2 gap-3">
+						<div>
+							<label for="wp-weight" class="wp-label">
+								标题字重
+								<span id="wp-weight-value" class="ml-1 font-mono text-[var(--primary)]">
+									{defaultConfig.titleWeight}
+								</span>
+							</label>
+							<select id="wp-weight" class="wp-select mt-1.5">
+								{
+									WEIGHT_OPTIONS.map((weight) => (
+										<option value={String(weight)} selected={weight === defaultConfig.titleWeight}>
+											{weight} {weight >= 800 ? "超粗" : weight >= 700 ? "粗体" : "中等"}
+										</option>
+									))
+								}
+							</select>
+						</div>
+						<div>
+							<span class="wp-label">对齐</span>
+							<div class="mt-1.5 flex gap-2" role="group" aria-label="文字对齐方式">
+								<button
+									type="button"
+									class:list={["wp-chip flex-1", { "is-active": defaultConfig.align === "left" }]}
+									data-align="left"
+									aria-pressed={defaultConfig.align === "left" ? "true" : "false"}
+								>
+									左对齐
+								</button>
+								<button
+									type="button"
+									class="wp-chip flex-1"
+									data-align="center"
+									aria-pressed="false"
+								>
+									居中
+								</button>
+							</div>
+						</div>
+					</div>
+
+					<div class="mt-3">
+						<label for="wp-spacing" class="wp-label">
+							字距
+							<span id="wp-spacing-value" class="ml-1 font-mono text-[var(--primary)]">0.00 em</span>
+						</label>
+						<input
+							id="wp-spacing"
+							type="range"
+							class="wp-range mt-2"
+							min="-0.05"
+							max="0.25"
+							step="0.01"
+							value={String(defaultConfig.letterSpacing)}
+						/>
+					</div>
+
+					<div class="mt-3 grid grid-cols-2 gap-2">
+						<label class="wp-check">
+							<input id="wp-outline" type="checkbox" checked={defaultConfig.outline} />
+							<span>标题描边</span>
+						</label>
+						<label class="wp-check">
+							<input id="wp-shadow" type="checkbox" checked={defaultConfig.shadow} />
+							<span>标题投影</span>
+						</label>
+						<label class="wp-check">
+							<input id="wp-bottom-bar" type="checkbox" checked={defaultConfig.bottomBar} />
+							<span>底栏渐变条</span>
+						</label>
+						<label class="wp-check">
+							<input id="wp-grain" type="checkbox" checked={defaultConfig.grain} />
+							<span>颗粒噪点</span>
+						</label>
+					</div>
+				</section>
+
+				<p class="px-1 text-xs leading-5 text-50">
+					标题会自动断行并缩放；长标题建议少写字或在合适位置用回车断行。Emoji 与中文占位字体来自系统，
+					不同设备字形略有差异属于正常现象。
+				</p>
+			</aside>
+		</div>
+
+		<div id="wp-toast" class="wp-toast" role="status" aria-live="polite"></div>
+	</div>
+</MainGridLayout>
+
+<style is:global>
+	#wallpaper-page {
+		min-width: 0;
+	}
+
+	#wallpaper-page [hidden] {
+		display: none !important;
+	}
+
+	.wp-panel:hover {
+		transform: none;
+		box-shadow: none;
+	}
+
+	.wp-preview-frame {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		min-height: 12rem;
+		width: 100%;
+		overflow: hidden;
+		border-radius: 0.85rem;
+		border: 1px solid rgba(0, 0, 0, 0.08);
+		background:
+			repeating-conic-gradient(rgba(0, 0, 0, 0.045) 0% 25%, transparent 0% 50%) 50% / 20px 20px,
+			rgba(0, 0, 0, 0.02);
+		padding: 0.5rem;
+	}
+
+	:root.dark .wp-preview-frame {
+		border-color: rgba(255, 255, 255, 0.1);
+		background:
+			repeating-conic-gradient(rgba(255, 255, 255, 0.05) 0% 25%, transparent 0% 50%) 50% / 20px 20px,
+			rgba(255, 255, 255, 0.02);
+	}
+
+	#wp-canvas {
+		display: block;
+		max-width: 100%;
+		border-radius: 0.5rem;
+		box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+	}
+
+	.wp-section-title {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.95rem;
+		font-weight: 700;
+		color: rgba(0, 0, 0, 0.88);
+	}
+
+	:root.dark .wp-section-title {
+		color: rgba(255, 255, 255, 0.9);
+	}
+
+	.wp-label {
+		display: block;
+		font-size: 0.75rem;
+		font-weight: 600;
+		color: rgba(0, 0, 0, 0.55);
+	}
+
+	:root.dark .wp-label {
+		color: rgba(255, 255, 255, 0.58);
+	}
+
+	.wp-input,
+	.wp-select {
+		display: block;
+		width: 100%;
+		border-radius: 0.5rem;
+		border: 1px solid rgba(0, 0, 0, 0.12);
+		background: rgba(0, 0, 0, 0.025);
+		padding: 0.45rem 0.65rem;
+		font-size: 0.82rem;
+		line-height: 1.35rem;
+		color: rgba(0, 0, 0, 0.86);
+		transition: border-color 0.15s, box-shadow 0.15s, background-color 0.15s;
+	}
+
+	:root.dark .wp-input,
+	:root.dark .wp-select {
+		border-color: rgba(255, 255, 255, 0.14);
+		background: rgba(255, 255, 255, 0.05);
+		color: rgba(255, 255, 255, 0.88);
+	}
+
+	.wp-input::placeholder {
+		color: rgba(0, 0, 0, 0.32);
+	}
+
+	:root.dark .wp-input::placeholder {
+		color: rgba(255, 255, 255, 0.32);
+	}
+
+	.wp-input:focus,
+	.wp-select:focus {
+		outline: none;
+		border-color: var(--primary);
+		box-shadow: 0 0 0 2px color-mix(in oklch, var(--primary) 24%, transparent);
+	}
+
+	.wp-textarea {
+		resize: vertical;
+		min-height: 3.4rem;
+		font-weight: 700;
+	}
+
+	.wp-select option {
+		background: #fff;
+		color: #111;
+	}
+
+	:root.dark .wp-select option {
+		background: #232326;
+		color: #f2f2f2;
+	}
+
+	.wp-file-input {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0 0 0 0);
+		white-space: nowrap;
+		opacity: 0;
+		pointer-events: none;
+	}
+
+	.wp-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.35rem;
+		border-radius: 0.55rem;
+		border: 1px solid rgba(0, 0, 0, 0.1);
+		background: rgba(0, 0, 0, 0.035);
+		padding: 0.45rem 0.8rem;
+		font-size: 0.8rem;
+		font-weight: 600;
+		color: rgba(0, 0, 0, 0.8);
+		transition: background-color 0.15s, border-color 0.15s, color 0.15s, transform 0.1s;
+	}
+
+	:root.dark .wp-btn {
+		border-color: rgba(255, 255, 255, 0.12);
+		background: rgba(255, 255, 255, 0.06);
+		color: rgba(255, 255, 255, 0.82);
+	}
+
+	.wp-btn:hover {
+		border-color: var(--primary);
+		color: var(--primary);
+		background: var(--btn-regular-bg-hover);
+	}
+
+	.wp-btn:active {
+		transform: scale(0.97);
+	}
+
+	.wp-btn:focus-visible,
+	.wp-primary:focus-visible,
+	.wp-chip:focus-visible,
+	.wp-preset:focus-visible,
+	.wp-palette:focus-visible,
+	.wp-icon-chip:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 2px var(--primary);
+	}
+
+	.wp-btn-sm {
+		padding: 0.32rem 0.6rem;
+		font-size: 0.74rem;
+	}
+
+	.wp-primary {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.35rem;
+		border-radius: 0.55rem;
+		border: 1px solid transparent;
+		background: var(--primary);
+		padding: 0.45rem 0.95rem;
+		font-size: 0.8rem;
+		font-weight: 700;
+		color: #fff;
+		box-shadow: 0 4px 14px color-mix(in oklch, var(--primary) 35%, transparent);
+		transition: filter 0.15s, transform 0.1s;
+	}
+
+	:root.dark .wp-primary {
+		color: rgba(0, 0, 0, 0.75);
+	}
+
+	.wp-primary:hover {
+		filter: brightness(1.06);
+	}
+
+	.wp-primary:active {
+		transform: scale(0.97);
+	}
+
+	.wp-chip {
+		border-radius: 0.5rem;
+		border: 1px solid rgba(0, 0, 0, 0.1);
+		background: rgba(0, 0, 0, 0.025);
+		padding: 0.4rem 0.55rem;
+		font-size: 0.76rem;
+		font-weight: 600;
+		color: rgba(0, 0, 0, 0.68);
+		transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+	}
+
+	:root.dark .wp-chip {
+		border-color: rgba(255, 255, 255, 0.12);
+		background: rgba(255, 255, 255, 0.05);
+		color: rgba(255, 255, 255, 0.72);
+	}
+
+	.wp-chip:hover {
+		border-color: var(--primary);
+	}
+
+	.wp-chip.is-active {
+		border-color: var(--primary);
+		background: var(--primary);
+		color: #fff;
+		box-shadow: 0 2px 8px color-mix(in oklch, var(--primary) 35%, transparent);
+	}
+
+	:root.dark .wp-chip.is-active {
+		color: rgba(0, 0, 0, 0.72);
+	}
+
+	.wp-preset {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 0.15rem;
+		border-radius: 0.6rem;
+		border: 1px solid rgba(0, 0, 0, 0.1);
+		background: rgba(0, 0, 0, 0.025);
+		padding: 0.5rem 0.6rem;
+		text-align: left;
+		transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s;
+	}
+
+	:root.dark .wp-preset {
+		border-color: rgba(255, 255, 255, 0.12);
+		background: rgba(255, 255, 255, 0.05);
+	}
+
+	.wp-preset:hover {
+		border-color: var(--primary);
+	}
+
+	.wp-preset.is-active {
+		border-color: var(--primary);
+		background: color-mix(in oklch, var(--primary) 14%, transparent);
+		box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--primary) 55%, transparent);
+	}
+
+	.wp-preset-label {
+		font-size: 0.78rem;
+		font-weight: 700;
+		color: rgba(0, 0, 0, 0.85);
+	}
+
+	:root.dark .wp-preset-label {
+		color: rgba(255, 255, 255, 0.88);
+	}
+
+	.wp-preset-note {
+		font-size: 0.65rem;
+		line-height: 1.15rem;
+		color: rgba(0, 0, 0, 0.45);
+	}
+
+	:root.dark .wp-preset-note {
+		color: rgba(255, 255, 255, 0.48);
+	}
+
+	.wp-palette {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		border-radius: 0.55rem;
+		border: 1px solid rgba(0, 0, 0, 0.1);
+		background: rgba(0, 0, 0, 0.025);
+		padding: 0.35rem 0.45rem;
+		font-size: 0.74rem;
+		font-weight: 600;
+		color: rgba(0, 0, 0, 0.72);
+		transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s;
+	}
+
+	:root.dark .wp-palette {
+		border-color: rgba(255, 255, 255, 0.12);
+		background: rgba(255, 255, 255, 0.05);
+		color: rgba(255, 255, 255, 0.78);
+	}
+
+	.wp-palette:hover {
+		border-color: var(--primary);
+	}
+
+	.wp-palette.is-active {
+		border-color: var(--primary);
+		background: color-mix(in oklch, var(--primary) 14%, transparent);
+		box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--primary) 55%, transparent);
+	}
+
+	.wp-swatch {
+		width: 1.6rem;
+		height: 1.6rem;
+		flex-shrink: 0;
+		border-radius: 0.4rem;
+		border: 1px solid rgba(255, 255, 255, 0.35);
+		box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);
+	}
+
+	.wp-palette-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.wp-icon-chip {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 2rem;
+		height: 2rem;
+		border-radius: 0.5rem;
+		border: 1px solid rgba(0, 0, 0, 0.1);
+		background: rgba(0, 0, 0, 0.025);
+		font-size: 1rem;
+		line-height: 1;
+		transition: border-color 0.15s, background-color 0.15s, transform 0.1s;
+	}
+
+	:root.dark .wp-icon-chip {
+		border-color: rgba(255, 255, 255, 0.12);
+		background: rgba(255, 255, 255, 0.05);
+	}
+
+	.wp-icon-chip:hover {
+		border-color: var(--primary);
+		transform: translateY(-1px);
+	}
+
+	.wp-icon-chip.is-active {
+		border-color: var(--primary);
+		background: color-mix(in oklch, var(--primary) 18%, transparent);
+		box-shadow: 0 0 0 1px var(--primary);
+	}
+
+	.wp-color-field {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		font-size: 0.7rem;
+		color: rgba(0, 0, 0, 0.55);
+	}
+
+	:root.dark .wp-color-field {
+		color: rgba(255, 255, 255, 0.58);
+	}
+
+	.wp-color-field input[type="color"] {
+		width: 100%;
+		height: 2rem;
+		padding: 0;
+		border: 1px solid rgba(0, 0, 0, 0.12);
+		border-radius: 0.4rem;
+		background: transparent;
+		cursor: pointer;
+	}
+
+	:root.dark .wp-color-field input[type="color"] {
+		border-color: rgba(255, 255, 255, 0.15);
+	}
+
+	.wp-range {
+		width: 100%;
+		accent-color: var(--primary);
+	}
+
+	.wp-check {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		border-radius: 0.5rem;
+		border: 1px solid rgba(0, 0, 0, 0.08);
+		background: rgba(0, 0, 0, 0.02);
+		padding: 0.4rem 0.55rem;
+		font-size: 0.75rem;
+		color: rgba(0, 0, 0, 0.72);
+		cursor: pointer;
+		user-select: none;
+	}
+
+	:root.dark .wp-check {
+		border-color: rgba(255, 255, 255, 0.1);
+		background: rgba(255, 255, 255, 0.035);
+		color: rgba(255, 255, 255, 0.74);
+	}
+
+	.wp-check input {
+		accent-color: var(--primary);
+		width: 0.9rem;
+		height: 0.9rem;
+	}
+
+	.wp-code {
+		border-radius: 0.25rem;
+		background: rgba(0, 0, 0, 0.06);
+		padding: 0.05rem 0.3rem;
+		font-family: "JetBrains Mono Variable", ui-monospace, monospace;
+		font-size: 0.72rem;
+	}
+
+	:root.dark .wp-code {
+		background: rgba(255, 255, 255, 0.1);
+	}
+
+	.wp-toast {
+		position: fixed;
+		left: 50%;
+		bottom: 1.75rem;
+		z-index: 60;
+		transform: translate(-50%, 0.75rem);
+		border-radius: 999px;
+		background: rgba(20, 20, 28, 0.92);
+		padding: 0.5rem 1rem;
+		font-size: 0.8rem;
+		font-weight: 600;
+		color: #fff;
+		box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+		opacity: 0;
+		pointer-events: none;
+		transition: opacity 0.2s ease, transform 0.2s ease;
+		max-width: calc(100vw - 2rem);
+		text-align: center;
+	}
+
+	.wp-toast.is-visible {
+		opacity: 1;
+		transform: translate(-50%, 0);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.wp-btn,
+		.wp-primary,
+		.wp-icon-chip,
+		.wp-toast {
+			transition: none;
+		}
+	}
+</style>

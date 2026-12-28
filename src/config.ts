@@ -169,6 +169,11 @@ export const navBarConfig: NavBarConfig = {
           url: "/stats/",
           external: false,
         },
+        {
+          name: "封面生成器",
+          url: "/wallpaper/",
+          external: false,
+        },
       ],
     },
     {
