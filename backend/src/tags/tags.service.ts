@@ -10,9 +10,16 @@ import { randomUUID } from 'crypto';
 import path from 'path';
 import { FileService } from '../common/file.service';
 import { FrontmatterService } from '../common/frontmatter.service';
-import { ContentIndexService, IndexedArticle } from '../common/content-index.service';
+import {
+  ContentIndexService,
+  IndexedArticle,
+} from '../common/content-index.service';
 import { LIMITS, PATHS } from '../common/constants';
-import { BatchOutcome, MutationResultDto, runBatch } from '../common/batch.util';
+import {
+  BatchOutcome,
+  MutationResultDto,
+  runBatch,
+} from '../common/batch.util';
 import {
   clampLimit,
   paginate,
@@ -22,7 +29,10 @@ import {
 } from '../common/pagination.util';
 import { PageQueryDto } from '../common/page-query.dto';
 import { toPosix } from '../common/path.util';
-import { ArticleListItemDto, toArticleListItem } from '../articles/dto/article.dto';
+import {
+  ArticleListItemDto,
+  toArticleListItem,
+} from '../articles/dto/article.dto';
 import { TagDto } from './dto/tag.dto';
 
 /** Tags are compared case-insensitively but stored with their original casing. */
@@ -114,7 +124,10 @@ export class TagsService {
    */
   async findAll(sortBy = 'name'): Promise<TagDto[]> {
     const { tags } = await this.contentIndexService.aggregate();
-    return this.toDtos(await this.withRegistryTags(tags), sortBy === 'count' ? 'count' : 'name');
+    return this.toDtos(
+      await this.withRegistryTags(tags),
+      sortBy === 'count' ? 'count' : 'name',
+    );
   }
 
   /**
@@ -162,7 +175,9 @@ export class TagsService {
     }
 
     const { tags } = await this.contentIndexService.aggregate();
-    const existing = Array.from(tags.keys()).find((tag) => isSameTag(tag, name));
+    const existing = Array.from(tags.keys()).find((tag) =>
+      isSameTag(tag, name),
+    );
     if (existing) {
       throw new ConflictException(`Tag already exists: ${existing}`);
     }
@@ -187,7 +202,11 @@ export class TagsService {
   ): Promise<PagedResult<ArticleListItemDto>> {
     const items = await this.matching(tagName);
     const { page, limit } = resolvePage(query);
-    return paginate(sortByPublishedDesc(items).map(toArticleListItem), page, limit);
+    return paginate(
+      sortByPublishedDesc(items).map(toArticleListItem),
+      page,
+      limit,
+    );
   }
 
   /**
@@ -204,7 +223,9 @@ export class TagsService {
 
     const items = await this.matching(from.name);
     const result = await this.run(items, (item) =>
-      this.rewriteTags(item.relativePath, (tags) => replaceTag(tags, from.name, to)),
+      this.rewriteTags(item.relativePath, (tags) =>
+        replaceTag(tags, from.name, to),
+      ),
     );
 
     await this.renameInRegistry(from.name, to);
@@ -255,7 +276,10 @@ export class TagsService {
   /**
    * Get related tags (frequently co-occurring)
    */
-  async getRelated(tagName: string, limit?: number | string): Promise<TagDto[]> {
+  async getRelated(
+    tagName: string,
+    limit?: number | string,
+  ): Promise<TagDto[]> {
     const tag = await this.findOne(tagName);
     const items = await this.matching(tag.name);
     const coOccurrences = new Map<string, number>();
@@ -268,20 +292,29 @@ export class TagsService {
       }
     }
 
-    return this.toDtos(coOccurrences, 'count').slice(0, this.resolveLimit(limit, 10));
+    return this.toDtos(coOccurrences, 'count').slice(
+      0,
+      this.resolveLimit(limit, 10),
+    );
   }
 
   /**
    * Bulk tag operations
    */
-  async bulkAdd(tagName: string, articlePaths: string[]): Promise<MutationResultDto> {
+  async bulkAdd(
+    tagName: string,
+    articlePaths: string[],
+  ): Promise<MutationResultDto> {
     const tag = this.requireTag(tagName);
     return this.bulkApply(articlePaths, (relativePath) =>
       this.rewriteTags(relativePath, (tags) => addTag(tags, tag)),
     );
   }
 
-  async bulkRemove(tagName: string, articlePaths: string[]): Promise<MutationResultDto> {
+  async bulkRemove(
+    tagName: string,
+    articlePaths: string[],
+  ): Promise<MutationResultDto> {
     const tag = this.requireTag(tagName);
     return this.bulkApply(articlePaths, (relativePath) =>
       this.rewriteTags(relativePath, (tags) => removeTag(tags, tag)),
@@ -314,7 +347,11 @@ export class TagsService {
     const target = this.registryPath();
     const tmpPath = `${target}.tmp.${randomUUID()}`;
     try {
-      await fs.writeFile(tmpPath, `${JSON.stringify({ tags: names }, null, 2)}\n`, 'utf-8');
+      await fs.writeFile(
+        tmpPath,
+        `${JSON.stringify({ tags: names }, null, 2)}\n`,
+        'utf-8',
+      );
       await fs.rename(tmpPath, target);
     } catch (error) {
       await fs.unlink(tmpPath).catch(() => undefined);
@@ -323,9 +360,13 @@ export class TagsService {
   }
 
   /** Registry names joined with the used ones; used casing wins. */
-  private async withRegistryTags(used: Map<string, number>): Promise<Map<string, number>> {
+  private async withRegistryTags(
+    used: Map<string, number>,
+  ): Promise<Map<string, number>> {
     const merged = new Map<string, number>(used);
-    const usedKeys = new Set(Array.from(merged.keys(), (key) => key.toLowerCase()));
+    const usedKeys = new Set(
+      Array.from(merged.keys(), (key) => key.toLowerCase()),
+    );
     for (const name of await this.readRegistry()) {
       if (!usedKeys.has(name.toLowerCase())) {
         merged.set(name, 0);
@@ -339,7 +380,9 @@ export class TagsService {
     if (!registry.some((name) => isSameTag(name, from))) {
       return;
     }
-    const renamed = dedupeTags(registry.map((name) => (isSameTag(name, from) ? to : name)));
+    const renamed = dedupeTags(
+      registry.map((name) => (isSameTag(name, from) ? to : name)),
+    );
     await this.writeRegistry(renamed);
   }
 
@@ -356,14 +399,17 @@ export class TagsService {
       LIMITS.BULK_CONCURRENCY,
       (rawPath) => toPosix(rawPath),
       (rawPath) => mutate(toPosix(rawPath)),
-      (failedPath, reason) => this.logger.warn(`Failed on ${failedPath}: ${reason}`),
+      (failedPath, reason) =>
+        this.logger.warn(`Failed on ${failedPath}: ${reason}`),
     );
   }
 
   /** Articles whose frontmatter carries a tag. */
   private async matching(tagName: string): Promise<IndexedArticle[]> {
     const items = await this.contentIndexService.getItems();
-    return items.filter((item) => item.frontmatter.tags.some((tag) => isSameTag(tag, tagName)));
+    return items.filter((item) =>
+      item.frontmatter.tags.some((tag) => isSameTag(tag, tagName)),
+    );
   }
 
   /**
@@ -392,11 +438,17 @@ export class TagsService {
   }
 
   /** Query-string limits arrive as text that may not parse; never let that mean "all" or "none". */
-  private resolveLimit(limit: number | string | undefined, fallback: number): number {
+  private resolveLimit(
+    limit: number | string | undefined,
+    fallback: number,
+  ): number {
     return clampLimit(limit, fallback, LIMITS.MAX_PAGE_LIMIT);
   }
 
-  private toDtos(counts: Map<string, number>, sortBy: 'name' | 'count'): TagDto[] {
+  private toDtos(
+    counts: Map<string, number>,
+    sortBy: 'name' | 'count',
+  ): TagDto[] {
     const tags = Array.from(counts, ([name, count]) => ({ name, count }));
     return sortBy === 'count'
       ? tags.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
@@ -412,7 +464,8 @@ export class TagsService {
       LIMITS.BULK_CONCURRENCY,
       (item) => item.relativePath,
       mutate,
-      (failedPath, reason) => this.logger.warn(`Failed on ${failedPath}: ${reason}`),
+      (failedPath, reason) =>
+        this.logger.warn(`Failed on ${failedPath}: ${reason}`),
     );
   }
 }

@@ -12,7 +12,10 @@ import { ArticlesService } from './articles.service';
 import { CreateArticleDto } from './dto/create-article.dto';
 import { UpdateArticleDto } from './dto/update-article.dto';
 import { ListArticlesDto } from './dto/list-articles.dto';
-import { BulkOperationDto, BulkOperationResultDto } from './dto/bulk-operation.dto';
+import {
+  BulkOperationDto,
+  BulkOperationResultDto,
+} from './dto/bulk-operation.dto';
 import { ArticleDto, PaginatedArticlesDto } from './dto/article.dto';
 import { wildcardParam } from '../common/path.util';
 
@@ -29,7 +32,9 @@ export class ArticlesController {
    * GET /api/articles?page=1&limit=20&category=Java&tag=Spring&search=Gin&draft=false
    */
   @Get()
-  async findAll(@Query() query: ListArticlesDto): Promise<PaginatedArticlesDto> {
+  async findAll(
+    @Query() query: ListArticlesDto,
+  ): Promise<PaginatedArticlesDto> {
     return this.articlesService.findAll(query);
   }
 
@@ -47,7 +52,9 @@ export class ArticlesController {
    * POST /api/articles
    */
   @Post()
-  async create(@Body() createArticleDto: CreateArticleDto): Promise<ArticleDto> {
+  async create(
+    @Body() createArticleDto: CreateArticleDto,
+  ): Promise<ArticleDto> {
     return this.articlesService.create(createArticleDto);
   }
 
@@ -60,7 +67,9 @@ export class ArticlesController {
    * `toggle-draft` inside the article path.
    */
   @Patch('*path/toggle-draft')
-  async toggleDraft(@Param('path') path: string | string[]): Promise<ArticleDto> {
+  async toggleDraft(
+    @Param('path') path: string | string[],
+  ): Promise<ArticleDto> {
     return this.articlesService.toggleDraft(wildcardParam(path));
   }
 
@@ -92,7 +101,9 @@ export class ArticlesController {
    * POST /api/articles/bulk
    */
   @Post('bulk')
-  async bulkOperation(@Body() bulkDto: BulkOperationDto): Promise<BulkOperationResultDto> {
+  async bulkOperation(
+    @Body() bulkDto: BulkOperationDto,
+  ): Promise<BulkOperationResultDto> {
     return this.articlesService.bulkOperation(bulkDto);
   }
 }

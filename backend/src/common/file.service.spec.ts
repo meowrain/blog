@@ -1,6 +1,10 @@
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { FileService } from './file.service';
 import { PATHS } from './constants';
 
@@ -33,17 +37,23 @@ describe('FileService', () => {
     it.each(['../outside.md', '../../outside.md', 'a/../../b.md'])(
       'rejects traversal through %s',
       async (candidate) => {
-        await expect(service.readFile(candidate)).rejects.toThrow(BadRequestException);
+        await expect(service.readFile(candidate)).rejects.toThrow(
+          BadRequestException,
+        );
       },
     );
 
     it('rejects a sibling whose name merely starts with the posts directory name', async () => {
       // .../posts-evil shares a textual prefix with .../posts but is not inside it.
-      await expect(service.readFile('../posts-evil/x.md')).rejects.toThrow(BadRequestException);
+      await expect(service.readFile('../posts-evil/x.md')).rejects.toThrow(
+        BadRequestException,
+      );
     });
 
     it('reports a missing file as not found', async () => {
-      await expect(service.readFile('nowhere.md')).rejects.toThrow(NotFoundException);
+      await expect(service.readFile('nowhere.md')).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
@@ -103,7 +113,9 @@ describe('FileService', () => {
       await service.writeFile('Notify.md', 'one');
 
       const seen: string[] = [];
-      const stop = service.onFileMutation((relativePath) => seen.push(relativePath));
+      const stop = service.onFileMutation((relativePath) =>
+        seen.push(relativePath),
+      );
 
       await service.updateFile('Notify.md', () => 'two');
       await service.updateFile('Notify.md', (current) => current);
@@ -118,7 +130,11 @@ describe('FileService', () => {
     it('leaves one backup holding the pre-change content', async () => {
       await service.writeFile('From/A.md', 'original');
 
-      await service.moveAndUpdate('From/A.md', 'To/A.md', (current) => `${current} edited`);
+      await service.moveAndUpdate(
+        'From/A.md',
+        'To/A.md',
+        (current) => `${current} edited`,
+      );
 
       expect(await service.readFile('To/A.md')).toBe('original edited');
       expect(await exists('From/A.md')).toBe(false);
@@ -150,16 +166,18 @@ describe('FileService', () => {
       expect(backupPath).toContain('delete');
       expect(await exists('Doomed/Deep.md')).toBe(false);
 
-      await expect(service.restoreBackup(backupPath as string)).resolves.toEqual({
+      await expect(
+        service.restoreBackup(backupPath as string),
+      ).resolves.toEqual({
         restoredPath: 'Doomed/Deep.md',
       });
       expect(await service.readFile('Doomed/Deep.md')).toBe('precious');
     });
 
     it('rejects a backup path that escapes the backups directory', async () => {
-      await expect(service.restoreBackup('../posts/Whatever.md')).rejects.toThrow(
-        BadRequestException,
-      );
+      await expect(
+        service.restoreBackup('../posts/Whatever.md'),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 
@@ -170,7 +188,9 @@ describe('FileService', () => {
 
       const entries = await service.listFilesWithStats();
 
-      expect(entries.map((entry) => entry.relativePath)).toEqual(['Nested/Deep/Post.md']);
+      expect(entries.map((entry) => entry.relativePath)).toEqual([
+        'Nested/Deep/Post.md',
+      ]);
       expect(entries[0].size).toBe(1);
       expect(Number.isFinite(entries[0].mtimeMs)).toBe(true);
     });
@@ -199,13 +219,20 @@ describe('FileService', () => {
 
 // Only meaningful on a case-insensitive filesystem: there, a rename that only
 // changes letter case addresses the same file and must not delete it.
-(process.platform === 'win32' ? describe : describe.skip)('case-only rename on NTFS', () => {
-  it('rewrites in place instead of moving and unlinking', async () => {
-    const service = new FileService();
-    await service.writeFile('Case/lower.md', 'content');
+(process.platform === 'win32' ? describe : describe.skip)(
+  'case-only rename on NTFS',
+  () => {
+    it('rewrites in place instead of moving and unlinking', async () => {
+      const service = new FileService();
+      await service.writeFile('Case/lower.md', 'content');
 
-    await service.moveAndUpdate('Case/lower.md', 'Case/Lower.md', (current) => current);
+      await service.moveAndUpdate(
+        'Case/lower.md',
+        'Case/Lower.md',
+        (current) => current,
+      );
 
-    await expect(service.readFile('Case/Lower.md')).resolves.toBe('content');
-  });
-});
+      await expect(service.readFile('Case/Lower.md')).resolves.toBe('content');
+    });
+  },
+);

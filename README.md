@@ -1,6 +1,6 @@
 # MeowRain Blog
 
-基于 [Fuwari](https://github.com/saicaca/fuwari) 二次开发并持续定制的个人技术博客。前端使用 Astro 生成静态站点，内容以 Markdown/MDX 文件维护；仓库内还包含一个 NestJS 管理后台，用于直接管理 `src/content/posts` 下的文章、分类、标签和备份。
+基于 [Fuwari](https://github.com/saicaca/fuwari) 二次开发并持续定制的个人技术博客。前端使用 Astro 生成静态站点，内容以 Markdown/MDX 文件维护；仓库内还包含一个 NestJS 管理后台，用于直接管理文章、碎碎念、项目、关于页、友链、赞助、站点配置，以及分类、标签和备份。
 
 线上站点：
 
@@ -28,7 +28,7 @@
 - 图片画廊、图片放大预览和渐进图片回退
 - 音乐页：云函数代理网易云 / QQ 音乐的歌单接口，多个歌单可切，直接播放、歌词滚动（网易云支持私有歌单）
 - RSS、Sitemap、robots.txt 和 SEO 元信息
-- 可选 NestJS 管理后台，支持文章 CRUD、分类/标签管理、图片上传和文件备份恢复
+- 可选 NestJS 管理后台：离线可用的全新管理 UI，覆盖文章、碎碎念、项目、关于页、友链、赞助、站点配置、内容体检、总览与备份；图片上传走后端代理
 
 ## 技术栈
 
@@ -331,7 +331,7 @@ GET /api/og/<slug>?type=playlist|bangumi|monitor|year
 
 ## 管理后台
 
-管理后台位于 `backend/`，通过文件 API 直接读写博客文章，不需要数据库。
+管理后台位于 `backend/`，通过文件 API 直接读写博客内容，不需要数据库。管理页是零外网依赖的静态资源（本地图标、Markdown 渲染与样式，全部随后端一起提供），断网也能完整使用。
 
 ```bash
 cd backend
@@ -345,23 +345,29 @@ pnpm run start:dev
 - API: <http://localhost:3009/api/>
 - 健康检查: <http://localhost:3009/api/health>
 
-默认情况下，后台使用仓库根目录下的 `src/content/posts` 作为文章目录，并将备份写入 `backend/backups`。可以通过环境变量覆盖：
+默认情况下，后台使用仓库下的 `src/content/*`、`src/data/*` 与 `src/config.ts`，并将备份写入 `backend/backups`。可以通过环境变量覆盖：
 
 ```bash
 PORT=3010
 POSTS_DIR=../src/content/posts
+NOTES_DIR=../src/content/notes
+PROJECTS_DIR=../src/content/projects
+ABOUT_DIR=../src/content/about
+FRIENDS_DIR=../src/data/friends
+SPONSORS_DIR=../src/data/sponsors
+CONFIG_FILE=../src/config.ts
 BACKUPS_DIR=./backups
 API_TOKEN=your-token
-```
-
-> `API_TOKEN` 会保护 `/api` 路由，但内置管理后台目前不会自动发送 Bearer Token。启用该变量后，后台页面将无法直接调用 API，适合只开放 API 的场景或由反向代理统一鉴权。
-
-管理后台的图片上传走同源代理 `POST /api/uploads/image`：浏览器只把图片发给后台，上游图床地址与令牌只放在后台环境变量里（写在 `backend/.env`，已被 git 忽略，仓库中不保存密钥）：
-
-```bash
 UPLOAD_ENDPOINT=https://domitory.acc.meowrain.cn/
 UPLOAD_TOKEN=<与图床服务的 IMG_UPLOAD_TOKEN 相同>
+# 上面两项建议写在 backend/.env（已被 git 忽略），启动时自动加载
 ```
+
+> `API_TOKEN` 保护 `/api/*`（`/api/health` 除外），管理页通过左下角「API Token」输入并保存在浏览器 localStorage，所有请求自动带上 `Authorization: Bearer`。启用后打开 `/admin/` 会自动弹出 Token 输入框。
+>
+> 图片上传由后端代理：图床地址和 Token 只放在服务端环境变量 `UPLOAD_ENDPOINT` / `UPLOAD_TOKEN` 中，前端调用 `POST /api/uploads/image`，不再把任何密钥写进前端代码。未配置时管理页会禁用上传并给出说明，仍可手动填写图片 URL。
+
+管理页导航覆盖：总览、内容体检、文章、碎碎念、项目、关于页、友链、赞助、分类、标签、站点配置、备份。编辑器支持实时 Markdown 预览、工具栏、`Ctrl/Cmd+S` 保存、未保存更改保护和图片粘贴/拖拽上传；`src/config.ts` 通过 TypeScript Compiler API 按字段做最小改写，保留注释与原有格式，写入前后自动校验并备份。
 
 更多接口、DTO、备份和配置说明见 [backend/README.md](backend/README.md)。
 
@@ -384,8 +390,17 @@ UPLOAD_TOKEN=<与图床服务的 IMG_UPLOAD_TOKEN 相同>
 │   ├── utils/              # 通用工具
 │   └── config.ts           # 站点配置
 ├── backend/
-│   ├── src/admin/          # 管理后台静态页面
+│   ├── src/admin/public/   # 管理后台静态资源（离线，无 CDN）
 │   ├── src/articles/       # 文章模块
+│   ├── src/notes/          # 碎碎念模块
+│   ├── src/projects/       # 项目模块
+│   ├── src/about/          # 关于页模块
+│   ├── src/friends/        # 友链模块
+│   ├── src/sponsors/       # 赞助模块
+│   ├── src/site-config/    # src/config.ts 安全读写
+│   ├── src/dashboard/      # 总览
+│   ├── src/lint/           # 内容体检
+│   ├── src/uploads/        # 图片上传代理
 │   ├── src/categories/     # 分类模块
 │   ├── src/tags/           # 标签模块
 │   └── src/common/         # 文件、索引、日志等公共模块
@@ -455,7 +470,7 @@ pnpm run build
 pnpm run start:prod
 ```
 
-管理后台需要能够读写文章目录，适合部署在可信网络或受反向代理保护的环境中。
+`pnpm run build` 会把 `src/admin/public` 一起复制到 `dist/admin/public`，生产启动后由后端直接提供 `/admin/`。管理后台需要能够读写内容目录，适合部署在可信网络或在前面套一层反向代理鉴权。
 
 ### 可选图片服务
 

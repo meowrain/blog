@@ -10,12 +10,19 @@ export interface ArticleDto {
 export interface ArticleListItemDto {
   path: string;
   title: string;
-  category: string;
+  category: string | string[];
   tags: string[];
   draft: boolean;
   published: string;
+  updated?: string;
   description: string;
   image: string;
+  thumb: string;
+  lang: string;
+  pinned: boolean;
+  series: string;
+  seriesOrder?: number;
+  seriesTotal?: number;
 }
 
 export interface PaginatedArticlesDto {
@@ -36,7 +43,14 @@ export function toArticleListItem(item: IndexedArticle): ArticleListItemDto {
     tags: frontmatter.tags,
     draft: frontmatter.draft,
     published: frontmatter.published,
+    updated: frontmatter.updated,
     description: frontmatter.description,
     image: frontmatter.image,
+    thumb: frontmatter.thumb,
+    lang: frontmatter.lang,
+    pinned: frontmatter.pinned,
+    series: frontmatter.series,
+    seriesOrder: frontmatter.seriesOrder,
+    seriesTotal: frontmatter.seriesTotal,
   };
 }

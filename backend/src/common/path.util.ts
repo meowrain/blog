@@ -19,14 +19,24 @@ export function normalizeCategoryPath(input?: string | null): string {
 /** `a/b` -> `a > b`, the form stored in frontmatter and shown in the UI. */
 export function toDisplayCategory(input?: string | null): string {
   const normalized = normalizeCategoryPath(input);
-  return normalized ? normalized.split('/').join(CATEGORY_DISPLAY_SEPARATOR) : '';
+  return normalized
+    ? normalized.split('/').join(CATEGORY_DISPLAY_SEPARATOR)
+    : '';
 }
 
 /**
  * Characters that cannot appear in a directory name. `>` and `\` are not
  * listed: normalizeCategoryPath already turns them into separators.
  */
-const ILLEGAL_CATEGORY_CHARS = /[<>:"|?*\u0000-\u001f]/;
+const ILLEGAL_CATEGORY_CHARS = /[<>:"|?*\\]/;
+
+/** ASCII control characters are illegal in directory names too. */
+function hasControlChar(segment: string): boolean {
+  for (let i = 0; i < segment.length; i += 1) {
+    if (segment.charCodeAt(i) < 0x20) return true;
+  }
+  return false;
+}
 
 /** Every segment must be nameable as a directory: no `.`, `..` or illegal chars. */
 export function isValidCategoryPath(input: string): boolean {
@@ -36,7 +46,8 @@ export function isValidCategoryPath(input: string): boolean {
       (segment) =>
         segment !== '.' &&
         segment !== '..' &&
-        !ILLEGAL_CATEGORY_CHARS.test(segment),
+        !ILLEGAL_CATEGORY_CHARS.test(segment) &&
+        !hasControlChar(segment),
     );
 }
 

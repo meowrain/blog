@@ -1,17 +1,19 @@
 # Blog Admin Backend
 
-A NestJS-based admin panel for managing blog articles stored as markdown files. This backend provides a REST API and a web interface for creating, editing, and managing blog posts with category and tag support.
+A NestJS-based admin panel for a file-based Astro blog. It manages posts, notes, projects, the about page, friends, sponsors and `src/config.ts`, plus categories, tags, content linting and backups. The bundled admin UI is fully offline (no CDN or external fonts) and ships with the backend.
 
 ## Features
 
-- **Article Management**: Create, read, update, delete articles with markdown content
-- **Category Management**: Auto-discover categories from directory structure
-- **Tag Management**: Auto-discover tags from frontmatter, bulk operations
-- **Frontmatter Handling**: Parse and write YAML frontmatter for article metadata
-- **Backups**: Every write and delete keeps the previous file, listable and restorable
-- **Request Correlation**: One id per request, echoed in a header and stamped on every log line
-- **Admin Panel**: Web UI for visual article management
-- **File-based Storage**: No database required - uses markdown files directly
+- **Article Management**: Create, read, update, delete articles with full schema support (`updated`, `thumb`, `pinned`, `series`, `seriesOrder`, `seriesTotal`, custom fields kept verbatim)
+- **More Content**: Notes (`src/content/notes`), projects (`src/content/projects`), about page (`src/content/about/about.md`), friends and sponsors (`src/data/*/*.json`)
+- **Site Config**: Read and safely patch `src/config.ts` via the TypeScript Compiler API, preserving comments, imports and untouched formatting
+- **Category / Tag Management**: Auto-discover from directories and frontmatter, bulk operations, merge/rename
+- **Content Lint**: Read-only checks for category/directory mismatches, tag casing duplicates, series order duplicates/gaps, empty descriptions, invalid dates and more
+- **Dashboard**: Content counts, series distribution, recent activity, backup and directory health
+- **Image Upload Proxy**: Server-side upload endpoint/token (`UPLOAD_ENDPOINT` / `UPLOAD_TOKEN`), never exposed to the browser
+- **Backups**: Every write/delete keeps the previous file (posts and all other areas), listable and restorable; deletes offer one-click undo
+- **Offline Admin Panel**: Vanilla ES modules + CSS, local Markdown renderer and icon set
+- **File-based Storage**: No database required - uses markdown/JSON/TS files directly
 
 ## Setup
 
@@ -47,33 +49,35 @@ Open your browser and navigate to:
 
 ## Frontmatter Schema
 
-Articles use the following YAML frontmatter format:
+Articles use the following YAML frontmatter format (full `src/content/config.ts` posts schema):
 
 ```yaml
 ---
 title: Article Title
 published: 2025-01-19T12:00:00
+updated: 2025-01-20T12:00:00
 description: Article description
 image: https://example.com/image.jpg
+thumb: /covers/thumb.webp
 tags: [tag1, tag2, tag3]
-category: Category/Subcategory
+category: Category/Subcategory   # or [Category/Subcategory, Other]
+series: JUC
+seriesOrder: 1
+seriesTotal: 10
+pinned: false
 draft: false
 lang: zh_CN
 ---
 ```
 
-### Field Descriptions
+All unknown frontmatter keys (including build-generated `prevTitle` / `prevSlug` / `nextTitle` / `nextSlug` and user-added fields) are preserved verbatim on every write. `category` accepts either a string (`A > B` display form) or an array of strings.
 
-| Field | Type | Required | Default | Description |
-|-------|------|----------|---------|-------------|
-| `title` | string | Yes | - | Article title |
-| `published` | Date/string | Yes | Current time | Publication timestamp (ISO format) |
-| `description` | string | No | `""` | Article description/summary |
-| `image` | string | No | `""` | Cover image URL |
-| `tags` | string[] | No | `[]` | Article tags |
-| `category` | string | No | `""` | Category path (e.g., "Java/Spring") |
-| `draft` | boolean | No | `false` | Draft status |
-| `lang` | string | No | `""` | Language code (e.g., "zh_CN") |
+Other content:
+
+- Notes: `published`, optional `title`, `tags`, `draft`, `pinned`, `mood`, `location`, `unlockAt`
+- Projects: `title`, `description`, `url`, `repo`, `cnb`, `icon`, `logo`, `image`, `tags`, `status` (`active|wip|archived`), `featured`, `order`, `published`, `draft`
+- About: single `about.md` with `title`, `description`, `updated` + Markdown body
+- Friends / Sponsors: one JSON file per entry under `src/data/friends` / `src/data/sponsors`; file name is the entry id
 
 ## API Endpoints
 
@@ -81,24 +85,20 @@ lang: zh_CN
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/articles` | List all articles (pagination, filtering) |
+| GET | `/api/articles` | List articles (pagination, filtering, sorting) |
 | GET | `/api/articles/*path` | Get single article |
 | POST | `/api/articles` | Create new article |
-| PATCH | `/api/articles/*path` | Update article |
+| PATCH | `/api/articles/*path` | Update article (metadata, body, optional move/rename) |
 | DELETE | `/api/articles/*path` | Delete article (returns its `backupPath`) |
 | PATCH | `/api/articles/*path/toggle-draft` | Toggle draft status |
 | POST | `/api/articles/bulk` | Bulk operations |
 
-`*path` is the article's path relative to `POSTS_DIR`, and may contain slashes
-(`/api/articles/Java/Spring/Article.md`). Clients may also send it as one
-`encodeURIComponent`-escaped segment (`/api/articles/Java%2FSpring%2FArticle.md`),
-which is what the admin panel does.
+`*path` is the article's path relative to `POSTS_DIR`, and may contain slashes (`/api/articles/Java/Spring/Article.md`). Clients may also send it as one `encodeURIComponent`-escaped segment.
 
 Notes:
-- `POST /api/articles` answers **409 Conflict** when the generated path already
-  exists; send `overwrite: true` to replace it (the previous file is backed up first).
-- In an update, `category` only rewrites frontmatter; **`newCategory` moves the file**,
-  and `newTitle` renames it. Moving onto an existing article answers 409.
+- `POST /api/articles` answers **409 Conflict** when the generated path already exists; send `overwrite: true` to replace it (the previous file is backed up first).
+- In an update, `category` only rewrites frontmatter; **`newCategory` moves the file**, and `newTitle` renames it. Moving onto an existing article answers 409. Send `null` for `updated` / `seriesOrder` / `seriesTotal` to clear them.
+- Bulk `operation` values: `delete`, `update_category`, `add_tag`, `remove_tag`, `set_draft`, `set_pinned`, `set_series`, `set_lang`.
 
 #### Query Parameters (GET /api/articles)
 
@@ -106,27 +106,83 @@ Notes:
 |-----------|------|-------------|
 | `page` | number | Page number (default: 1) |
 | `limit` | number | Items per page (default: 20, max: 100) |
-| `category` | string | Filter by category |
-| `tag` | string | Filter by tag |
-| `search` | string | Search in titles |
+| `category` | string | Filter by category (subtree) |
+| `tag` | string | Filter by tag (case-insensitive) |
+| `search` | string | Search in title, description, tags, category, series |
 | `draft` | string | Filter by status ("true", "false", or "all") |
+| `pinned` | string | Filter by pinned ("true" / "false") |
+| `series` | string | Exact series name, or `__none__` for articles outside any series |
+| `lang` | string | Filter by language |
+| `sortBy` | string | `published` (default), `updated`, `title`, `path`, `seriesOrder`, `created` |
+| `order` | string | `desc` (default) or `asc` |
 
 Unknown query parameters are rejected with 400.
+
+### Notes / Projects / About
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/notes` | List notes (`search`, `tag`, `mood`, `draft`, `pinned`, `sortBy`, `order`) |
+| GET | `/api/notes/tags` | Note tag counts |
+| POST | `/api/notes` | Create note |
+| GET | `/api/notes/:path` | Get note |
+| PATCH | `/api/notes/:path` | Update note (supports `newSlug` rename) |
+| PATCH | `/api/notes/:path/toggle-pinned` | Pin / unpin |
+| PATCH | `/api/notes/:path/toggle-draft` | Draft / publish |
+| DELETE | `/api/notes/:path` | Delete note (returns `backupPath`) |
+| GET | `/api/projects` | List projects (`search`, `status`, `tag`, `featured`, `draft`) |
+| GET | `/api/projects/tags` | Project tag counts |
+| POST | `/api/projects` | Create project |
+| GET | `/api/projects/:path` | Get project |
+| PATCH | `/api/projects/:path` | Update project (supports `newSlug` rename, `clearOrder`) |
+| PATCH | `/api/projects/:path/toggle-draft` | Draft / publish |
+| PATCH | `/api/projects/:path/toggle-featured` | Featured on/off |
+| DELETE | `/api/projects/:path` | Delete project |
+| GET | `/api/about` | Read `about.md` (`exists: false` when missing) |
+| PUT | `/api/about` | Create/update `about.md` |
+
+### Friends / Sponsors
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/friends` | List friend entries (`search`) |
+| POST | `/api/friends` | Create (`id`, `name`, `avatar`, `description`, `url`) |
+| GET | `/api/friends/:id` | Get one entry |
+| PATCH | `/api/friends/:id` | Update one entry |
+| DELETE | `/api/friends/:id` | Delete (returns `backupPath`) |
+| GET | `/api/sponsors` | List sponsor entries (`search`) |
+| POST | `/api/sponsors` | Create (`id`, `name`, `avatar`, `date`, `amount`) |
+| GET | `/api/sponsors/:id` | Get one entry |
+| PATCH | `/api/sponsors/:id` | Update one entry |
+| DELETE | `/api/sponsors/:id` | Delete (returns `backupPath`) |
+
+`:id` is the JSON file name without `.json`.
+
+### Site Config, Dashboard, Lint, Uploads
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/site-config` | Evaluated exports, source, and field metadata (`sections`) |
+| PATCH | `/api/site-config` | Patch by key path, e.g. `{ "siteConfig.themeColor.hue": 200 }` |
+| GET | `/api/dashboard` | Aggregated counts, series, recent content, backups, health |
+| GET | `/api/lint` | Content health report (`collections=posts,notes,...` optional) |
+| GET | `/api/uploads/config` | `{ enabled, maxBytes, field }` |
+| POST | `/api/uploads/image` | Multipart `image` upload proxied to `UPLOAD_ENDPOINT` |
+
+`PATCH /api/site-config` only accepts keys declared in `src/site-config/config-schema.ts`. The file is patched with minimal text edits (comments, imports, `LinkPreset.Home`-style references and untouched formatting survive), then re-parsed and re-evaluated before writing; the previous version is backed up under the `@config` area. Files using expressions that cannot be statically evaluated are reported in `unsupported` and read-only.
 
 ### Backup, Health and Meta
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/health` | Liveness plus whether `POSTS_DIR` is readable (always unauthenticated) |
-| GET | `/api/meta` | Version, category separators, backup retention |
+| GET | `/api/meta` | Version, category separators, backup retention, `authRequired`, upload capability |
 | GET | `/` | Backend name/version/status |
-| GET | `/api/backups` | List stored backups (`page`, `limit`) |
-| POST | `/api/backups/restore` | Restore one backup by `backupPath` |
+| GET | `/api/backups` | List stored backups (`page`, `limit`); items include `area` |
+| POST | `/api/backups/restore` | Restore one backup by `backupPath` (optional `sourcePath`) |
 | POST | `/api/backups/prune` | Delete backups older than `retentionDays` (1-3650) |
 
-Every write (create, update, move, delete) stores the previous file under
-`BACKUPS_DIR/YYYYMMDD/<action>/`, and a retention sweep runs at startup and then
-once a day.
+Every write (create, update, move, delete) across all content areas stores the previous file under `BACKUPS_DIR/YYYYMMDD/<action>/`. Posts keep the unprefixed layout; other areas tag the source with `@notes/`, `@projects/`, `@about/`, `@friends/`, `@sponsors/` or `@config/` and restore back to the matching directory. A retention sweep runs at startup and then once a day.
 
 ### Response Envelopes
 
@@ -275,14 +331,20 @@ curl -X POST http://localhost:3009/api/backups/restore \
 ```
 backend/
 ├── src/
-│   ├── admin/              # Admin panel static assets
+│   ├── admin/              # Admin panel static assets (offline, no CDN)
 │   │   └── public/
 │   ├── articles/           # Articles module
-│   │   ├── dto/
-│   │   ├── articles.controller.ts
-│   │   ├── articles.service.ts
-│   │   └── articles.module.ts
+│   ├── notes/              # Notes module
+│   ├── projects/           # Projects module
+│   ├── about/              # About page module
+│   ├── friends/            # Friends JSON module
+│   ├── sponsors/           # Sponsors JSON module
+│   ├── site-config/        # src/config.ts AST evaluator + patcher
+│   ├── dashboard/          # Overview stats
+│   ├── lint/               # Read-only content health checks
+│   ├── uploads/            # Image upload proxy
 │   ├── categories/         # Categories module
+│   ├── tags/               # Tags module
 │   ├── common/             # Shared, globally registered services and helpers
 │   │   ├── app-logger.ts            # attaches the active requestId to every log line
 │   │   ├── api-auth.middleware.ts   # optional bearer gate
@@ -310,10 +372,21 @@ backend/
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3009` | Server port |
-| `POSTS_DIR` | `../src/content/posts` | Markdown content root; relative values resolve against the process cwd |
+| `BLOG_ROOT` | `..` | Repository root used to resolve the defaults below |
+| `POSTS_DIR` | `<root>/src/content/posts` | Markdown posts root |
+| `NOTES_DIR` | `<root>/src/content/notes` | Notes directory |
+| `PROJECTS_DIR` | `<root>/src/content/projects` | Projects directory |
+| `ABOUT_DIR` | `<root>/src/content/about` | About page directory (`about.md`) |
+| `FRIENDS_DIR` | `<root>/src/data/friends` | Friends JSON directory |
+| `SPONSORS_DIR` | `<root>/src/data/sponsors` | Sponsors JSON directory |
+| `CONFIG_FILE` | `<root>/src/config.ts` | Site config module edited by `/api/site-config` |
 | `BACKUPS_DIR` | `./backups` | Where every write keeps a copy of the previous file |
-| `API_TOKEN` | unset | When set, every `/api` route except `/api/health` requires `Authorization: Bearer <token>` |
-| `MAX_BODY_SIZE` | `10485760` | Request body ceiling in bytes; larger payloads are rejected with 413 |
+| `API_TOKEN` | unset | When set, every `/api/*` route except `/api/health` and `/api/favicon.ico` requires `Authorization: Bearer <token>`. `/admin` static assets stay open; the UI asks for the token in-browser. |
+| `UPLOAD_ENDPOINT` | unset | Image-bed upload URL used by the same-origin proxy `POST /api/uploads/image`; unset means 503 and the UI disables upload. Put it in `backend/.env` (git-ignored, loaded at startup) |
+| `UPLOAD_TOKEN` | unset | Token sent to the image bed server-side only (never shipped to the browser) |
+| `UPLOAD_FILE_FIELD` / `UPLOAD_URL_FIELD` | `image` / auto | Multipart field name and optional dotted path to the URL in the upstream JSON |
+| `UPLOAD_MAX_BYTES` / `UPLOAD_TIMEOUT_MS` | `10485760` / `60000` | Upload size cap and upstream timeout |
+| `MAX_BODY_SIZE` | `10485760` | JSON body ceiling in bytes; larger payloads are rejected with 413 |
 | `CORS_ORIGINS` | localhost dev origins | Comma-separated allow-list |
 | `INDEX_TTL_MS` | `30000` | How long the built content index may be served before a rebuild |
 | `BULK_CONCURRENCY` | `8` | Parallel file operations inside a bulk request |
@@ -321,25 +394,28 @@ backend/
 | `BACKUP_RETENTION_DAYS` | `30` | Age after which backups are pruned |
 | `BACKUP_PRUNE_INTERVAL_MS` | `86400000` | Interval between retention sweeps (also runs at startup) |
 | `BACKUP_PRUNE_ENABLED` | `true` | Set to `false` to disable the sweep entirely |
-| `UPLOAD_ENDPOINT` | unset | Image-bed upload URL used by the same-origin proxy `POST /api/uploads/image`; unset means 503 |
-| `UPLOAD_TOKEN` | unset | Upload token for the image bed, sent server-side only (never shipped to the browser) |
-| `UPLOAD_TOKEN_FIELD` / `UPLOAD_FILE_FIELD` | `token` / `image` | Multipart field names sent to the image bed |
-| `UPLOAD_MAX_BYTES` / `UPLOAD_TIMEOUT_MS` | `10485760` / `60000` | Client upload size cap and upstream timeout |
+`API_TOKEN` protects the API; the bundled admin panel sends it from the browser (stored in localStorage) after prompting on first load.
 
-Image upload: the admin panel posts pasted / dropped / selected images to
-`POST /api/uploads/image` (multipart field `image`), the backend forwards them to
-`UPLOAD_ENDPOINT` with `UPLOAD_TOKEN` and returns `{ url, srcName, thumbnail, commit, pushed }`.
-`GET /api/uploads/config` reports `{ enabled, maxBytes, field }`. Put `UPLOAD_ENDPOINT` and
-`UPLOAD_TOKEN` in `backend/.env` (git-ignored; loaded at startup, real environment variables win):
+## Admin Panel (Offline UI)
 
-```bash
-UPLOAD_ENDPOINT=https://domitory.acc.meowrain.cn/
-UPLOAD_TOKEN=<same value as IMG_UPLOAD_TOKEN>
+`pnpm run build` copies `src/admin/public` into `dist/admin/public`; `pnpm run start:prod` serves it at `/admin/` (run it from the `backend/` directory). The UI is plain ES modules with a local design system:
+
+```
+src/admin/public/
+├── index.html        # shell: sidebar + topbar + view outlet
+├── styles.css        # light/dark design tokens and components (no Tailwind)
+└── js/
+    ├── app.js        # router, theme, token dialog, global search
+    ├── core.js       # API client, toasts, modals, formatting
+    ├── icons.js      # inline SVG icon set
+    ├── markdown.js   # local Markdown renderer + sanitizer for previews
+    ├── fields.js     # tag input, cover field, datalist helpers
+    └── views/        # dashboard, articles, editor, notes, projects,
+                      # about, people (friends/sponsors), taxonomy,
+                      # site-config, lint-backups
 ```
 
-`API_TOKEN` protects the API, but the bundled admin panel has no way to send a bearer
-token, so enabling it takes `/admin` out of action. Either leave it unset on a trusted
-network or serve the panel behind a reverse proxy that authenticates.
+Views: 总览 / 内容体检 / 文章 / 碎碎念 / 项目 / 关于页 / 友链 / 赞助 / 分类 / 标签 / 站点配置 / 备份. All state filters live in `location.hash` (`#/articles?category=Java&sort=title:asc`), so refresh and shared links restore the same view. No CDN, web fonts or external scripts are loaded.
 
 ## Compatibility
 
@@ -375,8 +451,7 @@ of `POSTS_DIR` have no category and contribute to no category count.
 
 ### 401 on Every Request
 
-`API_TOKEN` is set. Either unset it, send `Authorization: Bearer <token>`, or remember
-that the bundled admin panel cannot send one.
+`API_TOKEN` is set. Open `/admin/`, enter the token in the prompt (stored in localStorage), or send `Authorization: Bearer <token>` from API clients. `/api/health` stays open.
 
 ### Build Errors
 

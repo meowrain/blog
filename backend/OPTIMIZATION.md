@@ -274,7 +274,7 @@ if (rel.startsWith('..') || path.isAbsolute(rel)) throw new BadRequestException(
 
 1. **#19 → 409 而不是自动改名**：标题冲突时静默生成 `foo-1.md` 会让作者找不到自己那篇，还可能覆盖掉另一篇的 URL。现在冲突返回 409，由调用方显式传 `overwrite: true`（会先备份）或改标题。
 2. **#16 → 自实现定时任务**：项目约束是不新增依赖，`@nestjs/schedule` 属于新依赖。用 `setInterval` + `unref()`（不让定时器吊住进程）+ `enableShutdownHooks()` 里 `clearInterval`，行为等价。
-3. **#21 → token 只保护 API**：admin 面板是纯静态页、没有登录态，无法带 bearer token。设了 `API_TOKEN` 就等于停用 `/admin`，README 里已写明这一点。
+3. **#21 → token 只保护 API**（后续已改进）：admin 面板现提供浏览器内 Token 对话框并自动附带 `Authorization: Bearer`，`/admin/` 静态资源与 `/api/health` 放行，设置了 `API_TOKEN` 后管理页仍然可用。
 
 ### 端到端验证时才发现的问题（原清单未覆盖）
 

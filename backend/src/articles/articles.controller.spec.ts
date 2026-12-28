@@ -17,7 +17,9 @@ describe('ArticlesController wildcard paths', () => {
     update: jest.fn().mockResolvedValue(article),
     remove: jest.fn().mockResolvedValue({ backupPath: null }),
   };
-  const controller = new ArticlesController(service as unknown as ArticlesService);
+  const controller = new ArticlesController(
+    service as unknown as ArticlesService,
+  );
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -34,7 +36,9 @@ describe('ArticlesController wildcard paths', () => {
   });
 
   it('deletes a nested article', async () => {
-    await expect(controller.remove(segments)).resolves.toEqual({ backupPath: null });
+    await expect(controller.remove(segments)).resolves.toEqual({
+      backupPath: null,
+    });
     expect(service.remove).toHaveBeenCalledWith(joined);
   });
 

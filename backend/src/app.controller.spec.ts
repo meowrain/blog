@@ -8,7 +8,9 @@ describe('AppController', () => {
   let appController: AppController;
   const fileService = {
     isPostsDirReadable: jest.fn().mockResolvedValue(true),
-    listBackups: jest.fn().mockResolvedValue({ data: [], total: 0, page: 1, limit: 50 }),
+    listBackups: jest
+      .fn()
+      .mockResolvedValue({ data: [], total: 0, page: 1, limit: 50 }),
     restoreBackup: jest.fn(),
     pruneBackups: jest.fn(),
   };
@@ -44,7 +46,10 @@ describe('AppController', () => {
 
   describe('backups', () => {
     it('clamps an oversized page size before listing', async () => {
-      const query = Object.assign(new ListBackupsDto(), { page: 1, limit: 100_000 });
+      const query = Object.assign(new ListBackupsDto(), {
+        page: 1,
+        limit: 100_000,
+      });
 
       await appController.listBackups(query);
 

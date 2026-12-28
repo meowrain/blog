@@ -15,7 +15,10 @@ declare global {
 
 const storage = new AsyncLocalStorage<RequestContext>();
 
-export function runInRequestContext<T>(context: RequestContext, fn: () => T): T {
+export function runInRequestContext<T>(
+  context: RequestContext,
+  fn: () => T,
+): T {
   return storage.run(context, fn);
 }
 
@@ -34,6 +37,8 @@ export function sanitizeRequestId(value: unknown): string | undefined {
   if (typeof value !== 'string') {
     return undefined;
   }
-  const cleaned = value.replace(/[^A-Za-z0-9._\-]/g, '').slice(0, REQUEST_ID_MAX_LENGTH);
+  const cleaned = value
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .slice(0, REQUEST_ID_MAX_LENGTH);
   return cleaned.length > 0 ? cleaned : undefined;
 }

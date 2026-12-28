@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  Body,
   Controller,
   Get,
   HttpCode,
@@ -12,6 +13,7 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
+import { randomUUID } from 'crypto';
 import { UPLOAD } from '../common/constants';
 
 export interface UploadedFileLike {
@@ -21,10 +23,20 @@ export interface UploadedFileLike {
   buffer: Buffer;
 }
 
+const ALLOWED_MIME = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/svg+xml',
+]);
+
 /**
- * 图床上传同源代理：浏览器只把图片发给本后台的 `/api/uploads/image`，
- * 上游地址与令牌只来自后台环境变量（UPLOAD_ENDPOINT / UPLOAD_TOKEN），
- * 前端代码和仓库里都不保存密钥。未配置 UPLOAD_ENDPOINT 时返回 503。
+ * Image-bed proxy. The upstream endpoint and token are configured only through
+ * environment variables (UPLOAD_ENDPOINT / UPLOAD_TOKEN), so the browser never
+ * receives the secret. Without configuration the endpoint reports 503 and the
+ * admin UI disables upload buttons.
  */
 @Controller('uploads')
 export class UploadsController {
@@ -44,30 +56,47 @@ export class UploadsController {
   )
   async uploadImage(
     @UploadedFile() file: UploadedFileLike | undefined,
+    @Body() body: Record<string, string>,
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
     if (!UPLOAD.ENDPOINT) {
       throw new ServiceUnavailableException(
-        '图片上传未配置：请在服务端设置 UPLOAD_ENDPOINT（以及 UPLOAD_TOKEN）',
+        '图片上传未配置：请在服务端设置 UPLOAD_ENDPOINT（以及按需设置 UPLOAD_TOKEN）',
       );
     }
     if (!file || !file.buffer || file.buffer.length === 0) {
       throw new BadRequestException('未收到图片文件（表单字段名应为 image）');
     }
+    if (!ALLOWED_MIME.has(file.mimetype)) {
+      throw new BadRequestException(`不支持的图片类型：${file.mimetype}`);
+    }
+    if (file.size > UPLOAD.MAX_BYTES) {
+      throw new BadRequestException(
+        `图片超过上限 ${(UPLOAD.MAX_BYTES / (1024 * 1024)).toFixed(1)} MB`,
+      );
+    }
 
-    // 上游只认 magic bytes，这里不依赖浏览器声明的 mimetype；
-    // 文件名仅作展示，落盘名由 img-bed-service 自行生成。
     const form = new FormData();
-    const fileName = sanitizeFileName(file.originalname) || 'pasted-image.png';
+    const fileName =
+      sanitizeFileName(file.originalname) || `upload-${randomUUID()}.png`;
+    const bytes = new Uint8Array(file.buffer);
     form.append(
       UPLOAD.FILE_FIELD,
-      new Blob([new Uint8Array(file.buffer)], {
-        type: file.mimetype || 'application/octet-stream',
-      }),
+      new Blob([bytes], { type: file.mimetype }),
       fileName,
     );
-    if (UPLOAD.TOKEN) form.append(UPLOAD.TOKEN_FIELD, UPLOAD.TOKEN);
+    if (UPLOAD.TOKEN) {
+      form.append(UPLOAD.TOKEN_FIELD, UPLOAD.TOKEN);
+    }
+    // Forward any extra fields the admin sent (e.g. album / format hints),
+    // except ones that could collide with the file or token.
+    for (const [key, value] of Object.entries(body ?? {})) {
+      if (key === UPLOAD.FILE_FIELD || key === UPLOAD.TOKEN_FIELD) continue;
+      if (typeof value === 'string' && value.length < 500) {
+        form.append(key, value);
+      }
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), UPLOAD.TIMEOUT_MS);
@@ -77,17 +106,20 @@ export class UploadsController {
         body: form,
         signal: controller.signal,
       });
+      // Image beds often answer HTTP 200 with `{ url }` or `{ code, message }`.
       const payload = (await upstream.json().catch(() => null)) as Record<
         string,
         unknown
       > | null;
-      const url = typeof payload?.url === 'string' ? payload.url : '';
+      const url = extractUrl(payload);
       if (!url) {
-        const rawMessage = payload?.message ?? payload?.msg ?? payload?.error;
+        const rawMessage = payload
+          ? (payload.message ?? payload.msg ?? payload.error)
+          : undefined;
         const message =
           typeof rawMessage === 'string' && rawMessage
             ? rawMessage
-            : `图床返回异常（HTTP ${upstream.status}）`;
+            : `上游返回异常（HTTP ${upstream.status}）`;
         res.status(502).json({
           code: 'UPSTREAM_ERROR',
           message,
@@ -99,15 +131,12 @@ export class UploadsController {
       }
       res.status(200).json({
         url,
-        srcName:
-          typeof payload?.srcName === 'string' ? payload.srcName : fileName,
-        thumbnail:
-          typeof payload?.thumbnail === 'string' ? payload.thumbnail : '',
-        commit: typeof payload?.commit === 'string' ? payload.commit : null,
-        pushed: Boolean(payload?.pushed),
+        name: fileName,
+        size: file.size,
       });
     } catch (error) {
-      if ((error as Error).name === 'AbortError') {
+      const aborted = (error as Error).name === 'AbortError';
+      if (aborted) {
         res.status(504).json({
           code: 'UPSTREAM_TIMEOUT',
           message: '图片上传超时，请稍后重试',
@@ -135,4 +164,38 @@ function sanitizeFileName(name: string): string {
     })
     .join('');
   return cleaned.replace(/\s+/g, '-').slice(0, 120);
+}
+
+function pickPath(payload: unknown, path: string): unknown {
+  let cursor: unknown = payload;
+  for (const segment of path.split('.')) {
+    if (!cursor || typeof cursor !== 'object') return undefined;
+    cursor = (cursor as Record<string, unknown>)[segment];
+  }
+  return cursor;
+}
+
+function extractUrl(
+  payload: Record<string, unknown> | null,
+): string | undefined {
+  if (!payload) return undefined;
+  if (UPLOAD.URL_FIELD) {
+    const custom = pickPath(payload, UPLOAD.URL_FIELD);
+    if (typeof custom === 'string' && custom) return custom;
+  }
+  for (const key of ['url', 'src', 'image', 'link']) {
+    const value = payload[key];
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  for (const nested of ['data', 'result', 'image']) {
+    const inner = payload[nested];
+    if (inner && typeof inner === 'object') {
+      const candidate = inner as Record<string, unknown>;
+      for (const key of ['url', 'src', 'link']) {
+        const value = candidate[key];
+        if (typeof value === 'string' && value.length > 0) return value;
+      }
+    }
+  }
+  return undefined;
 }
