@@ -1,0 +1,56 @@
+# img-bed-service systemd 单元模板
+# 用法：复制到 /etc/systemd/system/img-bed.service，把 <...> 占位符换成实际路径，
+#       然后 `sudo systemctl daemon-reload && sudo systemctl enable --now img-bed`
+#
+# 关于 git 认证（systemd 下 PATH 很短，默认只有 /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin）：
+#   方式 A（推荐，服务器部署）：在 .env 里设置 IMG_GIT_TOKEN（CNB 访问令牌，勾 repo-code 读写），
+#          不依赖 PATH 里有没有 cnb，也不需要登录态。
+#   方式 B：若想复用本机 `cnb login`，用 IMG_CNB_BIN=/绝对路径/cnb 指定 cnb 可执行文件，
+#          或用 Environment=PATH=<NODE_BIN目录>:<cnb所在目录>:/usr/local/bin:/usr/bin:/bin 补全 PATH；
+#          IMG_CNB_BIN 优先级高于 PATH 查找到的 cnb。
+#   两者都没有时服务仍可启动，但启动日志会明确提示"当前无 git 认证来源，仅适合 file:// 远端"，
+#   向 CNB 推送会得到可操作的认证失败提示。
+#
+# 注意：EnvironmentFile 含上传令牌与 git 令牌，权限建议 chmod 600 且属主为服务用户。
+
+[Unit]
+Description=img-bed upload service (EasyImage compatible -> CNB img-bed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<RUN_USER>
+Group=<RUN_GROUP>
+WorkingDirectory=<SERVICE_DIR>
+# .env 里写 IMG_UPLOAD_TOKEN 等配置，参见 .env.example
+EnvironmentFile=<SERVICE_DIR>/.env
+# systemd 默认 PATH 不含 nvm / 用户级 npm 目录：显式补上 node 与 cnb 所在目录（按实际路径替换）；
+# 如使用 IMG_CNB_BIN 或在 .env 中设置了 IMG_GIT_TOKEN，可不需要把 cnb 目录放进 PATH。
+Environment=PATH=<NODE_BIN_DIR>:<CNB_BIN_DIR>:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# 使用绝对路径的 node（用 `which node` 查）
+ExecStart=<NODE_BIN> <SERVICE_DIR>/src/server.js
+Restart=on-failure
+RestartSec=5
+# 服务需要常驻并持有本地 git 仓库，给它一个独立的 HOME 以便找到 cnb/git 配置；
+# 若使用 IMG_GIT_TOKEN 则无需登录态。修改 IMG_REPO_PATH 时同步修改下面只读/可写路径。
+Environment=HOME=<RUN_USER_HOME>
+Environment=IMG_REPO_PATH=<IMG_BED_REPO_DIR>
+
+# ---- 沙箱加固（与本服务实际读写范围一致）----
+# 整个文件系统只读，只放开：图床仓库目录（落盘原图/缩略图/索引 + git 操作）与 /tmp（askpass 脚本等临时文件）
+ProtectSystem=strict
+ReadWritePaths=<IMG_BED_REPO_DIR>
+PrivateTmp=true
+NoNewPrivileges=true
+# 其它常见加固：禁止提权、限制可写内核接口
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+# 说明：这里不开启 ProtectHome=true，因为图床仓库与 HOME(<RUN_USER_HOME>) 可能都在 /home 下；
+# 若你的仓库与 cnb 配置都不在 /home，可按需追加 ProtectHome=read-only 或 ProtectHome=true。
+# 只读路径补充：若 cnb 可执行文件/模块位于仓库目录之外，它们只需读取，strict 模式下默认允许读。
+
+[Install]
+WantedBy=multi-user.target

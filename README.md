@@ -356,6 +356,13 @@ API_TOKEN=your-token
 
 > `API_TOKEN` 会保护 `/api` 路由，但内置管理后台目前不会自动发送 Bearer Token。启用该变量后，后台页面将无法直接调用 API，适合只开放 API 的场景或由反向代理统一鉴权。
 
+管理后台的图片上传走同源代理 `POST /api/uploads/image`：浏览器只把图片发给后台，上游图床地址与令牌只放在后台环境变量里（写在 `backend/.env`，已被 git 忽略，仓库中不保存密钥）：
+
+```bash
+UPLOAD_ENDPOINT=https://domitory.acc.meowrain.cn/
+UPLOAD_TOKEN=<与图床服务的 IMG_UPLOAD_TOKEN 相同>
+```
+
 更多接口、DTO、备份和配置说明见 [backend/README.md](backend/README.md)。
 
 ## 项目结构

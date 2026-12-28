@@ -1,0 +1,15 @@
+{
+  "name": "img-bed-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "EasyImage 兼容的图床上传服务：POST 图片 → 落进本地 img-bed 仓库 → 生成缩略图与画廊索引 → commit + push 到 CNB → 返回外链",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js"
+  }
+}

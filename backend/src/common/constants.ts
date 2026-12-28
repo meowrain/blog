@@ -77,6 +77,19 @@ export const HTTP = {
 };
 
 /**
+ * 图床代理（/api/uploads/image）：上游地址与令牌只放在后台环境变量里，
+ * 前端只提交图片到同源接口，仓库与浏览器里都不出现密钥。
+ */
+export const UPLOAD = {
+  ENDPOINT: process.env.UPLOAD_ENDPOINT?.trim() ?? '',
+  TOKEN: process.env.UPLOAD_TOKEN?.trim() ?? '',
+  TOKEN_FIELD: process.env.UPLOAD_TOKEN_FIELD?.trim() || 'token',
+  FILE_FIELD: process.env.UPLOAD_FILE_FIELD?.trim() || 'image',
+  MAX_BYTES: readPositiveNumber(process.env.UPLOAD_MAX_BYTES, 10 * 1024 * 1024),
+  TIMEOUT_MS: readPositiveNumber(process.env.UPLOAD_TIMEOUT_MS, 60_000),
+};
+
+/**
  * Frontmatter field names
  */
 export const FRONTMATTER_FIELDS = {

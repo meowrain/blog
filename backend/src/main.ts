@@ -1,3 +1,4 @@
+import './env';
 import { NestFactory } from '@nestjs/core';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
@@ -59,5 +60,6 @@ async function bootstrap() {
   logger.log(`listening on http://localhost:${HTTP.PORT}`);
   logger.log(`postsDir=${process.env.POSTS_DIR ?? 'default'}`);
   logger.log(`backupsDir=${process.env.BACKUPS_DIR ?? 'default'}`);
+  logger.log(`uploadEndpoint=${process.env.UPLOAD_ENDPOINT ? 'configured' : 'not configured'}`);
 }
 bootstrap();

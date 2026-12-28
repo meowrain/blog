@@ -12,6 +12,7 @@ import { AppService } from './app.service';
 import { ArticlesModule } from './articles/articles.module';
 import { CategoriesModule } from './categories/categories.module';
 import { TagsModule } from './tags/tags.module';
+import { UploadsModule } from './uploads/uploads.module';
 import { CommonModule } from './common/common.module';
 import { FileService } from './common/file.service';
 import { LoggingInterceptor } from './common/logging.interceptor';
@@ -23,6 +24,7 @@ import { LIMITS, PATHS } from './common/constants';
     ArticlesModule,
     CategoriesModule,
     TagsModule,
+    UploadsModule,
     ServeStaticModule.forRoot({
       rootPath: join(process.cwd(), 'src', 'admin', 'public'),
       serveRoot: '/admin',

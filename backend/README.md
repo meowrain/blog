@@ -321,6 +321,21 @@ backend/
 | `BACKUP_RETENTION_DAYS` | `30` | Age after which backups are pruned |
 | `BACKUP_PRUNE_INTERVAL_MS` | `86400000` | Interval between retention sweeps (also runs at startup) |
 | `BACKUP_PRUNE_ENABLED` | `true` | Set to `false` to disable the sweep entirely |
+| `UPLOAD_ENDPOINT` | unset | Image-bed upload URL used by the same-origin proxy `POST /api/uploads/image`; unset means 503 |
+| `UPLOAD_TOKEN` | unset | Upload token for the image bed, sent server-side only (never shipped to the browser) |
+| `UPLOAD_TOKEN_FIELD` / `UPLOAD_FILE_FIELD` | `token` / `image` | Multipart field names sent to the image bed |
+| `UPLOAD_MAX_BYTES` / `UPLOAD_TIMEOUT_MS` | `10485760` / `60000` | Client upload size cap and upstream timeout |
+
+Image upload: the admin panel posts pasted / dropped / selected images to
+`POST /api/uploads/image` (multipart field `image`), the backend forwards them to
+`UPLOAD_ENDPOINT` with `UPLOAD_TOKEN` and returns `{ url, srcName, thumbnail, commit, pushed }`.
+`GET /api/uploads/config` reports `{ enabled, maxBytes, field }`. Put `UPLOAD_ENDPOINT` and
+`UPLOAD_TOKEN` in `backend/.env` (git-ignored; loaded at startup, real environment variables win):
+
+```bash
+UPLOAD_ENDPOINT=https://domitory.acc.meowrain.cn/
+UPLOAD_TOKEN=<same value as IMG_UPLOAD_TOKEN>
+```
 
 `API_TOKEN` protects the API, but the bundled admin panel has no way to send a bearer
 token, so enabling it takes `/admin` out of action. Either leave it unset on a trusted

@@ -7,14 +7,14 @@ const PAGE_SIZE = 20;
 const BACKUP_PAGE_SIZE = 25;
 
 /**
- * 图床：编辑器里粘贴 / 拖拽 / 选取的图片由浏览器直接上传（图床允许跨域），
+ * 图床：编辑器里粘贴 / 拖拽 / 选取的图片交给后台同源代理 `/api/uploads/image` 上传，
+ * 上游地址与令牌只放在后台环境变量（UPLOAD_ENDPOINT / UPLOAD_TOKEN）里，前端不保存任何密钥。
  * 响应里的 url 再插入 Markdown 正文或封面图字段。
  */
 const IMAGE_UPLOAD = {
-    endpoint: 'https://img-edgeone.acetaffy.mom/api/index.php',
-    token: '4ab8829b49738fc562b40e66991b4504',
+    endpoint: `${API_BASE}/uploads/image`,
     field: 'image',
-    maxBytes: 10 * 1024 * 1024,
+    maxBytes: 5 * 1024 * 1024,
 };
 
 const state = {
@@ -1229,21 +1229,20 @@ async function uploadImageFile(file) {
 
     const form = new FormData();
     form.append(IMAGE_UPLOAD.field, file, file.name || 'pasted-image.png');
-    form.append('token', IMAGE_UPLOAD.token);
 
     let response;
     try {
         response = await fetch(IMAGE_UPLOAD.endpoint, { method: 'POST', body: form });
     } catch {
-        throw new Error('无法连接图床，请检查网络');
+        throw new Error('无法连接后台服务，请确认管理后台已启动');
     }
 
-    // 图床失败时同样返回 HTTP 200，只能看响应体里有没有 url
     const data = await response.json().catch(() => null);
-    if (!data || typeof data.url !== 'string' || data.url.length === 0) {
-        throw new Error(data?.message || `图床返回异常（HTTP ${response.status}）`);
+    if (!response.ok || !data || typeof data.url !== 'string' || data.url.length === 0) {
+        throw new Error(data?.message || `图片上传失败（HTTP ${response.status}）`);
     }
-    return { url: data.url, name: typeof data.srcName === 'string' ? data.srcName : '' };
+    const srcName = typeof data.srcName === 'string' ? data.srcName : typeof data.name === 'string' ? data.name : '';
+    return { url: data.url, name: srcName };
 }
 
 function imageAltFromName(name = '') {
