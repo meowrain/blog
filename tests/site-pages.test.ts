@@ -200,6 +200,7 @@ describe("SITE_PAGES 目录覆盖", () => {
 			"/chat/",
 			"/monitor/",
 			"/stats/",
+			"/wallpaper/",
 			"/about/",
 			"/projects/",
 			"/friends/",
@@ -239,6 +240,10 @@ describe("SITE_PAGES 目录覆盖", () => {
 			["监控", "/monitor/"],
 			["访问统计", "/stats/"],
 			["统计", "/stats/"],
+			["封面生成器", "/wallpaper/"],
+			["封面", "/wallpaper/"],
+			["壁纸", "/wallpaper/"],
+			["wallpaper", "/wallpaper/"],
 			["首页", "/"],
 		];
 		for (const [query, url] of cases) {

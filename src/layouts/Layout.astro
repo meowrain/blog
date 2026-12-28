@@ -1681,6 +1681,14 @@ function disableAnimation() {
           module.mountDataShareCard()
         ),
     },
+    {
+      // 封面 / 壁纸生成器：Canvas 交互页，在 swup 容器里，换页后要重新挂载
+      marker: "wallpaper-page",
+      load: () =>
+        import("../scripts/wallpaper").then((module) =>
+          module.initWallpaperPage()
+        ),
+    },
   ];
 
   const mountPages = () => {
