@@ -100,8 +100,8 @@ export function loadConfig(env = process.env) {
     // 注意：8787 等端口用 str 会丢成 0，这里单独处理字符串端口
     host: str(env.IMG_HOST, "127.0.0.1"),
     port,
-    // 单文件上限：默认 20MB，放得下实况照片的 JPEG/HEIC 静帧与 3 秒左右 MOV 伴生视频
-    maxBytes: int(env.IMG_MAX_BYTES, 20 * MB),
+    // 单文件上限：默认 30MB，放得下实况照片的 JPEG/HEIC 静帧与 3 秒左右 MOV 伴生视频
+    maxBytes: int(env.IMG_MAX_BYTES, 30 * MB),
     maxFiles: int(env.IMG_MAX_FILES, DEFAULT_MAX_FILES),
     // 默认与 EasyImage / PicList 插件一致：用 <6位随机>-1.<ext>，避免原名泄露信息或撞名
     keepName: bool(env.IMG_KEEP_NAME, false),

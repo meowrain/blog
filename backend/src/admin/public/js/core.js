@@ -640,7 +640,7 @@ export function bindImgBedControls(root = document) {
 
 export const uploadState = {
   enabled: false,
-  maxBytes: 10 * 1024 * 1024,
+  maxBytes: 30 * 1024 * 1024,
   checked: false,
 };
 

@@ -143,6 +143,17 @@ export const HTTP = {
  * Without UPLOAD_ENDPOINT the upload endpoint answers 503 and the admin UI
  * disables upload controls with an explanation.
  */
+/**
+ * Public blog origin, used by the admin UI to resolve root-relative asset
+ * paths stored in content (e.g. cover thumb `thumb: /covers/xxx.webp`).
+ */
+export const SITE = {
+  URL: (process.env.SITE_URL?.trim() || 'https://blog.meowrain.cn').replace(
+    /\/+$/,
+    '',
+  ),
+};
+
 export const UPLOAD = {
   ENDPOINT: process.env.UPLOAD_ENDPOINT?.trim() ?? '',
   TOKEN: process.env.UPLOAD_TOKEN?.trim() ?? '',
@@ -150,7 +161,7 @@ export const UPLOAD = {
   FILE_FIELD: process.env.UPLOAD_FILE_FIELD?.trim() || 'image',
   /** Optional dotted path in the upstream JSON at which the URL lives (e.g. `data.url`). */
   URL_FIELD: process.env.UPLOAD_URL_FIELD?.trim() ?? '',
-  MAX_BYTES: readPositiveNumber(process.env.UPLOAD_MAX_BYTES, 10 * 1024 * 1024),
+  MAX_BYTES: readPositiveNumber(process.env.UPLOAD_MAX_BYTES, 30 * 1024 * 1024),
   TIMEOUT_MS: readPositiveNumber(process.env.UPLOAD_TIMEOUT_MS, 60_000),
 };
 

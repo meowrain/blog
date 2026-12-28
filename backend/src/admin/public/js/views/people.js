@@ -3,10 +3,11 @@
 import {
   api, icon, escapeHtml, toast, openModal, confirmDialog, formatDate,
 } from '../core.js';
+import { resolveAssetUrl } from '../assets.js';
 
 function avatarHtml(src, name) {
   if (src) {
-    return `<span class="person-avatar"><img src="${escapeHtml(src)}" alt="" loading="lazy" data-fallback-initial="${escapeHtml((name || '?').slice(0, 1))}"></span>`;
+    return `<span class="person-avatar"><img src="${escapeHtml(resolveAssetUrl(src))}" alt="" loading="lazy" data-fallback-initial="${escapeHtml((name || '?').slice(0, 1))}"></span>`;
   }
   return `<span class="person-avatar">${escapeHtml((name || '?').slice(0, 1))}</span>`;
 }

@@ -5,6 +5,7 @@ import {
   formatDate, formatDateTime, relativeTime, debounce, categoryList,
 } from '../core.js';
 import { metaDatalists } from '../fields.js';
+import { resolveAssetUrl } from '../assets.js';
 
 const PAGE_SIZE = 20;
 const ICON_IMAGE = icon('image', 20).replace(/'/g, '&#39;');
@@ -230,7 +231,7 @@ export async function mount(root, ctx, params) {
     }
 
     dom.list.innerHTML = state.items.map((item) => {
-      const cover = item.thumb || item.image || '';
+      const cover = resolveAssetUrl(item.thumb || item.image || '');
       const tags = (item.tags || []).slice(0, 5).map((tag) => `<span class="chip">${escapeHtml(tag)}</span>`).join('');
       const selected = state.selected.has(item.path);
       const published = item.published ? formatDate(item.published) : '未定日期';

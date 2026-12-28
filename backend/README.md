@@ -389,7 +389,7 @@ backend/
 | `UPLOAD_ENDPOINT` | unset | Image-bed upload URL used by the same-origin proxy `POST /api/uploads/image`; unset means 503 and the UI disables upload. Put it in `backend/.env` (git-ignored, loaded at startup) |
 | `UPLOAD_TOKEN` | unset | Token sent to the image bed server-side only (never shipped to the browser) |
 | `UPLOAD_FILE_FIELD` / `UPLOAD_URL_FIELD` | `image` / auto | Multipart field name and optional dotted path to the URL in the upstream JSON |
-| `UPLOAD_MAX_BYTES` / `UPLOAD_TIMEOUT_MS` | `10485760` / `60000` | Upload size cap and upstream timeout |
+| `UPLOAD_MAX_BYTES` / `UPLOAD_TIMEOUT_MS` | `31457280` / `60000` | Upload size cap and upstream timeout |
 | `IMGBED_DIR` | `<blog>/../img-bed-service` | Locate the bundled img-bed-service (its `start.sh` is called) |
 | `IMGBED_AUTOSTART` | `true` (off in tests) | On backend startup, probe the img-bed-service `/healthz` and run `start.sh start` if it is not running |
 | `IMGBED_AUTOSTOP` | `true` | On backend shutdown, stop the img-bed-service instance only if this backend started it |

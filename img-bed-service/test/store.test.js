@@ -253,7 +253,7 @@ test("配置加载：必填校验与默认值", () => {
   assert.equal(cfg.imageDir, "public/api/i");
   assert.equal(cfg.host, "127.0.0.1");
   assert.equal(cfg.port, 8787);
-  assert.equal(cfg.maxBytes, 20 * 1024 * 1024);
+  assert.equal(cfg.maxBytes, 30 * 1024 * 1024);
   // 默认与 EasyImage 一致：随机名（IMG_KEEP_NAME=0）
   assert.equal(cfg.keepName, false);
   assert.equal(cfg.thumb, true);

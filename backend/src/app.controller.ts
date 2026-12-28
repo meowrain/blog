@@ -11,7 +11,7 @@ import {
 import type { Response } from 'express';
 import { FileService } from './common/file.service';
 import { AppService } from './app.service';
-import { HTTP, LIMITS, PATHS, UPLOAD } from './common/constants';
+import { HTTP, LIMITS, PATHS, SITE, UPLOAD } from './common/constants';
 import { CATEGORY_DISPLAY_SEPARATOR } from './common/path.util';
 import { resolvePage } from './common/pagination.util';
 import { ListBackupsDto, PruneBackupsDto, RestoreBackupDto } from './app.dto';
@@ -72,6 +72,7 @@ export class AppController {
       categoryPathSeparator: '/',
       backupRetentionDays: LIMITS.BACKUP_RETENTION_DAYS,
       authRequired: Boolean(HTTP.API_TOKEN),
+      siteUrl: SITE.URL,
       upload: {
         enabled: Boolean(UPLOAD.ENDPOINT),
         maxBytes: UPLOAD.MAX_BYTES,

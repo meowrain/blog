@@ -6,6 +6,7 @@ import {
 } from '../core.js';
 import { renderMarkdown } from '../markdown.js';
 import { createTagInput, createImageField, ensureDatalist } from '../fields.js';
+import { resolveAssetUrl } from '../assets.js';
 
 const STATUS_LABELS = { active: '活跃', wip: '开发中', archived: '已归档' };
 const STATUS_BADGE = { active: 'badge-success', wip: 'badge-warning', archived: '' };
@@ -65,7 +66,7 @@ export async function mount(root, ctx, params) {
       return `<article class="card project-card" data-slug="${escapeHtml(item.slug)}">
         <div class="project-cover">
           ${fm.image
-            ? `<img src="${escapeHtml(fm.image)}" alt="" loading="lazy" onerror="this.remove()">`
+            ? `<img src="${escapeHtml(resolveAssetUrl(fm.image))}" alt="" loading="lazy" onerror="this.remove()">`
             : `<div class="project-cover-empty">${icon('image', 26)}</div>`}
           <div style="position:absolute;top:10px;left:10px;display:flex;gap:6px;flex-wrap:wrap;">
             ${fm.featured ? `<span class="badge badge-primary">${icon('star', 11)}精选</span>` : ''}
@@ -74,7 +75,7 @@ export async function mount(root, ctx, params) {
         </div>
         <div class="project-body">
           <div class="project-head">
-            ${fm.logo ? `<img class="project-logo" src="${escapeHtml(fm.logo)}" alt="" loading="lazy" data-fallback-icon="project">` : `<span class="project-logo" style="display:grid;place-items:center;color:var(--text-3)">${icon('project', 18)}</span>`}
+            ${fm.logo ? `<img class="project-logo" src="${escapeHtml(resolveAssetUrl(fm.logo))}" alt="" loading="lazy" data-fallback-icon="project">` : `<span class="project-logo" style="display:grid;place-items:center;color:var(--text-3)">${icon('project', 18)}</span>`}
             <div style="min-width:0;flex:1;">
               <div class="project-title">${escapeHtml(fm.title || item.slug)}</div>
               <div style="font-size:12px;color:var(--text-3);display:flex;gap:6px;align-items:center;flex-wrap:wrap;">

@@ -5,6 +5,7 @@ import {
   updateUploadStatusUi, confirmDialog, refreshImgBedStatus, imgBedState, bindImgBedControls,
 } from './core.js';
 import { renderMarkdown } from './markdown.js';
+import { setSiteOrigin } from './assets.js';
 import * as dashboard from './views/dashboard.js';
 import * as articles from './views/articles.js';
 import * as editor from './views/editor.js';
@@ -328,8 +329,13 @@ function routerRefresh() {
 
 async function refreshMetaData() {
   try {
-    const [categories, tags] = await Promise.all([api.get('/categories'), api.get('/tags')]);
+    const [categories, tags, meta] = await Promise.all([
+      api.get('/categories'),
+      api.get('/tags'),
+      api.get('/meta').catch(() => null),
+    ]);
     app.meta = { categories: categories || [], tags: tags || [] };
+    if (meta?.siteUrl) setSiteOrigin(meta.siteUrl);
   } catch {
     /* best effort */
   }

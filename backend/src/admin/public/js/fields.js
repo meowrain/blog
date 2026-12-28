@@ -1,6 +1,7 @@
 // Reusable form helpers: tag input, cover image preview + upload, select lists.
 
 import { icon, escapeHtml, uploadImageFile, imageAlt, toast, uploadState } from './core.js';
+import { resolveAssetUrl } from './assets.js';
 
 let datalistSeq = 0;
 
@@ -141,7 +142,7 @@ export function createImageField({ value = '', placeholder = 'https://… 或 /p
   let current = value || '';
 
   const renderPreview = () => {
-    const url = srcPrefix && current && !/^(https?:|data:|\/)/.test(current) ? `${srcPrefix}${current}` : current;
+    const url = resolveAssetUrl(srcPrefix && current && !/^(https?:|data:|\/)/.test(current) ? `${srcPrefix}${current}` : current);
     if (!current) {
       preview.innerHTML = '<span class="field-hint">暂无封面预览</span>';
       return;

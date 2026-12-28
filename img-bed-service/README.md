@@ -162,7 +162,7 @@ curl http://127.0.0.1:8787/healthz
 | `IMG_IMAGE_DIR` | `public/api/i` | 仓库内图片目录（相对仓库、不可含 `..`） |
 | `IMG_HOST` | `127.0.0.1` | 监听地址 |
 | `IMG_PORT` | `8787` | 监听端口 |
-| `IMG_MAX_BYTES` | `20971520` | 单文件大小上限（字节，20MB；实况照片的 JPEG/HEIC 与 MOV 各按此上限） |
+| `IMG_MAX_BYTES` | `31457280` | 单文件大小上限（字节，30MB；实况照片的 JPEG/HEIC 与 MOV 各按此上限） |
 | `IMG_MAX_FILES` | `20` | 单次请求最多文件数，超出返回 400 |
 | `IMG_KEEP_NAME` | `0` | 0 用 `<6位随机>-1.<ext>`（与 EasyImage 默认一致），1 保留清洗后的原文件名 |
 | `IMG_THUMB` | `1` | 1 生成 `_t/` 缩略图 |

@@ -4,6 +4,8 @@
 // blockquotes, admonitions, wikilinks, images, links, math kept verbatim).
 // Output is sanitized before being inserted into the DOM.
 
+import { resolveAssetUrl } from './assets.js';
+
 function escapeHtml(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -52,7 +54,7 @@ function renderInline(text) {
   out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (match, alt, src) => {
     const safe = safeUrl(src);
     if (!safe) return stash(`<span class="md-image-missing">[图片: ${escapeHtml(alt || src)}]</span>`);
-    return stash(`<img src="${escapeAttr(safe)}" alt="${escapeAttr(alt)}" loading="lazy">`);
+    return stash(`<img src="${escapeAttr(resolveAssetUrl(safe))}" alt="${escapeAttr(alt)}" loading="lazy">`);
   });
 
   out = out.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (match, label, href) => {
