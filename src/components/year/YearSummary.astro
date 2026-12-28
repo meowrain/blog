@@ -14,6 +14,10 @@ const {
 	words,
 	minutes,
 	averageWords,
+	noteCount,
+	noteWords,
+	noteDays,
+	sealedNoteCount,
 	activeDays,
 	longestStreak,
 	comparison,
@@ -42,6 +46,24 @@ const cards = [
 	},
 ];
 
+const noteCards = [
+	{
+		icon: "material-symbols:edit-note-rounded",
+		label: "碎碎念条数",
+		value: `${formatNumber(noteCount)} 条`,
+	},
+	{
+		icon: "material-symbols:straighten-rounded",
+		label: "碎碎念总字数",
+		value: formatWords(noteWords),
+	},
+	{
+		icon: "material-symbols:calendar-month-outline-rounded",
+		label: "记录天数",
+		value: `${noteDays} 天`,
+	},
+];
+
 const postDeltaAbs = comparison ? Math.abs(comparison.postDelta) : 0;
 const wordDeltaAbs = comparison ? Math.abs(comparison.wordDelta) : 0;
 const grew = (comparison?.postDelta ?? 0) >= 0;
@@ -63,8 +85,17 @@ const grew = (comparison?.postDelta ?? 0) >= 0;
 			<span class="font-bold text-[var(--primary)]">{formatWords(words)}</span>，够读 {formatDuration(minutes)}。
 		</p>
 		<p class="mt-2 text-sm text-50">
-			平均每篇 {formatWords(averageWords)}，最长连续 {longestStreak} 天没断更。
+			平均每篇 {formatWords(averageWords)}，最长连续 {longestStreak} 天没断更{noteCount > 0 && "（活跃天数与连续天数含碎碎念）"}。
 		</p>
+		{
+			noteCount > 0 && (
+				<p class="mt-2 text-sm text-50">
+					另外记下 <span class="font-bold text-90">{formatNumber(noteCount)}</span> 条碎碎念，共
+					<span class="font-bold text-90">{formatWords(noteWords)}</span>，分布在 {noteDays} 天里
+					{sealedNoteCount > 0 && `（含 ${sealedNoteCount} 条封存中的时间胶囊）`}。
+				</p>
+			)
+		}
 
 		{
 			comparison && (
@@ -99,4 +130,33 @@ const grew = (comparison?.postDelta ?? 0) >= 0;
 			))
 		}
 	</div>
+
+	{
+		noteCount > 0 && (
+			<div class="card-base px-8 py-6">
+				<div class="mb-4 flex items-center gap-2">
+					<Icon name="material-symbols:edit-note-rounded" class="text-[var(--primary)]" />
+					<h2 class="text-lg font-bold text-90">碎碎念</h2>
+					<span class="text-xs text-30">短笔记单独成组，不计入上面的文章口径</span>
+				</div>
+				<div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+					{noteCards.map((card) => (
+						<div class="rounded-[var(--radius-large)] bg-[var(--btn-regular-bg)] px-5 py-4">
+							<Icon name={card.icon} class="text-lg text-[var(--primary)]" />
+							<div class="mt-2 text-2xl font-bold text-90">{card.value}</div>
+							<div class="mt-0.5 text-sm text-50">{card.label}</div>
+						</div>
+					))}
+				</div>
+				{
+					sealedNoteCount > 0 && (
+						<p class="mt-4 flex items-center gap-1.5 text-xs text-50">
+							<Icon name="material-symbols:lock-outline" class="text-[0.875rem] text-[var(--primary)]" />
+							含 {sealedNoteCount} 条封存中的时间胶囊：只计入条数与字数，不展示标题和正文。
+						</p>
+					)
+				}
+			</div>
+		)
+	}
 </div>

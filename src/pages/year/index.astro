@@ -7,11 +7,12 @@ import { Icon } from "astro-icon/components";
 const reports = await getYearReports();
 const latest = reports[0];
 const totalPosts = reports.reduce((sum, report) => sum + report.postCount, 0);
+const totalNotes = reports.reduce((sum, report) => sum + report.noteCount, 0);
 ---
 
 <MainGridLayout
 	title="年度报告"
-	description="把每一年写下的东西收成一份小结：写了多少、什么时候写、写在哪。"
+	description="把每一年写下的文章和碎碎念收成一份小结：写了多少、什么时候写、写在哪。"
 >
 	<div class="flex flex-col gap-4">
 		<div class="card-base px-8 py-7">
@@ -20,8 +21,8 @@ const totalPosts = reports.reduce((sum, report) => sum + report.postCount, 0);
 				<h1 class="text-2xl font-bold text-90">年度报告</h1>
 			</div>
 			<p class="mt-3 leading-relaxed text-75">
-				这里把每一年写下的东西收成一份小结：写了多少、什么时候写、写在哪，以及那一年最特别的文章。
-				目前一共 {reports.length} 个年份、{totalPosts} 篇。
+				这里把每一年写下的文章和碎碎念收成一份小结：写了多少、什么时候写、写在哪，以及那一年最特别的文章。
+				目前一共 {reports.length} 个年份、{totalPosts} 篇文章{totalNotes > 0 && `、${totalNotes} 条碎碎念`}。
 			</p>
 			{
 				latest && (
@@ -50,6 +51,7 @@ const totalPosts = reports.reduce((sum, report) => sum + report.postCount, 0);
 							<span>{report.postCount} 篇</span>
 							<span>{formatWords(report.words)}</span>
 							<span>{formatDuration(report.minutes)}</span>
+							{report.noteCount > 0 && <span>{report.noteCount} 条碎碎念</span>}
 						</div>
 						<div class="mt-3 flex flex-wrap gap-1.5">
 							{report.topTags.slice(0, 4).map((tag) => (

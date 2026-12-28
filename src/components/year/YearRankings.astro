@@ -1,6 +1,7 @@
 ---
-import { getPostUrlBySlug } from "@utils/url-utils";
-import type { YearReport } from "@utils/year-stats";
+import { noteAnchor } from "@utils/personal-core";
+import { url, getPostUrlBySlug } from "@utils/url-utils";
+import type { YearNoteStat, YearReport } from "@utils/year-stats";
 import { formatWords } from "@utils/year-stats";
 import { Icon } from "astro-icon/components";
 
@@ -9,7 +10,7 @@ interface Props {
 }
 
 const { report } = Astro.props;
-const { topTags, categories, posts, highlight } = report;
+const { topTags, categories, posts, notes, highlight } = report;
 
 const tags = topTags.slice(0, 8);
 const maxTagCount = Math.max(1, ...tags.map((tag) => tag.count));
@@ -22,6 +23,32 @@ function formatDay(date: Date): string {
 	const day = date.getDate().toString().padStart(2, "0");
 	return `${month}-${day}`;
 }
+
+/** 碎碎念按 UTC 取月日，和 `/notes/` 时间线保持一致 */
+function formatNoteDay(date: Date): string {
+	const month = (date.getUTCMonth() + 1).toString().padStart(2, "0");
+	const day = date.getUTCDate().toString().padStart(2, "0");
+	return `${month}-${day}`;
+}
+
+function tagTitle(tag: {
+	name: string;
+	count: number;
+	postCount: number;
+	noteCount: number;
+}): string {
+	if (tag.postCount > 0 && tag.noteCount > 0) {
+		return `${tag.name}：文章 ${tag.postCount} 篇 · 碎碎念 ${tag.noteCount} 条`;
+	}
+	if (tag.noteCount > 0) return `${tag.name}：碎碎念 ${tag.noteCount} 条`;
+	return `${tag.name}：${tag.count} 篇`;
+}
+
+function noteHref(note: YearNoteStat): string {
+	return url(`/notes/#${noteAnchor(note.slug)}`);
+}
+
+const totalNoteTags = notes.reduce((sum, note) => sum + note.tags.length, 0);
 
 const highlightRows = [
 	{
@@ -53,28 +80,62 @@ const highlightRows = [
 const busiestDay = highlight.busiestDay;
 ---
 
-<div class="flex flex-col gap-4">
+<div class="flex flex-col gap-4" style="--year-note: oklch(0.72 0.13 calc(var(--hue) + 150));">
 	<div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
 		<div class="card-base px-8 py-6">
-			<div class="mb-4 flex items-center gap-2">
-				<Icon name="material-symbols:label-outline-rounded" class="text-[var(--primary)]" />
-				<h2 class="text-lg font-bold text-90">这一年常写的标签</h2>
+			<div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+				<div class="flex items-center gap-2">
+					<Icon name="material-symbols:label-outline-rounded" class="text-[var(--primary)]" />
+					<h2 class="text-lg font-bold text-90">这一年常写的标签</h2>
+				</div>
+				{
+					report.noteCount > 0 && (
+						<div class="flex items-center gap-3 text-xs text-50">
+							<span class="flex items-center gap-1.5">
+								<span class="inline-block h-2 w-2 rounded-sm bg-[var(--primary)]"></span>
+								文章
+							</span>
+							<span class="flex items-center gap-1.5">
+								<span class="inline-block h-2 w-2 rounded-sm bg-[var(--year-note)]"></span>
+								碎碎念
+							</span>
+						</div>
+					)
+				}
 			</div>
 			{
-				tags.length === 0 && <p class="text-sm text-50">这一年的文章还没打标签。</p>
+				tags.length === 0 && (
+					<p class="text-sm text-50">
+						{report.postCount > 0 ? "这一年的文章还没打标签。" : "这一年的碎碎念还没打标签。"}
+					</p>
+				)
 			}
 			<div class="flex flex-col gap-3">
 				{tags.map((tag) => (
-					<div class="flex items-center gap-3">
+					<div class="flex items-center gap-3" title={tagTitle(tag)}>
 						<span class="w-24 shrink-0 truncate text-sm text-75">{tag.name}</span>
-						<div class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--btn-regular-bg)]">
-							<div
-								class="h-full rounded-full bg-[var(--primary)]"
-								style={`width: ${Math.round((tag.count / maxTagCount) * 100)}%`}
-							>
-							</div>
+						<div class="flex h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--btn-regular-bg)]">
+							{tag.postCount > 0 && (
+								<div
+									class="h-full bg-[var(--primary)]"
+									style={`width: ${Math.round((tag.postCount / maxTagCount) * 100)}%`}
+								>
+								</div>
+							)}
+							{tag.noteCount > 0 && (
+								<div
+									class="h-full bg-[var(--year-note)]"
+									style={`width: ${Math.round((tag.noteCount / maxTagCount) * 100)}%`}
+								>
+								</div>
+							)}
 						</div>
-						<span class="w-8 shrink-0 text-right text-sm text-50">{tag.count}</span>
+						<span class="w-16 shrink-0 text-right text-xs text-50">
+							{tag.count}
+							{tag.postCount > 0 && tag.noteCount > 0 && (
+								<span class="text-30"> ({tag.postCount}+{tag.noteCount})</span>
+							)}
+						</span>
 					</div>
 				))}
 			</div>
@@ -103,6 +164,11 @@ const busiestDay = highlight.busiestDay;
 					</div>
 				))}
 			</div>
+			{
+				report.noteCount > 0 && (
+					<p class="mt-4 text-xs text-30">分类是文章专属，碎碎念没有分类。</p>
+				)
+			}
 		</div>
 	</div>
 
@@ -135,7 +201,10 @@ const busiestDay = highlight.busiestDay;
 						<Icon name="material-symbols:local-fire-department-rounded" class="shrink-0 text-lg text-[var(--primary)]" />
 						<span class="w-32 shrink-0 text-sm text-50">最猛的一天</span>
 						<span class="min-w-0 flex-1 truncate font-medium text-75">
-							{formatDay(busiestDay.date)} 一口气发了 {busiestDay.count} 篇
+							{formatNoteDay(busiestDay.date)} 一口气写了 {busiestDay.count} 篇
+							{busiestDay.noteCount > 0 && (
+								<span class="text-50">（文章 {busiestDay.postCount} 篇 · 碎碎念 {busiestDay.noteCount} 条）</span>
+							)}
 						</span>
 					</div>
 				)
@@ -148,6 +217,9 @@ const busiestDay = highlight.busiestDay;
 			<Icon name="material-symbols:list-alt-outline-rounded" class="text-[var(--primary)]" />
 			<h2 class="text-lg font-bold text-90">这一年写下的 {report.postCount} 篇</h2>
 		</div>
+		{
+			posts.length === 0 && <p class="text-sm text-50">这一年没有发文章。</p>
+		}
 		<div class="flex flex-col">
 			{
 				posts.map((post) => (
@@ -166,4 +238,53 @@ const busiestDay = highlight.busiestDay;
 			}
 		</div>
 	</div>
+
+	{
+		report.noteCount > 0 && (
+			<div class="card-base px-8 py-6">
+				<div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+					<div class="flex items-center gap-2">
+						<Icon name="material-symbols:edit-note-rounded" class="text-[var(--primary)]" />
+						<h2 class="text-lg font-bold text-90">这一年记下的 {report.noteCount} 条碎碎念</h2>
+					</div>
+					<a href={url("/notes/")} class="flex items-center gap-1 text-xs text-50 transition hover:text-[var(--primary)]">
+						去碎碎念时间线
+						<Icon name="material-symbols:arrow-forward-rounded" class="text-[0.875rem]" />
+					</a>
+				</div>
+				{
+					report.sealedNoteCount > 0 && (
+						<p class="mb-3 text-xs text-30">其中含 {report.sealedNoteCount} 条封存中的时间胶囊，只计入条数与字数，不展示标题和正文。</p>
+					)
+				}
+				<div class="flex flex-col">
+					{
+						notes.map((note) => (
+							<a
+								href={noteHref(note)}
+								class="group flex items-center gap-3 rounded-lg px-2 py-2 transition hover:bg-[var(--btn-plain-bg-hover)]"
+							>
+								<span class="w-12 shrink-0 text-sm text-30">{formatNoteDay(note.published)}</span>
+								<span class="min-w-0 flex-1 truncate text-sm text-75 group-hover:text-[var(--primary)]">
+									{note.title}
+								</span>
+								{note.sealed && (
+									<span class="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--btn-regular-bg)] px-2 py-0.5 text-[0.6875rem] text-50">
+										<Icon name="material-symbols:lock-outline" class="text-[0.75rem]" />
+										时间胶囊
+									</span>
+								)}
+								<span class="hidden shrink-0 text-xs text-30 md:block">{formatWords(note.words)}</span>
+							</a>
+						))
+					}
+				</div>
+				{
+					totalNoteTags === 0 && report.sealedNoteCount < report.noteCount && (
+						<p class="mt-3 text-xs text-30">碎碎念只按条数、字数和时间分布参与统计，不进入分类统计。</p>
+					)
+				}
+			</div>
+		)
+	}
 </div>
