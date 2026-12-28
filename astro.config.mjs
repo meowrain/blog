@@ -36,7 +36,7 @@ import { devStatsApi } from "./src/plugins/dev-stats-api.mjs";
 import { devTtsApi } from "./src/plugins/dev-tts-api.mjs";
 import { remarkWikiLink } from "./src/plugins/remark-wikilink.js";
 import { scanWikiTargets } from "./src/utils/wikilink-targets.ts";
-import { defineConfig, passthroughImageService } from "astro/config";
+import { passthroughImageService } from "astro/config";
 
 // https://astro.build/config
 export default defineConfig({
