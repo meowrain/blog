@@ -6,12 +6,20 @@ import {
 	type SearchDoc,
 	type SearchHit,
 	type SearchResponse,
+	type SearchResultEntry,
+	type SearchResultSummary,
+	type SitePageHit,
+	type SitePageSearchResponse,
+	buildSearchResultEntries,
 	collectFilterOptions,
+	entryTarget,
+	formatSearchStatus,
 	highlightTokens,
 	parseIndexVersion,
 	parseSearchIndex,
 	rankFullText,
 	searchDocs,
+	searchSitePages,
 	snippetFromChunks,
 	tokenize,
 } from "@utils/search-core.ts";
@@ -23,6 +31,7 @@ import {
 	collectQueryPostings,
 	shardsForTokens,
 } from "@utils/search-index.ts";
+import { SITE_PAGES } from "@utils/site-pages.ts";
 import { url } from "@utils/url-utils.ts";
 import { onMount, tick } from "svelte";
 import { registerShortcut } from "../scripts/shortcuts";
@@ -72,7 +81,29 @@ let response: SearchResponse = EMPTY_RESPONSE;
 let hits: SearchHit[] = [];
 let snippets: Record<number, HighlightPart[]> = {};
 let total = 0;
+/**
+ * 功能 / 页面直达结果。
+ * 静态目录 `SITE_PAGES` 随组件打包，不依赖任何网络请求：
+ * 即使 `/posts-index.json` 加载失败，页面依然可以搜索。
+ */
+let pageHits: SitePageHit[] = [];
+let pageTotal = 0;
+let pageResult: SitePageSearchResponse = { hits: [], total: 0 };
+/** 分类 / 标签筛选生效时隐藏页面结果：筛选语义只针对文章，避免点进页面后筛选丢失。 */
+let filterActive = false;
+let visiblePageHits: SitePageHit[] = [];
+let visiblePageTotal = 0;
+/** 页面结果在平铺列表里占前 pageOffset 项，文章结果的统一下标从它开始。 */
+let pageOffset = 0;
+/** 页面结果 + 文章结果平铺后的统一可选列表，activeIndex 指向它的下标。 */
+let entries: SearchResultEntry[] = [];
 let activeIndex = -1;
+let status: SearchResultSummary = {
+	text: "",
+	pageCount: 0,
+	postCount: 0,
+	total: 0,
+};
 let desktopInput: HTMLInputElement | undefined;
 let mobileInput: HTMLInputElement | undefined;
 let shortcutLabel = "Ctrl K";
@@ -82,12 +113,33 @@ let generation = 0;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 $: hasCriteria = keyword.trim().length > 0 || category !== "" || tag !== "";
+/**
+ * 状态行 / 结果区是否进入「搜索态」：
+ * - 有关键词或筛选条件；
+ * - 或文章索引加载失败（此时仍要展示可搜索的静态页面目录结果）。
+ * 面板刚打开、输入框为空时保持引导文案，不显示「没有找到」。
+ */
+$: searchingState = hasCriteria || loadError !== "";
 $: filterOptions = docs.length > 0 ? collectFilterOptions(docs) : EMPTY_FILTERS;
 $: hits = response.hits;
 $: total = response.total;
-$: if (hits) {
-	// 结果集变化时把键盘焦点拉回第一条
-	activeIndex = hits.length > 0 ? 0 : -1;
+// 页面检索纯本地、代价极低，直接同步跟随输入，不必等防抖和文章索引加载；
+// 这样即使 `/posts-index.json` 还在加载或加载失败，「碎碎念」也能立刻直达。
+$: pageResult = searchSitePages(SITE_PAGES, keyword, { limit: RESULT_LIMIT });
+$: pageHits = pageResult.hits;
+$: pageTotal = pageResult.total;
+// 分类 / 标签筛选只作用于文章：筛选生效时隐藏页面结果，
+// 避免用户选了筛选条件却被页面结果绕过（点进页面后筛选状态还留着）。
+$: filterActive = category !== "" || tag !== "";
+$: visiblePageHits = filterActive ? [] : pageHits;
+$: visiblePageTotal = filterActive ? 0 : pageTotal;
+/** 页面结果占平铺列表前 pageOffset 项，文章结果的统一下标从它开始。 */
+$: pageOffset = visiblePageHits.length;
+$: entries = buildSearchResultEntries(visiblePageHits, hits);
+$: status = formatSearchStatus(visiblePageTotal, total, hits.length);
+$: if (entries) {
+	// 结果集变化时把键盘焦点拉回第一条（页面 / 文章统一列表）
+	activeIndex = entries.length > 0 ? 0 : -1;
 }
 $: criteriaKey = `${keyword}|${category}|${tag}`;
 $: if (docs.length > 0) {
@@ -221,10 +273,14 @@ async function loadSnippets(
 }
 
 /** 鼠标移到某条结果上时才补它的摘要，避免一次性拉满 20 个正文块。 */
-function onResultHover(item: SearchHit, index: number): void {
-	activeIndex = index;
+function onResultHover(
+	item: SearchHit,
+	postIndex: number,
+	entryIndex: number,
+): void {
+	activeIndex = entryIndex;
 	if (snippets[item.doc.id] || !item.chunks?.length) return;
-	void loadSnippets(hits, highlightTokens(keyword), generation, [index]);
+	void loadSnippets(hits, highlightTokens(keyword), generation, [postIndex]);
 }
 
 async function runSearch(gen: number): Promise<void> {
@@ -367,21 +423,22 @@ async function scrollActiveIntoView(): Promise<void> {
 }
 
 function onSearchKeydown(event: KeyboardEvent): void {
-	if (!panelOpen || hits.length === 0) return;
+	if (!panelOpen || entries.length === 0) return;
 
 	if (event.key === "ArrowDown") {
 		event.preventDefault();
-		activeIndex = (activeIndex + 1) % hits.length;
+		activeIndex = (activeIndex + 1) % entries.length;
 		void scrollActiveIntoView();
 	} else if (event.key === "ArrowUp") {
 		event.preventDefault();
-		activeIndex = (activeIndex - 1 + hits.length) % hits.length;
+		activeIndex = (activeIndex - 1 + entries.length) % entries.length;
 		void scrollActiveIntoView();
 	} else if (event.key === "Enter") {
-		const hit = hits[activeIndex];
-		if (!hit) return;
+		// 页面与文章共用一个平铺列表：Enter 打开当前选中的页面或文章
+		const target = entryTarget(entries[activeIndex]);
+		if (!target) return;
 		event.preventDefault();
-		navigate(hit.doc.url);
+		navigate(target);
 	}
 }
 
@@ -452,8 +509,8 @@ onMount(() => {
         on:input={onInput}
         on:focus={onDesktopFocus}
         on:keydown={onSearchKeydown}
-        placeholder="搜索文章"
-        aria-label="搜索文章"
+        placeholder="搜索文章 / 功能"
+        aria-label="搜索文章或功能页面"
         role="combobox"
         aria-expanded={panelOpen}
         aria-controls="search-panel"
@@ -488,8 +545,8 @@ top-20 left-4 md:left-[unset] right-4 shadow-2xl rounded-2xl p-2">
             bind:value={keyword}
             on:input={onInput}
             on:keydown={onSearchKeydown}
-            placeholder="搜索文章"
-            aria-label="搜索文章"
+            placeholder="搜索文章 / 功能"
+            aria-label="搜索文章或功能页面"
             role="combobox"
             aria-expanded={panelOpen}
             aria-controls="search-panel"
@@ -536,31 +593,66 @@ top-20 left-4 md:left-[unset] right-4 shadow-2xl rounded-2xl p-2">
     {/if}
 
     <div class="px-3 py-2 text-xs text-black/40 dark:text-white/40">
-        {#if loading}
+        {#if loading && !searchingState}
             正在加载搜索索引…
-        {:else if loadError}
-            {loadError}
-        {:else if !hasCriteria}
+        {:else if !searchingState}
             输入关键词，或按分类 / 标签筛选 · 共 {docs.length} 篇文章
-        {:else if searching}
+        {:else if loadError && !loading}
+            <!-- 文章索引不可用时页面目录仍可搜索：提示索引失败 + 页面命中计数 -->
+            {loadError}
+            {#if status.pageCount > 0}（仍可直达 {status.pageCount} 个功能页面）{/if}
+        {:else if searching && status.pageCount === 0}
             正在检索正文…
-        {:else if total === 0}
-            没有找到匹配的文章
         {:else}
-            共 {total} 篇{total > hits.length ? `，显示前 ${hits.length} 篇` : ""}
+            {status.text}
         {/if}
     </div>
 
-    <!-- search results -->
+    <!-- search results：页面结果在前、文章结果在后，role=option 共用 activeIndex -->
     <div role="listbox" aria-label="搜索结果">
+        {#each visiblePageHits as item, index (`page:${item.page.id}`)}
+            <a
+                id={`search-page-${index}`}
+                href={item.page.url}
+                role="option"
+                aria-selected={index === activeIndex}
+                on:click={closePanel}
+                on:mouseenter={() => (activeIndex = index)}
+                class="search-result transition first-of-type:mt-2 lg:first-of-type:mt-0 group flex items-start gap-3
+       rounded-xl px-3 py-2 hover:bg-[var(--btn-plain-bg-hover)] active:bg-[var(--btn-plain-bg-active)]"
+            >
+                <span class="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-black/[0.05] text-[var(--primary)] dark:bg-white/10">
+                    <Icon icon={item.page.icon} class="text-[1.25rem]"></Icon>
+                </span>
+                <span class="min-w-0 flex-1">
+                    <span class="flex flex-wrap items-center gap-1.5">
+                        <span class="transition inline-flex text-base font-bold text-90 group-hover:text-[var(--primary)]">
+                            {#each item.titleParts as part}{#if part.match}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}
+                        </span>
+                        <span class="rounded bg-black/[0.05] px-1.5 py-0.5 text-[0.6875rem] text-black/45 dark:bg-white/10 dark:text-white/45">页面</span>
+                        {#if item.matchedAlias}
+                            <span class="rounded bg-black/[0.05] px-1.5 py-0.5 text-[0.6875rem] text-black/45 dark:bg-white/10 dark:text-white/45">别名：{item.matchedAlias}</span>
+                        {/if}
+                    </span>
+                    <span class="block text-xs text-black/35 dark:text-white/35 font-mono">
+                        {item.page.url}
+                    </span>
+                    <span class="block text-xs text-black/45 dark:text-white/45">
+                        {item.page.description}
+                    </span>
+                </span>
+                <Icon icon="fa6-solid:chevron-right" class="transition text-[0.75rem] mt-2 text-[var(--primary)]"></Icon>
+            </a>
+        {/each}
         {#each hits as item, index (item.doc.slug)}
+            {@const entryIndex = pageOffset + index}
             <a
                 id={`search-result-${index}`}
                 href={item.doc.url}
                 role="option"
-                aria-selected={index === activeIndex}
+                aria-selected={entryIndex === activeIndex}
                 on:click={closePanel}
-                on:mouseenter={() => onResultHover(item, index)}
+                on:mouseenter={() => onResultHover(item, index, entryIndex)}
                 class="search-result transition first-of-type:mt-2 lg:first-of-type:mt-0 group block
        rounded-xl text-lg px-3 py-2 hover:bg-[var(--btn-plain-bg-hover)] active:bg-[var(--btn-plain-bg-active)]"
             >
@@ -593,7 +685,7 @@ top-20 left-4 md:left-[unset] right-4 shadow-2xl rounded-2xl p-2">
         {/each}
     </div>
 
-    {#if panelOpen && hits.length > 0}
+    {#if panelOpen && entries.length > 0}
         <div class="px-3 py-2 text-[0.6875rem] text-black/30 dark:text-white/30">
             ↑↓ 选择 · Enter 打开 · Esc 关闭
         </div>

@@ -747,3 +747,265 @@ export function searchDocs(
 		total: scored.length,
 	};
 }
+
+// ---- 功能 / 页面直达 -------------------------------------------------------
+
+/**
+ * 页面匹配的打分权重：名称完全相等最高，其次别名完全相等、前缀、包含；
+ * 路径只做兜底匹配（如直接搜 `/notes`），权重最低。
+ * 查询有多个词时按 AND 组合：每个词都必须命中名称、某条别名或路径。
+ */
+const PAGE_WEIGHT_NAME_EXACT = 100;
+const PAGE_WEIGHT_ALIAS_EXACT = 80;
+const PAGE_WEIGHT_NAME_PREFIX = 60;
+const PAGE_WEIGHT_ALIAS_PREFIX = 50;
+const PAGE_WEIGHT_NAME_INCLUDES = 40;
+const PAGE_WEIGHT_ALIAS_INCLUDES = 30;
+const PAGE_WEIGHT_PATH_INCLUDES = 15;
+/** 名称命中的附加分：同样命中时优先展示页面本身，而不是只靠英文别名命中的页面。 */
+const PAGE_BONUS_NAME = 5;
+
+export interface SitePage {
+	/** 稳定标识，同时作为列表 key。 */
+	id: string;
+	/** 展示名，用于匹配与展示。 */
+	name: string;
+	/** 站内路径。 */
+	url: string;
+	/** 结果里的一行简介，不参与匹配。 */
+	description: string;
+	/** Iconify 图标名。 */
+	icon: string;
+	/** 导航分组，仅作元信息。 */
+	group: string;
+	/** 搜索别名：英文名、简称、中文同义词等，不区分大小写。 */
+	aliases: readonly string[];
+}
+
+export interface SitePageHit {
+	page: SitePage;
+	score: number;
+	/** 页面名按关键词高亮的片段。 */
+	titleParts: HighlightPart[];
+	/** 命中的别名（用于展示「别名：xxx」），没有则为空。 */
+	matchedAlias: string;
+}
+
+export interface SitePageSearchResponse {
+	hits: SitePageHit[];
+	total: number;
+}
+
+export interface SitePageSearchOptions {
+	/** 最多返回多少条，默认 20；`total` 仍是命中的总页数。 */
+	limit?: number;
+}
+
+interface PreparedPage {
+	page: SitePage;
+	name: string;
+	aliases: string[];
+	path: string;
+}
+
+const preparedPageCache = new WeakMap<SitePage, PreparedPage>();
+
+function preparePage(page: SitePage): PreparedPage {
+	const cached = preparedPageCache.get(page);
+	if (cached) return cached;
+	const prepared: PreparedPage = {
+		page,
+		name: normalizeText(page.name ?? ""),
+		aliases: (page.aliases ?? []).map((alias) => normalizeText(alias)),
+		path: normalizeText(page.url ?? ""),
+	};
+	preparedPageCache.set(page, prepared);
+	return prepared;
+}
+
+/** 计算 token 在一个文本字段里的命中权重：完全相等 > 前缀 > 包含。 */
+function matchFieldWeight(
+	field: string,
+	token: string,
+	exactWeight: number,
+	prefixWeight: number,
+	includesWeight: number,
+): number {
+	if (!field || !token) return 0;
+	if (field === token) return exactWeight;
+	if (field.startsWith(token)) return prefixWeight;
+	if (field.includes(token)) return includesWeight;
+	return 0;
+}
+
+/**
+ * 页面检索：按名称 / 别名 / 路径匹配站内功能页面。
+ *
+ * 与文章检索共用 `tokenize` 的切词口径：
+ * - 英文按整词且不区分大小写（`notes` / `NOTES` 都能命中）；
+ * - 中文长度 >= 3 时切成 bigram 并对名称 / 别名做子串匹配，
+ *   所以「碎碎」能命中「碎碎念」、「关于」能命中「关于我」；
+ * - 每个 token 都必须命中字段（AND），查询为空或只有标点时返回空结果，
+ *   不会把无关页面带出来。
+ *
+ * 别名只用于匹配，高亮只作用在 `name` 上；如果名称没命中而别名命中了，
+ * 返回的 `matchedAlias` 让组件补充展示「别名：notes」，让用户明白为什么命中。
+ */
+export function searchSitePages(
+	pages: readonly SitePage[],
+	query: string,
+	options: SitePageSearchOptions = {},
+): SitePageSearchResponse {
+	const { limit = 20 } = options;
+	const normalized = normalizeText(query).trim();
+	if (!normalized) return { hits: [], total: 0 };
+
+	const tokens = tokenize(query);
+	if (tokens.length === 0) return { hits: [], total: 0 };
+	const highlights = highlightTokens(query);
+
+	const scored: SitePageHit[] = [];
+	for (const page of pages) {
+		if (!page || typeof page.name !== "string" || typeof page.url !== "string")
+			continue;
+		const prepared = preparePage(page);
+		let score = 0;
+		let matchedAlias = "";
+		let nameMatched = false;
+
+		for (const token of tokens) {
+			const nameWeight = matchFieldWeight(
+				prepared.name,
+				token,
+				PAGE_WEIGHT_NAME_EXACT,
+				PAGE_WEIGHT_NAME_PREFIX,
+				PAGE_WEIGHT_NAME_INCLUDES,
+			);
+			let weight = nameWeight;
+			if (weight > 0) nameMatched = true;
+
+			// 别名命中：取最高分的那条，便于展示命中的别名
+			let aliasWeight = 0;
+			let aliasText = "";
+			for (const alias of prepared.aliases) {
+				const current = matchFieldWeight(
+					alias,
+					token,
+					PAGE_WEIGHT_ALIAS_EXACT,
+					PAGE_WEIGHT_ALIAS_PREFIX,
+					PAGE_WEIGHT_ALIAS_INCLUDES,
+				);
+				if (current > aliasWeight) {
+					aliasWeight = current;
+					aliasText = alias;
+				}
+			}
+			if (aliasWeight > 0) {
+				weight = Math.max(weight, aliasWeight);
+				// 只记录名称没命中时的别名，避免「名称命中却展示别名」的困惑
+				if (!nameMatched && !matchedAlias) {
+					matchedAlias = aliasText;
+				}
+			}
+
+			// 路径兜底：允许直接搜 /notes、/chat
+			if (weight === 0 && prepared.path.includes(token)) {
+				weight = PAGE_WEIGHT_PATH_INCLUDES;
+			}
+
+			if (weight === 0) {
+				score = -1;
+				break;
+			}
+			score += weight;
+		}
+		if (score < 0) continue;
+		if (nameMatched) score += PAGE_BONUS_NAME;
+
+		scored.push({
+			page,
+			score,
+			titleParts: highlightParts(page.name, highlights),
+			matchedAlias,
+		});
+	}
+
+	// 稳定排序：同分时保持目录定义顺序（首页 / 归档在前），不依赖 localeCompare
+	scored.sort((a, b) => b.score - a.score);
+
+	return {
+		hits: scored.slice(0, limit),
+		total: scored.length,
+	};
+}
+
+// ---- 统一可选列表（页面结果 + 文章结果） ---------------------------------
+
+export type SearchResultEntry =
+	| { kind: "page"; page: SitePageHit }
+	| { kind: "post"; hit: SearchHit };
+
+export interface SearchResultSummary {
+	/** 状态行文案。 */
+	text: string;
+	pageCount: number;
+	postCount: number;
+	total: number;
+}
+
+/**
+ * 把页面结果与文章结果平铺成统一的可选列表，顺序为「页面在前、文章在后」。
+ *
+ * 组件里的 `activeIndex` 直接指向这个数组的下标：
+ * ↑↓ 在两者之间无缝移动，Enter 取对应条目的地址打开。
+ * 文章结果的 DOM id 用 `postOffset + index` 保持稳定。
+ */
+export function buildSearchResultEntries(
+	pageHits: readonly SitePageHit[],
+	postHits: readonly SearchHit[],
+): SearchResultEntry[] {
+	const entries: SearchResultEntry[] = [];
+	for (const page of pageHits) entries.push({ kind: "page", page });
+	for (const hit of postHits) entries.push({ kind: "post", hit });
+	return entries;
+}
+
+/** 平铺列表里某一项的跳转地址。 */
+export function entryTarget(entry: SearchResultEntry | undefined): string {
+	if (!entry) return "";
+	return entry.kind === "page" ? entry.page.page.url : entry.hit.doc.url;
+}
+
+/**
+ * 根据命中数量生成状态行文案，避免「只有页面命中却提示没有文章」的误导。
+ * - 页面和文章都命中：「页面 1 · 文章 2」
+ * - 只有页面命中：「找到 1 个功能页面」
+ * - 只有文章命中：「共 2 篇」/「共 3 篇，显示前 20 篇」
+ * - 都没有：「没有找到匹配的文章或页面」
+ */
+export function formatSearchStatus(
+	pageTotal: number,
+	postTotal: number,
+	shownPosts: number,
+): SearchResultSummary {
+	const pages = Math.max(0, pageTotal);
+	const posts = Math.max(0, postTotal);
+	const total = pages + posts;
+	let text: string;
+	if (pages > 0 && posts > 0) {
+		text = `页面 ${pages} · 文章 ${posts}`;
+		if (shownPosts > 0 && posts > shownPosts) {
+			text += `，显示前 ${shownPosts} 篇文章`;
+		}
+	} else if (pages > 0) {
+		text = `找到 ${pages} 个功能页面`;
+	} else if (posts > 0) {
+		text =
+			shownPosts > 0 && posts > shownPosts
+				? `共 ${posts} 篇，显示前 ${shownPosts} 篇`
+				: `共 ${posts} 篇`;
+	} else {
+		text = "没有找到匹配的文章或页面";
+	}
+	return { text, pageCount: pages, postCount: posts, total };
+}
