@@ -54,3 +54,6 @@ backend/backups/
 # 链接卡片 OG 抓取缓存
 .link-card-cache/
 reference/
+
+# img-bed-service 运行时文件（pid / nohup 日志）
+img-bed-service/.run/

@@ -186,14 +186,29 @@ cd img-bed-service
 # 准备环境变量（至少填 IMG_UPLOAD_TOKEN）
 cp .env.example .env && chmod 600 .env
 
-# 启动（Node 20.6+ 支持 --env-file）
-node --env-file=.env src/server.js
+# 后台启动（nohup；pid 与日志在 .run/，已被 git 忽略）
+./start.sh            # 默认 start：./start.sh start
 
-# 或直接用脚本（环境变量从 shell 注入）
+# 或直接前台运行（Node 20.6+ 支持 --env-file）
+node --env-file=.env src/server.js
 pnpm start    # = node src/server.js
 pnpm dev      # = node --watch src/server.js
 pnpm test     # = node --test test/*.test.js
 ```
+
+`start.sh` 是一个零依赖的 bash 启动脚本，只负责 `.env` + `node --env-file` 的进程管理：
+
+| 命令 | 作用 |
+|---|---|
+| `./start.sh` / `./start.sh start` | 后台启动（nohup），日志写到 `.run/img-bed.log`，启动后探测 `/healthz` |
+| `./start.sh run` | 前台运行，Ctrl+C 退出（调试用；systemd 也可直接 ExecStart 这个） |
+| `./start.sh stop` | 停掉后台进程（先 SIGTERM，10 秒后退 SIGKILL） |
+| `./start.sh restart` | 重启 |
+| `./start.sh status` | 看进程与 `/healthz` 状态（未运行时退出码 1） |
+
+- 配置读取同目录 `.env`（`IMG_ENV_FILE` 可换文件），shell 里已有的同名环境变量优先于 `.env`。
+- `IMG_RUN_DIR` / `IMG_PID_FILE` / `IMG_LOG_FILE` 可覆盖 `.run/` 的位置；`IMG_PORT` 会用于启动后的探活。
+- 找不到 `node` 时会回退到 `~/.nvm/versions/node` 下最新版本。
 
 不需要 `pnpm install`：服务本身没有必装依赖。想启用缩略图时，只要 `sharp` 能从模块解析路径找到即可（例如在博客仓库根目录已安装 `sharp`，或全局安装，或设置 `IMG_SHARP_PATH`）。
 
