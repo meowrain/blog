@@ -1,95 +1,82 @@
 /**
- * TG 风格封面 / 壁纸生成器的 DOM / Canvas 胶水。
+ * TG 风格涂鸦壁纸生成器的 DOM / Canvas 胶水。
  *
- * 纯逻辑（配色、断行、版面、校验、命名等）都在 `src/utils/wallpaper-core.ts`，
- * 这里只负责读控件 → 更新 config → 调 computeLayout → 画到 canvas → 导出。
+ * 纯逻辑（线稿图标库、配色 / 底色 / 方向、种子 PRNG、散布布局、校验、命名）
+ * 都在 `src/utils/wallpaper-core.ts`；这里只负责读控件 → 更新 config →
+ * 调 generateLayout → 用 Canvas 2D 画线稿 → 导出 PNG / WebP。
  *
  * 挂载方式与其他交互页一致：由 Layout 在出现 `#wallpaper-page` 时调用
  * `initWallpaperPage()`；Swup 换页（visit:start）时清理监听，下次 page:view
  * 重新挂载。
  */
 
-import { copyText } from "../utils/clipboard";
 import {
-	type ExportSnippets,
+	ICON_VIEWBOX,
 	MAX_DIMENSION,
 	MIN_DIMENSION,
-	SIZE_PRESETS,
-	type TextStyle,
+	WALLPAPER_ICONS,
 	WALLPAPER_STORAGE_KEY,
-	type WallpaperBackgroundKind,
 	type WallpaperConfig,
+	type WallpaperDensity,
+	type WallpaperDirection,
 	type WallpaperLayout,
-	alignedTextX,
-	buildDotGrid,
-	buildExportSnippets,
+	type WallpaperLineWeight,
 	buildFileName,
-	buildGridLines,
-	computeLayout,
+	colorAtPosition,
 	createDefaultConfig,
-	createSeededRandom,
+	fitPreviewScale,
+	generateLayout,
+	getBackground,
+	getPalette,
+	hexLuminance,
 	hexToRgba,
-	parseConfig,
 	parseDimension,
-	randomizeColors,
-	randomizeLayout,
-	resolvePalette,
+	parseSeedInput,
+	randomizeConfig,
+	resolveBackgroundColors,
+	resolveGradientStops,
+	resolveLineWidth,
 	sanitizeConfig,
 	serializeConfig,
 } from "../utils/wallpaper-core";
 
-const FONT_STACK =
-	'"Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Source Han Sans SC", "Hiragino Sans GB", "M PLUS Rounded 1c", Roboto, system-ui, sans-serif';
-const ICON_FONT_STACK =
-	'"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Segoe UI Symbol", sans-serif';
-const RENDER_DEBOUNCE_MS = 120;
-const PREVIEW_MAX_HEIGHT = 560;
-const PHOTO_MAX_BYTES = 12 * 1024 * 1024;
+const RENDER_DEBOUNCE_MS = 110;
+const PREVIEW_MAX_HEIGHT = 620;
+const LIGHTBOX_MAX_DIMENSION = 2048;
 
 interface WallpaperElements {
 	root: HTMLElement;
 	canvas: HTMLCanvasElement;
 	previewFrame: HTMLElement;
 	previewMeta: HTMLElement;
-	title: HTMLInputElement;
-	subtitle: HTMLInputElement;
-	badge: HTMLInputElement;
-	footer: HTMLInputElement;
 	width: HTMLInputElement;
 	height: HTMLInputElement;
-	presetButtons: HTMLButtonElement[];
+	sizeButtons: HTMLButtonElement[];
 	paletteButtons: HTMLButtonElement[];
-	backgroundSelect: HTMLSelectElement;
+	customPaletteRow: HTMLElement;
+	customStart: HTMLInputElement;
+	customEnd: HTMLInputElement;
+	backgroundButtons: HTMLButtonElement[];
+	customBackgroundRow: HTMLElement;
 	customBackground: HTMLInputElement;
-	customGlow: HTMLInputElement;
-	customAccent: HTMLInputElement;
-	customColorRow: HTMLElement;
-	iconInput: HTMLInputElement;
-	iconPresetButtons: HTMLButtonElement[];
-	weightSelect: HTMLSelectElement;
-	weightValue: HTMLElement;
-	spacing: HTMLInputElement;
-	spacingValue: HTMLElement;
-	alignButtons: HTMLButtonElement[];
-	toggleOutline: HTMLInputElement;
-	toggleShadow: HTMLInputElement;
-	toggleBottomBar: HTMLInputElement;
-	toggleGrain: HTMLInputElement;
-	photoInput: HTMLInputElement;
-	photoName: HTMLElement;
-	photoClearBtn: HTMLButtonElement;
-	logoInput: HTMLInputElement;
-	logoName: HTMLElement;
-	logoClearBtn: HTMLButtonElement;
-	randomColorsBtn: HTMLButtonElement;
-	randomLayoutBtn: HTMLButtonElement;
+	directionButtons: HTMLButtonElement[];
+	densityButtons: HTMLButtonElement[];
+	weightButtons: HTMLButtonElement[];
+	minSize: HTMLInputElement;
+	maxSize: HTMLInputElement;
+	minSizeValue: HTMLElement;
+	maxSizeValue: HTMLElement;
+	seedInput: HTMLInputElement;
+	glowToggle: HTMLInputElement;
+	particlesToggle: HTMLInputElement;
+	randomBtn: HTMLButtonElement;
 	resetBtn: HTMLButtonElement;
 	downloadPngBtn: HTMLButtonElement;
 	downloadWebpBtn: HTMLButtonElement;
-	exportUrl: HTMLInputElement;
-	copyMarkdownBtn: HTMLButtonElement;
-	copyFrontmatterBtn: HTMLButtonElement;
-	copyHtmlBtn: HTMLButtonElement;
+	openLightboxBtn: HTMLButtonElement;
+	lightbox: HTMLElement;
+	lightboxCanvas: HTMLCanvasElement;
+	lightboxCloseBtn: HTMLButtonElement;
 	toast: HTMLElement;
 }
 
@@ -98,20 +85,32 @@ interface ActiveMount {
 	cleanup: () => void;
 }
 
-interface UploadedImage {
-	image: HTMLImageElement;
-	url: string;
-	name: string;
-}
-
 let activeMount: ActiveMount | null = null;
-let photoState: UploadedImage | null = null;
-let logoState: UploadedImage | null = null;
+
+/** Path2D 缓存：每种图标只解析一次 SVG path 字符串 */
+const path2dCache = new Map<number, Path2D[]>();
+
+function getIconPaths(iconIndex: number): Path2D[] {
+	const icon = WALLPAPER_ICONS[iconIndex];
+	if (!icon) return [];
+	const cached = path2dCache.get(iconIndex);
+	if (cached) return cached;
+	const paths = icon.paths.map((d) => new Path2D(d));
+	path2dCache.set(iconIndex, paths);
+	return paths;
+}
 
 function requireEl<T extends HTMLElement>(root: HTMLElement, id: string): T {
 	const el = root.querySelector<T>(`#${id}`);
 	if (!el) throw new Error(`[wallpaper] 缺少元素 #${id}`);
 	return el;
+}
+
+function queryAll<T extends HTMLElement>(
+	root: HTMLElement,
+	selector: string,
+): T[] {
+	return Array.from(root.querySelectorAll<T>(selector));
 }
 
 function readElements(root: HTMLElement): WallpaperElements {
@@ -120,528 +119,255 @@ function readElements(root: HTMLElement): WallpaperElements {
 		canvas: requireEl<HTMLCanvasElement>(root, "wp-canvas"),
 		previewFrame: requireEl<HTMLElement>(root, "wp-preview-frame"),
 		previewMeta: requireEl<HTMLElement>(root, "wp-preview-meta"),
-		title: requireEl<HTMLInputElement>(root, "wp-title"),
-		subtitle: requireEl<HTMLInputElement>(root, "wp-subtitle"),
-		badge: requireEl<HTMLInputElement>(root, "wp-badge"),
-		footer: requireEl<HTMLInputElement>(root, "wp-footer"),
 		width: requireEl<HTMLInputElement>(root, "wp-width"),
 		height: requireEl<HTMLInputElement>(root, "wp-height"),
-		presetButtons: Array.from(
-			root.querySelectorAll<HTMLButtonElement>("[data-preset]"),
-		),
-		paletteButtons: Array.from(
-			root.querySelectorAll<HTMLButtonElement>("[data-palette]"),
-		),
-		backgroundSelect: requireEl<HTMLSelectElement>(root, "wp-background"),
+		sizeButtons: queryAll<HTMLButtonElement>(root, "[data-preset]"),
+		paletteButtons: queryAll<HTMLButtonElement>(root, "[data-palette]"),
+		customPaletteRow: requireEl<HTMLElement>(root, "wp-custom-palette"),
+		customStart: requireEl<HTMLInputElement>(root, "wp-custom-start"),
+		customEnd: requireEl<HTMLInputElement>(root, "wp-custom-end"),
+		backgroundButtons: queryAll<HTMLButtonElement>(root, "[data-background]"),
+		customBackgroundRow: requireEl<HTMLElement>(root, "wp-custom-bg-row"),
 		customBackground: requireEl<HTMLInputElement>(root, "wp-custom-bg"),
-		customGlow: requireEl<HTMLInputElement>(root, "wp-custom-glow"),
-		customAccent: requireEl<HTMLInputElement>(root, "wp-custom-accent"),
-		customColorRow: requireEl<HTMLElement>(root, "wp-custom-colors"),
-		iconInput: requireEl<HTMLInputElement>(root, "wp-icon"),
-		iconPresetButtons: Array.from(
-			root.querySelectorAll<HTMLButtonElement>("[data-icon-preset]"),
-		),
-		weightSelect: requireEl<HTMLSelectElement>(root, "wp-weight"),
-		weightValue: requireEl<HTMLElement>(root, "wp-weight-value"),
-		spacing: requireEl<HTMLInputElement>(root, "wp-spacing"),
-		spacingValue: requireEl<HTMLElement>(root, "wp-spacing-value"),
-		alignButtons: Array.from(
-			root.querySelectorAll<HTMLButtonElement>("[data-align]"),
-		),
-		toggleOutline: requireEl<HTMLInputElement>(root, "wp-outline"),
-		toggleShadow: requireEl<HTMLInputElement>(root, "wp-shadow"),
-		toggleBottomBar: requireEl<HTMLInputElement>(root, "wp-bottom-bar"),
-		toggleGrain: requireEl<HTMLInputElement>(root, "wp-grain"),
-		photoInput: requireEl<HTMLInputElement>(root, "wp-photo"),
-		photoName: requireEl<HTMLElement>(root, "wp-photo-name"),
-		photoClearBtn: requireEl<HTMLButtonElement>(root, "wp-photo-clear"),
-		logoInput: requireEl<HTMLInputElement>(root, "wp-logo"),
-		logoName: requireEl<HTMLElement>(root, "wp-logo-name"),
-		logoClearBtn: requireEl<HTMLButtonElement>(root, "wp-logo-clear"),
-		randomColorsBtn: requireEl<HTMLButtonElement>(root, "wp-random-colors"),
-		randomLayoutBtn: requireEl<HTMLButtonElement>(root, "wp-random-layout"),
+		directionButtons: queryAll<HTMLButtonElement>(root, "[data-direction]"),
+		densityButtons: queryAll<HTMLButtonElement>(root, "[data-density]"),
+		weightButtons: queryAll<HTMLButtonElement>(root, "[data-weight-opt]"),
+		minSize: requireEl<HTMLInputElement>(root, "wp-min-size"),
+		maxSize: requireEl<HTMLInputElement>(root, "wp-max-size"),
+		minSizeValue: requireEl<HTMLElement>(root, "wp-min-size-value"),
+		maxSizeValue: requireEl<HTMLElement>(root, "wp-max-size-value"),
+		seedInput: requireEl<HTMLInputElement>(root, "wp-seed"),
+		glowToggle: requireEl<HTMLInputElement>(root, "wp-glow"),
+		particlesToggle: requireEl<HTMLInputElement>(root, "wp-particles"),
+		randomBtn: requireEl<HTMLButtonElement>(root, "wp-random"),
 		resetBtn: requireEl<HTMLButtonElement>(root, "wp-reset"),
 		downloadPngBtn: requireEl<HTMLButtonElement>(root, "wp-download-png"),
 		downloadWebpBtn: requireEl<HTMLButtonElement>(root, "wp-download-webp"),
-		exportUrl: requireEl<HTMLInputElement>(root, "wp-export-url"),
-		copyMarkdownBtn: requireEl<HTMLButtonElement>(root, "wp-copy-markdown"),
-		copyFrontmatterBtn: requireEl<HTMLButtonElement>(
-			root,
-			"wp-copy-frontmatter",
-		),
-		copyHtmlBtn: requireEl<HTMLButtonElement>(root, "wp-copy-html"),
+		openLightboxBtn: requireEl<HTMLButtonElement>(root, "wp-open-lightbox"),
+		lightbox: requireEl<HTMLElement>(root, "wp-lightbox"),
+		lightboxCanvas: requireEl<HTMLCanvasElement>(root, "wp-lightbox-canvas"),
+		lightboxCloseBtn: requireEl<HTMLButtonElement>(root, "wp-lightbox-close"),
 		toast: requireEl<HTMLElement>(root, "wp-toast"),
 	};
 }
 
-/* -------------------------------- 测量与绘制 ------------------------------- */
+/* -------------------------------- 绘制逻辑 ------------------------------- */
 
-function fontString(style: TextStyle, family = FONT_STACK): string {
-	return `${style.weight} ${style.fontSize}px ${family}`;
-}
-
-function measureWithContext(
+/**
+ * 创建覆盖整张壁纸的线条渐变（在调用方当前用户坐标系下创建，坐标系即壁纸逻辑坐标）。
+ * 纯单色时首尾复制为同色，Canvas 也接受多 stop。
+ */
+function createStrokeGradient(
 	ctx: CanvasRenderingContext2D,
-): (text: string, style: TextStyle) => number {
-	return (text, style) => {
-		ctx.font = fontString(style);
-		ctx.letterSpacing = `${style.letterSpacingEm * style.fontSize}px`;
-		const width = ctx.measureText(text).width;
-		ctx.letterSpacing = "0px";
-		return width;
-	};
+	config: WallpaperConfig,
+	stops: string[],
+): string | CanvasGradient {
+	if (stops.length <= 1) return stops[0] ?? "#ffffff";
+	const { width, height } = config;
+	const list = stops;
+	let gradient: CanvasGradient;
+	if (config.direction === "vertical") {
+		gradient = ctx.createLinearGradient(0, 0, 0, height);
+	} else if (config.direction === "radial") {
+		const cx = width / 2;
+		const cy = height / 2;
+		const radius = Math.hypot(width / 2, height / 2);
+		gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+	} else {
+		gradient = ctx.createLinearGradient(0, 0, width, 0);
+	}
+	const last = list.length - 1;
+	list.forEach((color, index) => {
+		gradient.addColorStop(index / last, color);
+	});
+	return gradient;
 }
-
-type Measure = (text: string, style: TextStyle) => number;
 
 function drawBackground(
 	ctx: CanvasRenderingContext2D,
 	config: WallpaperConfig,
-	layout: WallpaperLayout,
-	palette: ReturnType<typeof resolvePalette>,
-	photo: HTMLImageElement | null,
+	stops: string[],
+	bgColors: [string, string],
+	light: boolean,
 ): void {
 	const { width, height } = config;
-	const minSide = Math.min(width, height);
-
-	// 1) 底色三段渐变
-	const gradient = ctx.createLinearGradient(0, 0, width, height);
-	gradient.addColorStop(0, palette.background[0]);
-	gradient.addColorStop(0.55, palette.background[1]);
-	gradient.addColorStop(1, palette.background[2]);
-	ctx.fillStyle = gradient;
+	// 1) 底色微渐变
+	const base = ctx.createLinearGradient(0, 0, width, height);
+	base.addColorStop(0, bgColors[0]);
+	base.addColorStop(1, bgColors[1]);
+	ctx.fillStyle = base;
 	ctx.fillRect(0, 0, width, height);
 
-	// 2) 程序化纹理
+	// 2) 极淡的环境光晕，让深色底不死黑；浅色底用普通叠加保持柔和
 	ctx.save();
-	ctx.strokeStyle = palette.accent;
-	ctx.fillStyle = palette.accent;
-	if (config.background === "grid") {
-		const step = Math.max(24, Math.round(minSide / 16));
-		const { vertical, horizontal } = buildGridLines(width, height, step);
-		ctx.globalAlpha = 0.2;
-		ctx.lineWidth = Math.max(1, minSide / 900);
-		ctx.beginPath();
-		for (const line of vertical) {
-			ctx.moveTo(line.x1, line.y1);
-			ctx.lineTo(line.x2, line.y2);
-		}
-		for (const line of horizontal) {
-			ctx.moveTo(line.x1, line.y1);
-			ctx.lineTo(line.x2, line.y2);
-		}
-		ctx.stroke();
-	} else if (config.background === "dots") {
-		const step = Math.max(28, Math.round(minSide / 22));
-		const dots = buildDotGrid(width, height, step);
-		const radius = Math.max(1.5, minSide / 420);
-		ctx.globalAlpha = 0.28;
-		ctx.beginPath();
-		for (const dot of dots) {
-			ctx.moveTo(dot.x + radius, dot.y);
-			ctx.arc(dot.x, dot.y, radius, 0, Math.PI * 2);
-		}
-		ctx.fill();
-	} else if (config.background === "stripes") {
-		const step = Math.max(40, Math.round(minSide / 9));
-		ctx.globalAlpha = 0.14;
-		ctx.lineWidth = Math.max(6, Math.round(minSide / 90));
-		ctx.beginPath();
-		for (let offset = -height; offset < width + height; offset += step) {
-			ctx.moveTo(offset, height);
-			ctx.lineTo(offset + height, 0);
-		}
-		ctx.stroke();
-	} else if (config.background === "rings") {
-		const random = createSeededRandom(config.seed + 17);
-		const cx = width * (0.78 + random() * 0.1);
-		const cy = height * (0.24 + random() * 0.2);
-		const ringStep = Math.max(28, Math.round(minSide / 14));
-		ctx.lineWidth = Math.max(2, minSide / 380);
-		ctx.globalAlpha = 0.16;
-		for (
-			let radius = ringStep;
-			radius < Math.max(width, height) * 1.1;
-			radius += ringStep
-		) {
-			ctx.beginPath();
-			ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-			ctx.stroke();
-		}
-	}
+	ctx.globalCompositeOperation = light ? "source-over" : "screen";
+	const glowA = ctx.createRadialGradient(
+		width * 0.5,
+		height * 0.5,
+		0,
+		width * 0.5,
+		height * 0.5,
+		Math.max(width, height) * 0.75,
+	);
+	glowA.addColorStop(0, hexToRgba(stops[0] ?? "#2ee6c5", light ? 0.07 : 0.12));
+	glowA.addColorStop(
+		0.55,
+		hexToRgba(stops[Math.floor(stops.length / 2)] ?? "#a855f7", 0.05),
+	);
+	glowA.addColorStop(1, hexToRgba("#000000", 0));
+	ctx.fillStyle = glowA;
+	ctx.fillRect(0, 0, width, height);
 	ctx.restore();
 
-	// 3) 高饱和光晕（位于纹理之上、底图之下）
-	ctx.save();
-	ctx.globalCompositeOperation = "screen";
-	for (const item of layout.decorations) {
-		const color =
-			palette.glow[item.colorIndex % palette.glow.length] ?? palette.glow[0];
-		const halo = ctx.createRadialGradient(
-			item.cx,
-			item.cy,
-			0,
-			item.cx,
-			item.cy,
-			item.radius,
+	// 3) 暗角（浅色底不需要）
+	if (!light) {
+		const vignette = ctx.createRadialGradient(
+			width / 2,
+			height / 2,
+			Math.min(width, height) * 0.3,
+			width / 2,
+			height / 2,
+			Math.max(width, height) * 0.75,
 		);
-		halo.addColorStop(0, hexToRgba(color, item.alpha));
-		halo.addColorStop(0.55, hexToRgba(color, item.alpha * 0.35));
-		halo.addColorStop(1, hexToRgba(color, 0));
-		ctx.fillStyle = halo;
-		ctx.fillRect(
-			item.cx - item.radius,
-			item.cy - item.radius,
-			item.radius * 2,
-			item.radius * 2,
-		);
-	}
-	ctx.restore();
-
-	// 4) 用户上传的背景图：cover 裁切 + 轻度模糊 + 压暗
-	if (photo) {
-		const scale = Math.max(
-			width / photo.naturalWidth,
-			height / photo.naturalHeight,
-		);
-		const drawWidth = photo.naturalWidth * scale;
-		const drawHeight = photo.naturalHeight * scale;
-		ctx.save();
-		ctx.filter = `blur(${Math.max(0, minSide / 240)}px)`;
-		ctx.drawImage(
-			photo,
-			(width - drawWidth) / 2,
-			(height - drawHeight) / 2,
-			drawWidth,
-			drawHeight,
-		);
-		ctx.restore();
-
-		const scrim = ctx.createLinearGradient(0, 0, width, height);
-		scrim.addColorStop(0, "rgba(5, 6, 15, 0.72)");
-		scrim.addColorStop(0.5, "rgba(8, 9, 22, 0.56)");
-		scrim.addColorStop(1, "rgba(10, 8, 26, 0.72)");
-		ctx.fillStyle = scrim;
+		vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
+		vignette.addColorStop(1, "rgba(0, 0, 0, 0.32)");
+		ctx.fillStyle = vignette;
 		ctx.fillRect(0, 0, width, height);
 	}
-
-	// 5) 暗角 + 颗粒噪点
-	const vignette = ctx.createRadialGradient(
-		width / 2,
-		height / 2,
-		minSide * 0.3,
-		width / 2,
-		height / 2,
-		Math.max(width, height) * 0.72,
-	);
-	vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
-	vignette.addColorStop(1, "rgba(0, 0, 0, 0.45)");
-	ctx.fillStyle = vignette;
-	ctx.fillRect(0, 0, width, height);
-
-	if (config.grain) {
-		const random = createSeededRandom(config.seed + 99);
-		const count = Math.min(
-			9000,
-			Math.max(200, Math.floor((width * height) / 520)),
-		);
-		ctx.save();
-		ctx.globalAlpha = 0.12;
-		for (let index = 0; index < count; index += 1) {
-			const x = random() * width;
-			const y = random() * height;
-			const size = 1 + random() * Math.max(1.5, minSide / 700);
-			ctx.fillStyle = random() > 0.5 ? "#ffffff" : "#000000";
-			ctx.fillRect(x, y, size, size);
-		}
-		ctx.restore();
-	}
 }
 
-function measureLine(
+function drawParticles(
 	ctx: CanvasRenderingContext2D,
-	text: string,
-	style: TextStyle,
-): number {
-	ctx.font = fontString(style);
-	ctx.letterSpacing = `${style.letterSpacingEm * style.fontSize}px`;
-	const width = ctx.measureText(text).width;
-	ctx.letterSpacing = "0px";
-	return width;
-}
-
-function drawBadge(
-	ctx: CanvasRenderingContext2D,
-	layout: WallpaperLayout,
-	palette: ReturnType<typeof resolvePalette>,
-): void {
-	const badge = layout.badge;
-	if (!badge) return;
-	const x = alignedTextX(
-		badge.align,
-		badge.x,
-		layout.content.width,
-		badge.width,
-	);
-	const y = badge.top;
-	const radius = badge.height / 2;
-
-	ctx.save();
-	ctx.beginPath();
-	ctx.roundRect(x, y, badge.width, badge.height, radius);
-	ctx.fillStyle = hexToRgba(palette.glow[0], 0.24);
-	ctx.fill();
-	ctx.lineWidth = Math.max(1, badge.height * 0.04);
-	ctx.strokeStyle = hexToRgba(palette.accent, 0.85);
-	ctx.stroke();
-
-	const style: TextStyle = {
-		fontSize: badge.fontSize,
-		weight: 700,
-		letterSpacingEm: 0.04,
-	};
-	ctx.font = fontString(style);
-	ctx.letterSpacing = `${0.04 * badge.fontSize}px`;
-	ctx.fillStyle = palette.text;
-	ctx.textAlign = "left";
-	ctx.textBaseline = "middle";
-	ctx.fillText(
-		badge.text,
-		x + badge.paddingX,
-		y + badge.height / 2 + badge.fontSize * 0.04,
-	);
-	ctx.letterSpacing = "0px";
-	ctx.restore();
-}
-
-function drawTitle(
-	ctx: CanvasRenderingContext2D,
-	layout: WallpaperLayout,
 	config: WallpaperConfig,
-	palette: ReturnType<typeof resolvePalette>,
+	layout: WallpaperLayout,
+	stops: string[],
+	deviceScale: number,
 ): void {
-	const block = layout.title;
-	const shadowColor = "rgba(0, 0, 0, 0.55)";
-	const outlineColor = "rgba(8, 8, 20, 0.88)";
-
-	block.lines.forEach((line, index) => {
-		const style: TextStyle = {
-			fontSize: block.fontSize,
-			weight: block.weight,
-			letterSpacingEm: block.letterSpacingEm,
-		};
-		const width = measureLine(ctx, line, style);
-		const x = alignedTextX(block.align, block.x, layout.content.width, width);
-		const y = block.top + index * block.lineHeight + block.fontSize * 0.84;
-		ctx.save();
-		ctx.font = fontString(style);
-		ctx.letterSpacing = `${style.letterSpacingEm * style.fontSize}px`;
-		ctx.textAlign = "left";
-		ctx.textBaseline = "alphabetic";
-		ctx.lineJoin = "round";
-		ctx.miterLimit = 2;
-
-		if (config.shadow) {
+	const { width, height } = config;
+	for (const particle of layout.particles) {
+		const color = colorAtPosition(
+			stops,
+			particle.x,
+			particle.y,
+			width,
+			height,
+			config.direction,
+		);
+		if (particle.kind === "spark") {
+			const r = particle.radius;
 			ctx.save();
-			ctx.shadowColor = shadowColor;
-			ctx.shadowBlur = block.fontSize * 0.12;
-			ctx.shadowOffsetY = block.fontSize * 0.045;
-			ctx.fillStyle = palette.text;
-			ctx.fillText(line, x, y);
+			ctx.beginPath();
+			ctx.moveTo(particle.x, particle.y - r);
+			ctx.quadraticCurveTo(particle.x, particle.y, particle.x + r, particle.y);
+			ctx.quadraticCurveTo(particle.x, particle.y, particle.x, particle.y + r);
+			ctx.quadraticCurveTo(particle.x, particle.y, particle.x - r, particle.y);
+			ctx.quadraticCurveTo(particle.x, particle.y, particle.x, particle.y - r);
+			ctx.closePath();
+			ctx.fillStyle = hexToRgba(color, particle.alpha);
+			if (config.glow) {
+				ctx.shadowColor = hexToRgba(color, particle.alpha * 0.8);
+				ctx.shadowBlur = r * 2.2 * deviceScale;
+			}
+			ctx.fill();
+			ctx.restore();
+		} else {
+			ctx.save();
+			ctx.beginPath();
+			ctx.arc(particle.x, particle.y, particle.radius, 0, Math.PI * 2);
+			ctx.fillStyle = hexToRgba(color, particle.alpha);
+			if (config.glow) {
+				ctx.shadowColor = hexToRgba(color, particle.alpha * 0.7);
+				ctx.shadowBlur = particle.radius * 2.6 * deviceScale;
+			}
+			ctx.fill();
 			ctx.restore();
 		}
-		if (config.outline) {
-			ctx.lineWidth = Math.max(2, block.fontSize * 0.045);
-			ctx.strokeStyle = outlineColor;
-			ctx.strokeText(line, x, y);
-		}
-		if (!config.shadow) {
-			ctx.fillStyle = palette.text;
-			ctx.fillText(line, x, y);
-		}
-		ctx.restore();
-	});
-}
-
-function drawParagraphs(
-	ctx: CanvasRenderingContext2D,
-	block: NonNullable<WallpaperLayout["subtitle"] | WallpaperLayout["footer"]>,
-	layout: WallpaperLayout,
-	color: string,
-	shadow: boolean,
-): void {
-	block.lines.forEach((line, index) => {
-		const style: TextStyle = {
-			fontSize: block.fontSize,
-			weight: block.weight,
-			letterSpacingEm: block.letterSpacingEm,
-		};
-		const width = measureLine(ctx, line, style);
-		const x = alignedTextX(block.align, block.x, layout.content.width, width);
-		const y = block.top + index * block.lineHeight + block.fontSize * 0.82;
-		ctx.save();
-		ctx.font = fontString(style);
-		ctx.letterSpacing = `${style.letterSpacingEm * style.fontSize}px`;
-		ctx.textAlign = "left";
-		ctx.textBaseline = "alphabetic";
-		ctx.fillStyle = color;
-		if (shadow) {
-			ctx.shadowColor = "rgba(0, 0, 0, 0.4)";
-			ctx.shadowBlur = block.fontSize * 0.15;
-			ctx.shadowOffsetY = block.fontSize * 0.05;
-		}
-		ctx.fillText(line, x, y);
-		ctx.restore();
-	});
-}
-
-function drawIcon(
-	ctx: CanvasRenderingContext2D,
-	config: WallpaperConfig,
-	layout: WallpaperLayout,
-	logo: HTMLImageElement | null,
-	palette: ReturnType<typeof resolvePalette>,
-): void {
-	const slot = layout.icon;
-	if (!slot) return;
-	const { cx, cy, size } = slot;
-
-	// 淡淡的圆形光斑底盘，让图标从背景里浮出来
-	ctx.save();
-	const plate = ctx.createRadialGradient(
-		cx,
-		cy,
-		size * 0.05,
-		cx,
-		cy,
-		size * 0.62,
-	);
-	plate.addColorStop(0, hexToRgba(palette.glow[0], 0.4));
-	plate.addColorStop(1, hexToRgba(palette.glow[1], 0));
-	ctx.fillStyle = plate;
-	ctx.beginPath();
-	ctx.arc(cx, cy, size * 0.62, 0, Math.PI * 2);
-	ctx.fill();
-	ctx.restore();
-
-	if (logo) {
-		const ratio = Math.min(size / logo.naturalWidth, size / logo.naturalHeight);
-		const drawWidth = logo.naturalWidth * ratio;
-		const drawHeight = logo.naturalHeight * ratio;
-		ctx.save();
-		ctx.shadowColor = "rgba(0, 0, 0, 0.4)";
-		ctx.shadowBlur = size * 0.08;
-		ctx.shadowOffsetY = size * 0.03;
-		ctx.drawImage(
-			logo,
-			cx - drawWidth / 2,
-			cy - drawHeight / 2,
-			drawWidth,
-			drawHeight,
-		);
-		ctx.restore();
-		return;
 	}
-
-	const icon = config.icon.trim();
-	if (!icon) return;
-	ctx.save();
-	ctx.font = `${Math.round(size * 0.78)}px ${ICON_FONT_STACK}`;
-	ctx.textAlign = "center";
-	ctx.textBaseline = "middle";
-	ctx.shadowColor = hexToRgba(palette.glow[0], 0.75);
-	ctx.shadowBlur = size * 0.28;
-	ctx.fillStyle = palette.text;
-	ctx.fillText(icon, cx, cy + size * 0.02);
-	ctx.restore();
 }
 
-function drawBottomBarAndAccent(
-	ctx: CanvasRenderingContext2D,
-	layout: WallpaperLayout,
-	palette: ReturnType<typeof resolvePalette>,
-): void {
-	// 左上角一条短发光细线，增加版面层次
-	const lineHeight = Math.max(2, Math.min(layout.width, layout.height) / 600);
-	ctx.save();
-	ctx.fillStyle = palette.accent;
-	ctx.globalAlpha = 0.55;
-	ctx.fillRect(
-		layout.padding,
-		layout.padding * 0.42,
-		layout.width * 0.06,
-		lineHeight,
-	);
-	ctx.restore();
-
-	if (!layout.bottomBar) return;
-	const bar = layout.bottomBar;
-	const gradient = ctx.createLinearGradient(
-		bar.x,
-		bar.y,
-		bar.x + bar.width,
-		bar.y,
-	);
-	gradient.addColorStop(0, palette.glow[0]);
-	gradient.addColorStop(0.5, palette.accent);
-	gradient.addColorStop(1, palette.glow[1]);
-	ctx.fillStyle = gradient;
-	ctx.fillRect(bar.x, bar.y, bar.width, bar.height);
-}
-
-function drawWallpaper(
+function drawIcons(
 	ctx: CanvasRenderingContext2D,
 	config: WallpaperConfig,
-	measure: Measure,
-	assets: { photo: HTMLImageElement | null; logo: HTMLImageElement | null },
-): WallpaperLayout {
-	const layout = computeLayout(config, measure, {
-		hasLogo: Boolean(assets.logo),
-	});
-	const palette = resolvePalette(config);
-	const scale = ctx.canvas.width / config.width;
+	layout: WallpaperLayout,
+	stops: string[],
+	deviceScale: number,
+): void {
+	const { width, height } = config;
+	const strokeWidth = resolveLineWidth(config.lineWeight);
+	const scale = ICON_VIEWBOX;
+	const half = scale / 2;
+	// 在逻辑全局坐标系下创建一次渐变；图标只变换 Path2D 本身、不改变 ctx 变换，
+	// 这样渐变不会被图标的局部旋转 / 缩放带偏。
+	const strokeStyle = createStrokeGradient(ctx, config, stops);
+
+	for (const placement of layout.icons) {
+		const paths = getIconPaths(placement.iconIndex);
+		if (paths.length === 0) continue;
+		const color = colorAtPosition(
+			stops,
+			placement.x,
+			placement.y,
+			width,
+			height,
+			config.direction,
+		);
+		const iconScale = placement.size / scale;
+		const matrix = new DOMMatrix()
+			.translateSelf(placement.x, placement.y)
+			.rotateSelf(placement.rotation)
+			.scaleSelf(iconScale)
+			.translateSelf(-half, -half);
+		const transformed = new Path2D();
+		for (const path of paths) {
+			transformed.addPath(path, matrix);
+		}
+
+		ctx.save();
+		// 视口线宽换算成逻辑像素
+		ctx.lineWidth = strokeWidth * iconScale;
+		ctx.lineCap = "round";
+		ctx.lineJoin = "round";
+		ctx.strokeStyle = strokeStyle;
+		ctx.globalAlpha = 0.95;
+		if (config.glow) {
+			ctx.shadowColor = hexToRgba(color, 0.8);
+			// shadowBlur 不受 CTM 缩放影响（按设备像素计）
+			ctx.shadowBlur = placement.size * 0.24 * deviceScale;
+		}
+		ctx.stroke(transformed);
+		ctx.restore();
+	}
+}
+
+/**
+ * 把整张壁纸画到 canvas 上。
+ * canvas 物理像素尺寸可以小于 config 逻辑尺寸——按 canvas.width / config.width 统一缩放。
+ */
+function renderWallpaper(
+	canvas: HTMLCanvasElement,
+	config: WallpaperConfig,
+	layout: WallpaperLayout,
+): void {
+	const ctx = canvas.getContext("2d");
+	if (!ctx) return;
+	const stops = resolveGradientStops(config);
+	const bgColors = resolveBackgroundColors(config);
+	const light = hexLuminance(bgColors[0]) > 0.55;
+
+	const deviceScale = canvas.width / config.width;
 	ctx.save();
-	ctx.setTransform(scale, 0, 0, scale, 0, 0);
+	ctx.setTransform(deviceScale, 0, 0, deviceScale, 0, 0);
 	ctx.clearRect(0, 0, config.width, config.height);
 
-	drawBackground(ctx, config, layout, palette, assets.photo);
-	drawBadge(ctx, layout, palette);
-	drawTitle(ctx, layout, config, palette);
-	if (layout.subtitle) {
-		drawParagraphs(ctx, layout.subtitle, layout, palette.muted, config.shadow);
-	}
-	if (layout.footer) {
-		drawParagraphs(ctx, layout.footer, layout, palette.muted, false);
-	}
-	drawBottomBarAndAccent(ctx, layout, palette);
-	drawIcon(ctx, config, layout, assets.logo, palette);
+	drawBackground(ctx, config, stops, bgColors, light);
+	drawParticles(ctx, config, layout, stops, deviceScale);
+	drawIcons(ctx, config, layout, stops, deviceScale);
+
 	ctx.restore();
-	return layout;
 }
 
-/* -------------------------------- 图片上传 -------------------------------- */
+/* -------------------------------- 页面挂载 ------------------------------- */
 
-function disposeUpload(state: UploadedImage | null): null {
-	if (state) URL.revokeObjectURL(state.url);
-	return null;
-}
-
-function loadImageFile(file: File): Promise<UploadedImage> {
-	return new Promise((resolve, reject) => {
-		const url = URL.createObjectURL(file);
-		const image = new Image();
-		image.onload = () => resolve({ image, url, name: file.name });
-		image.onerror = () => {
-			URL.revokeObjectURL(url);
-			reject(new Error("图片无法解码"));
-		};
-		image.src = url;
-	});
-}
-
-/* -------------------------------- 页面挂载 -------------------------------- */
-
-/** 首次进入页面时调用：优先 localStorage，坏数据回退页面默认值 / 内置默认 */
 function loadInitialConfig(root: HTMLElement): WallpaperConfig {
 	let fallback = createDefaultConfig();
 	if (root.dataset.defaultConfig) {
@@ -653,8 +379,9 @@ function loadInitialConfig(root: HTMLElement): WallpaperConfig {
 	}
 	try {
 		const raw = localStorage.getItem(WALLPAPER_STORAGE_KEY);
-		if (raw === null) return fallback;
-		return parseConfig(raw);
+		if (raw === null || raw.trim() === "") return fallback;
+		// 损坏的 JSON 回退到页面默认值（fallback），字段损坏则由 sanitizeConfig 逐项容错
+		return sanitizeConfig(JSON.parse(raw));
 	} catch {
 		return fallback;
 	}
@@ -663,6 +390,16 @@ function loadInitialConfig(root: HTMLElement): WallpaperConfig {
 function toggleClass(button: HTMLButtonElement, active: boolean): void {
 	button.classList.toggle("is-active", active);
 	button.setAttribute("aria-pressed", String(active));
+}
+
+function setButtonGroup(
+	buttons: HTMLButtonElement[],
+	attr: string,
+	value: string,
+): void {
+	for (const button of buttons) {
+		toggleClass(button, button.dataset[attr] === value);
+	}
 }
 
 export function initWallpaperPage(): void {
@@ -678,13 +415,12 @@ export function initWallpaperPage(): void {
 
 	const els = readElements(root);
 	const canvas = els.canvas;
-	const previewCtx = canvas.getContext("2d");
-	if (!previewCtx) return;
+	if (!canvas.getContext("2d")) return;
 
 	let config: WallpaperConfig = loadInitialConfig(root);
-	let toastTimer: ReturnType<typeof setTimeout> | undefined;
+	let layout: WallpaperLayout = generateLayout(config);
 	let renderTimer: ReturnType<typeof setTimeout> | undefined;
-	const previewMeasure = measureWithContext(previewCtx);
+	let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 	const showToast = (message: string): void => {
 		els.toast.textContent = message;
@@ -699,92 +435,81 @@ export function initWallpaperPage(): void {
 		try {
 			localStorage.setItem(WALLPAPER_STORAGE_KEY, serializeConfig(config));
 		} catch {
-			// 隐私模式 / 存储配额已满：忽略，不影响当前会话
+			// 隐私模式 / 存储配额已满：忽略
 		}
 	};
 
-	const spacingLabel = (value: number): string =>
-		`${value > 0 ? "+" : ""}${value.toFixed(2)} em`;
-
-	const fillControls = (): void => {
-		els.title.value = config.title;
-		els.subtitle.value = config.subtitle;
-		els.badge.value = config.badge;
-		els.footer.value = config.footer;
-		els.iconInput.value = config.icon;
+	const syncControls = (): void => {
 		els.width.value = String(config.width);
 		els.height.value = String(config.height);
-		els.backgroundSelect.value = config.background;
-		els.weightSelect.value = String(config.titleWeight);
-		els.weightValue.textContent = String(config.titleWeight);
-		els.spacing.value = String(config.letterSpacing);
-		els.spacingValue.textContent = spacingLabel(config.letterSpacing);
-		els.toggleOutline.checked = config.outline;
-		els.toggleShadow.checked = config.shadow;
-		els.toggleBottomBar.checked = config.bottomBar;
-		els.toggleGrain.checked = config.grain;
-		els.customBackground.value = config.customColors.background;
-		els.customGlow.value = config.customColors.glow;
-		els.customAccent.value = config.customColors.accent;
-		syncDynamic();
-	};
-
-	/** 只同步动态状态与只读展示，不覆盖用户正在输入的文字，避免光标跳动 */
-	const syncDynamic = (): void => {
-		for (const button of els.presetButtons) {
-			toggleClass(button, button.dataset.preset === config.presetId);
-		}
-		for (const button of els.paletteButtons) {
-			toggleClass(button, button.dataset.palette === config.paletteId);
-		}
-		els.customColorRow.hidden = config.paletteId !== "custom";
-		for (const button of els.alignButtons) {
-			toggleClass(button, button.dataset.align === config.align);
-		}
-		for (const button of els.iconPresetButtons) {
-			toggleClass(button, button.dataset.iconPreset === config.icon);
-		}
-		els.photoClearBtn.hidden = !photoState;
-		els.photoName.textContent = photoState
-			? photoState.name
-			: "未选择背景图（使用程序化背景）";
-		els.logoClearBtn.hidden = !logoState;
-		els.logoName.textContent = logoState
-			? logoState.name
-			: "未上传 Logo（使用 emoji / 字形）";
+		setButtonGroup(els.sizeButtons, "preset", config.presetId);
+		setButtonGroup(els.paletteButtons, "palette", config.paletteId);
+		els.customPaletteRow.hidden = config.paletteId !== "custom";
+		els.customStart.value = config.customStart;
+		els.customEnd.value = config.customEnd;
+		setButtonGroup(els.backgroundButtons, "background", config.backgroundId);
+		els.customBackgroundRow.hidden = config.backgroundId !== "custom";
+		els.customBackground.value = config.customBackground;
+		setButtonGroup(els.directionButtons, "direction", config.direction);
+		setButtonGroup(els.densityButtons, "density", config.density);
+		setButtonGroup(els.weightButtons, "weightOpt", config.lineWeight);
+		els.minSize.value = String(config.minSize);
+		els.maxSize.value = String(config.maxSize);
+		els.minSizeValue.textContent = `${config.minSize} px`;
+		els.maxSizeValue.textContent = `${config.maxSize} px`;
+		els.seedInput.value = String(config.seed);
+		els.glowToggle.checked = config.glow;
+		els.particlesToggle.checked = config.particles;
 	};
 
 	const resizePreview = (): void => {
 		const frameWidth = els.previewFrame.clientWidth || 640;
-		const ratio = config.width / config.height;
-		let cssWidth = Math.max(120, Math.floor(frameWidth - 2));
-		let cssHeight = Math.round(cssWidth / ratio);
-		if (cssHeight > PREVIEW_MAX_HEIGHT) {
-			cssHeight = PREVIEW_MAX_HEIGHT;
-			cssWidth = Math.round(cssHeight * ratio);
-		}
+		const available = Math.max(160, frameWidth - 8);
+		const scale = fitPreviewScale(
+			config.width,
+			config.height,
+			available,
+			PREVIEW_MAX_HEIGHT,
+		);
+		const cssWidth = Math.max(120, Math.round(config.width * scale));
+		const cssHeight = Math.max(80, Math.round(config.height * scale));
 		const dpr = Math.min(2, window.devicePixelRatio || 1);
-		canvas.width = Math.max(32, Math.round(cssWidth * dpr));
-		canvas.height = Math.max(32, Math.round(cssHeight * dpr));
+		// 预览 canvas 不追求超过 1920 的物理宽度，绘制开销可控
+		const pixelWidth = Math.min(1920, Math.max(32, Math.round(cssWidth * dpr)));
+		const pixelHeight = Math.max(
+			32,
+			Math.round((pixelWidth * config.height) / config.width),
+		);
+		canvas.width = pixelWidth;
+		canvas.height = pixelHeight;
 		canvas.style.width = `${cssWidth}px`;
 		canvas.style.height = `${cssHeight}px`;
 	};
 
+	const updateMeta = (): void => {
+		const preset = config.presetId;
+		const presetLabel =
+			preset === "custom"
+				? "自定义尺寸"
+				: (els.sizeButtons.find((btn) => btn.dataset.preset === preset)?.dataset
+						.label ?? "自定义尺寸");
+		els.previewMeta.textContent = `${config.width} × ${config.height} · ${presetLabel} · ${layout.icons.length} 个图标`;
+	};
+
 	const render = (): void => {
-		if (canvas.width === 0 || canvas.height === 0) resizePreview();
-		drawWallpaper(previewCtx, config, previewMeasure, {
-			photo: photoState?.image ?? null,
-			logo: logoState?.image ?? null,
-		});
-		syncDynamic();
-		const preset = SIZE_PRESETS.find((item) => item.id === config.presetId);
-		els.previewMeta.textContent = `${config.width} × ${config.height} · ${preset ? preset.label : "自定义尺寸"}`;
+		layout = generateLayout(config);
+		resizePreview();
+		renderWallpaper(canvas, config, layout);
+		syncControls();
+		updateMeta();
 		persist();
+		if (els.lightbox.classList.contains("is-open")) {
+			renderLightbox();
+		}
 	};
 
 	const scheduleRender = (): void => {
-		syncDynamic();
-		els.previewMeta.textContent = `${config.width} × ${config.height} · 正在渲染…`;
+		els.previewMeta.textContent = "正在渲染…";
 		clearTimeout(renderTimer);
 		renderTimer = setTimeout(render, RENDER_DEBOUNCE_MS);
 	};
@@ -796,16 +521,37 @@ export function initWallpaperPage(): void {
 
 	const applySize = (width: number, height: number): void => {
 		update({ width, height });
-		resizePreview();
+	};
+
+	/* ---------------------------- 大图预览（灯箱） ---------------------------- */
+
+	const renderLightbox = (): void => {
+		const maxSide = Math.max(config.width, config.height);
+		const ratio = Math.min(1, LIGHTBOX_MAX_DIMENSION / maxSide);
+		const lbCanvas = els.lightboxCanvas;
+		lbCanvas.width = Math.round(config.width * ratio);
+		lbCanvas.height = Math.round(config.height * ratio);
+		renderWallpaper(lbCanvas, config, layout);
+	};
+
+	const openLightbox = (): void => {
+		layout = generateLayout(config);
+		els.lightbox.classList.add("is-open");
+		els.lightbox.setAttribute("aria-hidden", "false");
+		document.body.style.overflow = "hidden";
+		renderLightbox();
+		els.lightboxCloseBtn.focus();
+	};
+
+	const closeLightbox = (): void => {
+		if (!els.lightbox.classList.contains("is-open")) return;
+		els.lightbox.classList.remove("is-open");
+		els.lightbox.setAttribute("aria-hidden", "true");
+		document.body.style.overflow = "";
+		els.openLightboxBtn.focus();
 	};
 
 	/* ------------------------------ 事件处理 ------------------------------ */
-
-	const onTitle = (): void => update({ title: els.title.value });
-	const onSubtitle = (): void => update({ subtitle: els.subtitle.value });
-	const onBadge = (): void => update({ badge: els.badge.value });
-	const onFooter = (): void => update({ footer: els.footer.value });
-	const onIcon = (): void => update({ icon: els.iconInput.value });
 
 	const onWidthChange = (): void => {
 		const parsed = parseDimension(els.width.value);
@@ -827,171 +573,151 @@ export function initWallpaperPage(): void {
 		if (parsed !== config.height) applySize(config.width, parsed);
 	};
 
-	const onPresetClick = (event: Event): void => {
+	const onSizePresetClick = (event: Event): void => {
 		const id = (event.currentTarget as HTMLButtonElement).dataset.preset;
-		const preset = SIZE_PRESETS.find((item) => item.id === id);
-		if (!preset) return;
-		applySize(preset.width, preset.height);
-		els.width.value = String(preset.width);
-		els.height.value = String(preset.height);
+		const button = els.sizeButtons.find((btn) => btn.dataset.preset === id);
+		const width = Number(button?.dataset.width);
+		const height = Number(button?.dataset.height);
+		if (!Number.isFinite(width) || !Number.isFinite(height)) return;
+		applySize(width, height);
 	};
 
 	const onPaletteClick = (event: Event): void => {
 		const id = (event.currentTarget as HTMLButtonElement).dataset.palette;
 		if (!id) return;
 		if (id === "custom") {
-			update({ paletteId: "custom" });
+			update({
+				paletteId: "custom",
+				customStart:
+					config.paletteId === "custom"
+						? config.customStart
+						: (getPalette(config.paletteId).stops[0] ?? config.customStart),
+				customEnd:
+					config.paletteId === "custom"
+						? config.customEnd
+						: (getPalette(config.paletteId).stops.at(-1) ?? config.customEnd),
+			});
 		} else {
 			update({ paletteId: id });
 		}
 	};
 
-	const onCustomColor = (): void => {
+	const onCustomPalette = (): void => {
 		update({
 			paletteId: "custom",
-			customColors: {
-				background: els.customBackground.value,
-				glow: els.customGlow.value,
-				accent: els.customAccent.value,
-			},
+			customStart: els.customStart.value,
+			customEnd: els.customEnd.value,
 		});
 	};
 
-	const onBackground = (): void => {
+	const onBackgroundClick = (event: Event): void => {
+		const id = (event.currentTarget as HTMLButtonElement).dataset.background;
+		if (!id) return;
+		if (id === "custom") {
+			update({
+				backgroundId: "custom",
+				customBackground:
+					config.backgroundId === "custom"
+						? config.customBackground
+						: getBackground(config.backgroundId).colors[0],
+			});
+		} else {
+			update({ backgroundId: id });
+		}
+	};
+
+	const onCustomBackground = (): void => {
 		update({
-			background: els.backgroundSelect.value as WallpaperBackgroundKind,
+			backgroundId: "custom",
+			customBackground: els.customBackground.value,
 		});
 	};
 
-	const onWeight = (): void => {
-		update({ titleWeight: Number(els.weightSelect.value) });
+	const onDirectionClick = (event: Event): void => {
+		const value = (event.currentTarget as HTMLButtonElement).dataset.direction;
+		if (value === "horizontal" || value === "vertical" || value === "radial") {
+			update({ direction: value as WallpaperDirection });
+		}
 	};
 
-	const onSpacing = (): void => {
-		const value = Number(els.spacing.value);
-		els.spacingValue.textContent = spacingLabel(value);
-		update({ letterSpacing: value });
+	const onDensityClick = (event: Event): void => {
+		const value = (event.currentTarget as HTMLButtonElement).dataset.density;
+		if (value === "low" || value === "medium" || value === "high") {
+			update({ density: value as WallpaperDensity });
+		}
 	};
 
-	const onAlignClick = (event: Event): void => {
-		const align = (event.currentTarget as HTMLButtonElement).dataset.align;
-		if (align !== "left" && align !== "center") return;
-		update({ align });
+	const onWeightClick = (event: Event): void => {
+		const value = (event.currentTarget as HTMLButtonElement).dataset.weightOpt;
+		if (value === "thin" || value === "medium" || value === "thick") {
+			update({ lineWeight: value as WallpaperLineWeight });
+		}
+	};
+
+	const onMinSizeInput = (): void => {
+		const value = Number(els.minSize.value);
+		if (!Number.isFinite(value)) return;
+		const nextMax = Math.max(config.maxSize, value);
+		update({ minSize: value, maxSize: nextMax });
+	};
+
+	const onMaxSizeInput = (): void => {
+		const value = Number(els.maxSize.value);
+		if (!Number.isFinite(value)) return;
+		const nextMin = Math.min(config.minSize, value);
+		update({ minSize: nextMin, maxSize: value });
+	};
+
+	const onSeedChange = (): void => {
+		const parsed = parseSeedInput(els.seedInput.value);
+		if (parsed === null) {
+			els.seedInput.value = String(config.seed);
+			showToast("种子需为 0–4294967295 的整数");
+			return;
+		}
+		if (parsed !== config.seed) update({ seed: parsed });
 	};
 
 	const onToggle = (): void => {
 		update({
-			outline: els.toggleOutline.checked,
-			shadow: els.toggleShadow.checked,
-			bottomBar: els.toggleBottomBar.checked,
-			grain: els.toggleGrain.checked,
+			glow: els.glowToggle.checked,
+			particles: els.particlesToggle.checked,
 		});
 	};
 
-	const onIconPresetClick = (event: Event): void => {
-		const icon =
-			(event.currentTarget as HTMLButtonElement).dataset.iconPreset ?? "";
-		const next = config.icon === icon ? "" : icon;
-		els.iconInput.value = next;
-		update({ icon: next });
+	const onRandom = (): void => {
+		config = randomizeConfig(config);
+		els.seedInput.value = String(config.seed);
+		scheduleRender();
+		showToast(`已换一组：种子 ${config.seed}`);
 	};
 
 	const onReset = (): void => {
-		photoState = disposeUpload(photoState);
-		logoState = disposeUpload(logoState);
-		els.photoInput.value = "";
-		els.logoInput.value = "";
-		els.exportUrl.value = "";
 		config = createDefaultConfig();
-		fillControls();
-		resizePreview();
 		scheduleRender();
 		showToast("已恢复默认设置");
 	};
 
-	const onRandomColors = (): void => {
-		config = randomizeColors(config);
-		syncDynamic();
-		scheduleRender();
-	};
-
-	const onRandomLayout = (): void => {
-		config = randomizeLayout(config);
-		fillControls();
-		scheduleRender();
-	};
-
-	const acceptImage = async (
-		input: HTMLInputElement,
-		apply: (uploaded: UploadedImage) => void,
-	): Promise<void> => {
-		const file = input.files?.[0];
-		if (!file) return;
-		if (!file.type.startsWith("image/")) {
-			showToast("请选择图片文件");
-			input.value = "";
-			return;
-		}
-		if (file.size > PHOTO_MAX_BYTES) {
-			showToast("图片过大，请控制在 12MB 以内");
-			input.value = "";
-			return;
-		}
-		try {
-			apply(await loadImageFile(file));
-			scheduleRender();
-		} catch {
-			showToast("图片无法解析，换一张试试");
-			input.value = "";
-		}
-	};
-
-	const onPhotoChange = (): void => {
-		void acceptImage(els.photoInput, (uploaded) => {
-			photoState = disposeUpload(photoState);
-			photoState = uploaded;
-			showToast("已应用背景图");
-		});
-	};
-
-	const onPhotoClear = (): void => {
-		photoState = disposeUpload(photoState);
-		els.photoInput.value = "";
-		scheduleRender();
-	};
-
-	const onLogoChange = (): void => {
-		void acceptImage(els.logoInput, (uploaded) => {
-			logoState = disposeUpload(logoState);
-			logoState = uploaded;
-			showToast("已应用 Logo");
-		});
-	};
-
-	const onLogoClear = (): void => {
-		logoState = disposeUpload(logoState);
-		els.logoInput.value = "";
-		scheduleRender();
-	};
-
 	const onDownload = (mime: "image/png" | "image/webp"): void => {
+		const extension = mime === "image/webp" ? "webp" : "png";
 		const exportCanvas = document.createElement("canvas");
 		exportCanvas.width = config.width;
 		exportCanvas.height = config.height;
-		const ctx = exportCanvas.getContext("2d");
-		if (!ctx) return;
-		drawWallpaper(ctx, config, measureWithContext(ctx), {
-			photo: photoState?.image ?? null,
-			logo: logoState?.image ?? null,
-		});
-		const extension = mime === "image/webp" ? "webp" : "png";
+		// 导出时按当前配置重新计算布局，确保与预览一致
+		renderWallpaper(exportCanvas, config, generateLayout(config));
+		els.downloadPngBtn.disabled = true;
+		els.downloadWebpBtn.disabled = true;
 		exportCanvas.toBlob(
 			(blob) => {
+				els.downloadPngBtn.disabled = false;
+				els.downloadWebpBtn.disabled = false;
 				if (!blob) {
 					showToast("导出失败，请重试");
 					return;
 				}
-				const fileName = buildFileName(config, { extension });
+				// 浏览器不支持 WebP 时 toBlob 会回退成 PNG
+				const finalExt = blob.type === "image/png" ? "png" : extension;
+				const fileName = buildFileName(config, finalExt as "png" | "webp");
 				const url = URL.createObjectURL(blob);
 				const link = document.createElement("a");
 				link.href = url;
@@ -1000,32 +726,37 @@ export function initWallpaperPage(): void {
 				document.body.appendChild(link);
 				link.click();
 				link.remove();
-				setTimeout(() => URL.revokeObjectURL(url), 1000);
+				setTimeout(() => URL.revokeObjectURL(url), 1500);
 				showToast(`已生成 ${fileName}`);
 			},
 			mime,
-			0.92,
+			mime === "image/webp" ? 0.92 : undefined,
 		);
 	};
 
 	const onDownloadPng = (): void => onDownload("image/png");
 	const onDownloadWebp = (): void => onDownload("image/webp");
 
-	const copySnippet = (kind: keyof ExportSnippets, label: string): void => {
-		const snippets = buildExportSnippets(config, els.exportUrl.value);
-		void copyText(snippets[kind]).then((ok) => {
-			showToast(ok ? `已复制${label}` : "复制失败，请手动选择复制");
-		});
+	const onPreviewClick = (): void => openLightbox();
+	const onPreviewKeyDown = (event: Event): void => {
+		const key = (event as KeyboardEvent).key;
+		if (key === "Enter" || key === " ") {
+			event.preventDefault();
+			openLightbox();
+		}
 	};
-	const onCopyMarkdown = (): void =>
-		copySnippet("markdown", " Markdown 图片语法");
-	const onCopyFrontmatter = (): void =>
-		copySnippet("frontmatter", " frontmatter image 字段");
-	const onCopyHtml = (): void => copySnippet("html", " HTML 图片标签");
+
+	const onKeyDown = (event: Event): void => {
+		if (
+			(event as KeyboardEvent).key === "Escape" &&
+			els.lightbox.classList.contains("is-open")
+		) {
+			closeLightbox();
+		}
+	};
 
 	const onFrameResize = (): void => {
 		if (!els.previewFrame.isConnected) return;
-		resizePreview();
 		render();
 	};
 
@@ -1041,62 +772,54 @@ export function initWallpaperPage(): void {
 		disposers.push(() => target.removeEventListener(type, handler));
 	};
 
-	listen(els.title, "input", onTitle);
-	listen(els.subtitle, "input", onSubtitle);
-	listen(els.badge, "input", onBadge);
-	listen(els.footer, "input", onFooter);
-	listen(els.iconInput, "input", onIcon);
 	listen(els.width, "change", onWidthChange);
 	listen(els.height, "change", onHeightChange);
-	for (const button of els.presetButtons) {
-		listen(button, "click", onPresetClick);
+	for (const button of els.sizeButtons) {
+		listen(button, "click", onSizePresetClick);
 	}
 	for (const button of els.paletteButtons) {
 		listen(button, "click", onPaletteClick);
 	}
-	for (const input of [
-		els.customBackground,
-		els.customGlow,
-		els.customAccent,
-	]) {
-		listen(input, "input", onCustomColor);
-		listen(input, "change", onCustomColor);
+	for (const input of [els.customStart, els.customEnd]) {
+		listen(input, "input", onCustomPalette);
+		listen(input, "change", onCustomPalette);
 	}
-	listen(els.backgroundSelect, "change", onBackground);
-	listen(els.weightSelect, "change", onWeight);
-	listen(els.spacing, "input", onSpacing);
-	for (const button of els.alignButtons) {
-		listen(button, "click", onAlignClick);
+	for (const button of els.backgroundButtons) {
+		listen(button, "click", onBackgroundClick);
 	}
-	for (const input of [
-		els.toggleOutline,
-		els.toggleShadow,
-		els.toggleBottomBar,
-		els.toggleGrain,
-	]) {
-		listen(input, "change", onToggle);
+	listen(els.customBackground, "input", onCustomBackground);
+	listen(els.customBackground, "change", onCustomBackground);
+	for (const button of els.directionButtons) {
+		listen(button, "click", onDirectionClick);
 	}
-	for (const button of els.iconPresetButtons) {
-		listen(button, "click", onIconPresetClick);
+	for (const button of els.densityButtons) {
+		listen(button, "click", onDensityClick);
 	}
-	listen(els.randomColorsBtn, "click", onRandomColors);
-	listen(els.randomLayoutBtn, "click", onRandomLayout);
+	for (const button of els.weightButtons) {
+		listen(button, "click", onWeightClick);
+	}
+	listen(els.minSize, "input", onMinSizeInput);
+	listen(els.maxSize, "input", onMaxSizeInput);
+	listen(els.seedInput, "change", onSeedChange);
+	listen(els.glowToggle, "change", onToggle);
+	listen(els.particlesToggle, "change", onToggle);
+	listen(els.randomBtn, "click", onRandom);
 	listen(els.resetBtn, "click", onReset);
 	listen(els.downloadPngBtn, "click", onDownloadPng);
 	listen(els.downloadWebpBtn, "click", onDownloadWebp);
-	listen(els.photoInput, "change", onPhotoChange);
-	listen(els.photoClearBtn, "click", onPhotoClear);
-	listen(els.logoInput, "change", onLogoChange);
-	listen(els.logoClearBtn, "click", onLogoClear);
-	listen(els.copyMarkdownBtn, "click", onCopyMarkdown);
-	listen(els.copyFrontmatterBtn, "click", onCopyFrontmatter);
-	listen(els.copyHtmlBtn, "click", onCopyHtml);
+	listen(els.openLightboxBtn, "click", openLightbox);
+	listen(els.previewFrame, "click", onPreviewClick);
+	listen(els.previewFrame, "keydown", onPreviewKeyDown);
+	listen(els.lightboxCloseBtn, "click", closeLightbox);
+	listen(els.lightbox, "click", (event) => {
+		if (event.target === els.lightbox) closeLightbox();
+	});
+	listen(document, "keydown", onKeyDown);
 
 	let resizeObserver: ResizeObserver | null = null;
 	if (typeof ResizeObserver !== "undefined") {
 		let firstObserve = true;
 		resizeObserver = new ResizeObserver(() => {
-			// ResizeObserver 创建时会立刻触发一次，初始渲染已在下方完成，跳过首条
 			if (firstObserve) {
 				firstObserve = false;
 				return;
@@ -1113,21 +836,20 @@ export function initWallpaperPage(): void {
 		resizeObserver?.disconnect();
 		for (const dispose of disposers) dispose();
 		disposers.length = 0;
-		photoState = disposeUpload(photoState);
-		logoState = disposeUpload(logoState);
+		if (els.lightbox.classList.contains("is-open")) {
+			document.body.style.overflow = "";
+		}
 		delete els.root.dataset.ready;
 		if (activeMount?.root === root) activeMount = null;
 	};
 
-	fillControls();
-	resizePreview();
 	render();
 	els.root.dataset.ready = "true";
 
 	activeMount = { root, cleanup };
 }
 
-/* Swup 离开页面时清理上一页留下的监听与图片对象 */
+/* Swup 离开页面时清理上一页留下的监听 */
 function bindSwupCleanup(): void {
 	window.swup?.hooks?.on("visit:start", () => {
 		activeMount?.cleanup();
