@@ -1,11 +1,12 @@
 ---
 import MainGridLayout from "@layouts/MainGridLayout.astro";
 import {
-	BACKGROUND_OPTIONS,
-	ICON_PRESETS,
+	BACKGROUND_PRESETS,
+	DENSITY_OPTIONS,
+	DIRECTION_OPTIONS,
+	LINE_WEIGHT_OPTIONS,
 	PALETTES,
 	SIZE_PRESETS,
-	WEIGHT_OPTIONS,
 	createDefaultConfig,
 } from "@utils/wallpaper-core";
 import { Icon } from "astro-icon/components";
@@ -14,11 +15,14 @@ import { Icon } from "astro-icon/components";
 // （会优先恢复 localStorage 里上次的配置）。
 const defaultConfig = createDefaultConfig();
 const defaultJson = JSON.stringify(defaultConfig);
+const customPalette = {
+	stops: [defaultConfig.customStart, defaultConfig.customEnd],
+};
 ---
 
 <MainGridLayout
-	title="封面 / 壁纸生成器"
-	description="纯前端生成 TG 风格封面与壁纸：自定义标题、配色、尺寸与背景，实时预览并导出 PNG / WebP。"
+	title="TG 涂鸦壁纸生成器"
+	description="纯前端生成 Telegram 风格的线稿涂鸦壁纸：深色底 + 青绿到粉的渐变描边图标，可调配色、底色、方向、密度与种子，实时预览并导出原分辨率 PNG / WebP。"
 >
 	<div id="wallpaper-page" class="space-y-4" data-default-config={defaultJson}>
 		<header class="card-base wp-panel p-6 md:p-8">
@@ -29,10 +33,11 @@ const defaultJson = JSON.stringify(defaultConfig);
 					<Icon name="material-symbols:wallpaper-rounded" class="text-[1.6rem]" />
 				</div>
 				<div class="min-w-0">
-					<h1 class="text-2xl font-black text-90">封面 / 壁纸生成器</h1>
+					<h1 class="text-2xl font-black text-90">TG 涂鸦壁纸生成器</h1>
 					<p class="mt-1 text-sm leading-relaxed text-50">
-						深色模糊底图 + 超大粗体标题 + 高饱和光晕的 TG 风格海报，全部在浏览器本地用 Canvas 生成，
-						不上传、不依赖外部接口。填好文字、选尺寸与配色，下载原分辨率 PNG 或 WebP 就能直接用。
+						深炭黑底 + 大量单线描边涂鸦小图标 + 青绿 → 蓝 → 紫 → 粉的渐变色线条，Telegram
+						聊天壁纸那种感觉。全部在浏览器本地用 Canvas 生成，不上传、不依赖外部接口；改任意参数实时重绘，下载原分辨率
+						PNG / WebP 即可使用。
 					</p>
 				</div>
 			</div>
@@ -46,19 +51,29 @@ const defaultJson = JSON.stringify(defaultConfig);
 				<div class="mb-3 flex flex-wrap items-center justify-between gap-2">
 					<h2 class="text-base font-bold text-90">实时预览</h2>
 					<span id="wp-preview-meta" class="font-mono text-xs text-50">
-						{defaultConfig.width} × {defaultConfig.height}
+						{defaultConfig.width} × {defaultConfig.height} · 桌面壁纸
 					</span>
 				</div>
 
-				<div id="wp-preview-frame" class="wp-preview-frame">
+				<div
+					id="wp-preview-frame"
+					class="wp-preview-frame"
+					role="button"
+					tabindex="0"
+					aria-label="点击查看大图"
+				>
 					<canvas
 						id="wp-canvas"
 						width="960"
-						height="320"
+						height="540"
 						role="img"
-						aria-label="封面预览图"
+						aria-label="TG 涂鸦壁纸预览图"
 					></canvas>
 				</div>
+				<p class="mt-2 text-xs leading-5 text-50">
+					点击预览图可查看大图；下载时按所选的原分辨率输出，文件名形如
+					<code class="wp-code">tg-wallpaper-&lt;seed&gt;.png</code>。
+				</p>
 
 				<div class="mt-4 flex flex-wrap items-center gap-2">
 					<button id="wp-download-png" type="button" class="wp-primary">
@@ -69,13 +84,13 @@ const defaultJson = JSON.stringify(defaultConfig);
 						<Icon name="material-symbols:download-rounded" class="text-[1.1rem]" />
 						下载 WebP
 					</button>
-					<button id="wp-random-colors" type="button" class="wp-btn">
-						<Icon name="material-symbols:palette" class="text-[1.1rem]" />
-						随机配色
+					<button id="wp-open-lightbox" type="button" class="wp-btn">
+						<Icon name="material-symbols:zoom-in-rounded" class="text-[1.1rem]" />
+						查看大图
 					</button>
-					<button id="wp-random-layout" type="button" class="wp-btn">
+					<button id="wp-random" type="button" class="wp-btn">
 						<Icon name="material-symbols:shuffle-rounded" class="text-[1.1rem]" />
-						随机布局
+						随机
 					</button>
 					<button id="wp-reset" type="button" class="wp-btn">
 						<Icon name="material-symbols:refresh-rounded" class="text-[1.1rem]" />
@@ -83,146 +98,12 @@ const defaultJson = JSON.stringify(defaultConfig);
 					</button>
 				</div>
 				<p class="mt-2 text-xs leading-5 text-50">
-					下载时按所选的原分辨率输出；配置会自动记在本地浏览器，下次打开自动恢复。
+					「随机」会同时换一组种子、配色、底色与渐变方向；配置自动记在本地浏览器，下次打开自动恢复。
 				</p>
-
-				<div class="wp-export mt-4 rounded-xl border border-black/10 p-3 dark:border-white/10">
-					<label for="wp-export-url" class="wp-label">图床地址（可选）</label>
-					<input
-						id="wp-export-url"
-						type="url"
-						class="wp-input mt-1.5"
-						placeholder="上传图床后粘贴图片 URL，用来生成下面要复制的片段"
-						autocomplete="off"
-						spellcheck="false"
-					/>
-					<div class="mt-2 flex flex-wrap gap-2">
-						<button id="wp-copy-markdown" type="button" class="wp-btn wp-btn-sm">
-							<Icon name="material-symbols:content-copy-outline-rounded" class="text-[1rem]" />
-							复制 Markdown 图片
-						</button>
-						<button id="wp-copy-frontmatter" type="button" class="wp-btn wp-btn-sm">
-							<Icon name="material-symbols:content-copy-outline-rounded" class="text-[1rem]" />
-							复制 frontmatter
-						</button>
-						<button id="wp-copy-html" type="button" class="wp-btn wp-btn-sm">
-							<Icon name="material-symbols:content-copy-outline-rounded" class="text-[1rem]" />
-							复制 HTML
-						</button>
-					</div>
-					<p class="mt-2 text-xs leading-5 text-50">
-						生成的是 <code class="wp-code">![标题](地址)</code> / <code class="wp-code">image: 地址</code>
-						片段，图片本身需要先传到图床。
-					</p>
-				</div>
 			</section>
 
 			{/* 右列：控件 */}
 			<aside class="min-w-0 space-y-4">
-				<section class="card-base wp-panel p-4 md:p-5">
-					<h2 class="wp-section-title">
-						<Icon name="material-symbols:text-fields-rounded" class="text-[1.15rem] text-[var(--primary)]" />
-						文字内容
-					</h2>
-
-					<div class="mt-3 space-y-3">
-						<div>
-							<label for="wp-title" class="wp-label">主标题</label>
-							<textarea
-								id="wp-title"
-								class="wp-input mt-1.5 wp-textarea"
-								rows="2"
-								maxlength="80"
-								placeholder="支持中英文，回车或 / 可手动断行"
-							>{defaultConfig.title}</textarea>
-						</div>
-						<div>
-							<label for="wp-subtitle" class="wp-label">副标题</label>
-							<input
-								id="wp-subtitle"
-								type="text"
-								class="wp-input mt-1.5"
-								maxlength="120"
-								value={defaultConfig.subtitle}
-								placeholder="一两句话介绍（可留空）"
-							/>
-						</div>
-						<div class="grid grid-cols-2 gap-3">
-							<div>
-								<label for="wp-badge" class="wp-label">小标签</label>
-								<input
-									id="wp-badge"
-									type="text"
-									class="wp-input mt-1.5"
-									maxlength="24"
-									value={defaultConfig.badge}
-									placeholder="如 ★ 全站推荐"
-								/>
-							</div>
-							<div>
-								<label for="wp-footer" class="wp-label">底栏文字</label>
-								<input
-									id="wp-footer"
-									type="text"
-									class="wp-input mt-1.5"
-									maxlength="60"
-									value={defaultConfig.footer}
-									placeholder="如 网址 · 2026"
-								/>
-							</div>
-						</div>
-
-						<div>
-							<label for="wp-icon" class="wp-label">图标 / Emoji</label>
-							<div class="mt-1.5 flex items-center gap-2">
-								<input
-									id="wp-icon"
-									type="text"
-									class="wp-input flex-1"
-									maxlength="8"
-									value={defaultConfig.icon}
-									placeholder="留空则不显示图标"
-								/>
-							</div>
-							<div class="mt-2 flex flex-wrap gap-1.5">
-								{
-									ICON_PRESETS.map((icon) => (
-										<button
-											type="button"
-											class:list={["wp-icon-chip", { "is-active": icon === defaultConfig.icon }]}
-											data-icon-preset={icon}
-											aria-label={`使用图标 ${icon}`}
-											aria-pressed={icon === defaultConfig.icon ? "true" : "false"}
-										>
-											{icon}
-										</button>
-									))
-								}
-							</div>
-							<p class="mt-1.5 text-xs leading-5 text-50">
-								点击同款图标可取消；上传 Logo 后会优先显示 Logo。
-							</p>
-						</div>
-
-						<div>
-							<span class="wp-label">Logo 图片</span>
-							<div class="mt-1.5 flex flex-wrap items-center gap-2">
-								<label for="wp-logo" class="wp-btn wp-btn-sm cursor-pointer">
-									<Icon name="material-symbols:upload-rounded" class="text-[1rem]" />
-									上传 Logo
-								</label>
-								<input id="wp-logo" type="file" accept="image/*" class="wp-file-input" />
-								<button id="wp-logo-clear" type="button" class="wp-btn wp-btn-sm" hidden>
-									清除
-								</button>
-							</div>
-							<p id="wp-logo-name" class="mt-1.5 truncate text-xs text-50">
-								未上传 Logo（使用 emoji / 字形）
-							</p>
-						</div>
-					</div>
-				</section>
-
 				<section class="card-base wp-panel p-4 md:p-5">
 					<h2 class="wp-section-title">
 						<Icon name="material-symbols:aspect-ratio-rounded" class="text-[1.15rem] text-[var(--primary)]" />
@@ -236,6 +117,9 @@ const defaultJson = JSON.stringify(defaultConfig);
 									type="button"
 									class:list={["wp-preset", { "is-active": preset.id === defaultConfig.presetId }]}
 									data-preset={preset.id}
+									data-width={preset.width}
+									data-height={preset.height}
+									data-label={preset.label}
 									aria-pressed={preset.id === defaultConfig.presetId ? "true" : "false"}
 								>
 									<span class="wp-preset-label">{preset.label}</span>
@@ -254,7 +138,7 @@ const defaultJson = JSON.stringify(defaultConfig);
 								id="wp-width"
 								type="number"
 								class="wp-input mt-1.5"
-								min="64"
+								min="320"
 								max="4096"
 								step="1"
 								value={String(defaultConfig.width)}
@@ -266,20 +150,20 @@ const defaultJson = JSON.stringify(defaultConfig);
 								id="wp-height"
 								type="number"
 								class="wp-input mt-1.5"
-								min="64"
+								min="320"
 								max="4096"
 								step="1"
 								value={String(defaultConfig.height)}
 							/>
 						</div>
 					</div>
-					<p class="mt-1.5 text-xs leading-5 text-50">范围 64–4096 px，修改后自动切换为自定义尺寸。</p>
+					<p class="mt-1.5 text-xs leading-5 text-50">范围 320–4096 px，修改后自动切换为自定义尺寸。</p>
 				</section>
 
 				<section class="card-base wp-panel p-4 md:p-5">
 					<h2 class="wp-section-title">
 						<Icon name="material-symbols:palette" class="text-[1.15rem] text-[var(--primary)]" />
-						配色与背景
+						线条渐变配色
 					</h2>
 
 					<div class="mt-3 grid grid-cols-2 gap-2">
@@ -293,7 +177,7 @@ const defaultJson = JSON.stringify(defaultConfig);
 								>
 									<span
 										class="wp-swatch"
-										style={`background: linear-gradient(135deg, ${palette.background[0]}, ${palette.background[1]} 45%, ${palette.glow[0]} 75%, ${palette.glow[1]})`}
+										style={`background: linear-gradient(135deg, ${palette.stops.join(", ")})`}
 									></span>
 									<span class="wp-palette-name">{palette.name}</span>
 								</button>
@@ -302,149 +186,197 @@ const defaultJson = JSON.stringify(defaultConfig);
 						<button type="button" class="wp-palette" data-palette="custom" aria-pressed="false">
 							<span
 								class="wp-swatch wp-swatch-custom"
-								style={`background: conic-gradient(from 0deg, #ff5a1f, #a3f019, #22d3a5, #4f6bff, #b34dff, #ff4fb8, #ff5a1f)`}
+								style={`background: linear-gradient(135deg, ${customPalette.stops.join(", ")})`}
 							></span>
-							<span class="wp-palette-name">自定义取色</span>
+							<span class="wp-palette-name">自定义起止色</span>
 						</button>
 					</div>
 
-					<div id="wp-custom-colors" class="mt-3 grid grid-cols-3 gap-2" hidden>
+					<div id="wp-custom-palette" class="mt-3 grid grid-cols-2 gap-2" hidden>
 						<label class="wp-color-field">
-							<span>底色</span>
-							<input id="wp-custom-bg" type="color" value={defaultConfig.customColors.background} />
+							<span>起始色</span>
+							<input id="wp-custom-start" type="color" value={defaultConfig.customStart} />
 						</label>
 						<label class="wp-color-field">
-							<span>光晕</span>
-							<input id="wp-custom-glow" type="color" value={defaultConfig.customColors.glow} />
-						</label>
-						<label class="wp-color-field">
-							<span>强调</span>
-							<input id="wp-custom-accent" type="color" value={defaultConfig.customColors.accent} />
+							<span>结束色</span>
+							<input id="wp-custom-end" type="color" value={defaultConfig.customEnd} />
 						</label>
 					</div>
 
 					<div class="mt-3">
-						<label for="wp-background" class="wp-label">背景纹理</label>
-						<select id="wp-background" class="wp-select mt-1.5">
+						<span class="wp-label">渐变方向</span>
+						<div class="mt-1.5 flex gap-2" role="group" aria-label="渐变方向">
 							{
-								BACKGROUND_OPTIONS.map((option) => (
-									<option value={option.id} selected={option.id === defaultConfig.background}>
-										{option.label} · {option.description}
-									</option>
+								DIRECTION_OPTIONS.map((option) => (
+									<button
+										type="button"
+										class:list={["wp-chip flex-1", { "is-active": option.id === defaultConfig.direction }]}
+										data-direction={option.id}
+										aria-pressed={option.id === defaultConfig.direction ? "true" : "false"}
+									>
+										{option.label}
+									</button>
 								))
 							}
-						</select>
+						</div>
+					</div>
+				</section>
+
+				<section class="card-base wp-panel p-4 md:p-5">
+					<h2 class="wp-section-title">
+						<Icon name="material-symbols:brightness-4-outline-rounded" class="text-[1.15rem] text-[var(--primary)]" />
+						背景底色
+					</h2>
+
+					<div class="mt-3 grid grid-cols-2 gap-2">
+						{
+							BACKGROUND_PRESETS.map((preset) => (
+								<button
+									type="button"
+									class:list={["wp-palette", { "is-active": preset.id === defaultConfig.backgroundId }]}
+									data-background={preset.id}
+									aria-pressed={preset.id === defaultConfig.backgroundId ? "true" : "false"}
+								>
+									<span
+										class="wp-swatch"
+										style={`background: linear-gradient(135deg, ${preset.colors[0]}, ${preset.colors[1]})`}
+									></span>
+									<span class="wp-palette-name">{preset.name}</span>
+								</button>
+							))
+						}
+						<button type="button" class="wp-palette" data-background="custom" aria-pressed="false">
+							<span
+								class="wp-swatch wp-swatch-custom"
+								style="background: conic-gradient(from 0deg, #0f141b, #102440, #241840, #f6f1e7, #0f141b)"
+							></span>
+							<span class="wp-palette-name">自定义底色</span>
+						</button>
 					</div>
 
-					<div class="mt-3">
-						<span class="wp-label">背景图片</span>
-						<div class="mt-1.5 flex flex-wrap items-center gap-2">
-							<label for="wp-photo" class="wp-btn wp-btn-sm cursor-pointer">
-								<Icon name="material-symbols:image-outline-rounded" class="text-[1rem]" />
-								上传背景图
-							</label>
-							<input id="wp-photo" type="file" accept="image/*" class="wp-file-input" />
-							<button id="wp-photo-clear" type="button" class="wp-btn wp-btn-sm" hidden>
-								清除
-							</button>
-						</div>
-						<p id="wp-photo-name" class="mt-1.5 truncate text-xs text-50">
-							未选择背景图（使用程序化背景）
-						</p>
-						<p class="mt-1 text-xs leading-5 text-50">
-							本地上传，只在浏览器里读取，不会离开这台设备；会自动压暗并轻度模糊。
-						</p>
+					<div id="wp-custom-bg-row" class="mt-3" hidden>
+						<label class="wp-color-field">
+							<span>自定义底色</span>
+							<input id="wp-custom-bg" type="color" value={defaultConfig.customBackground} />
+						</label>
 					</div>
 				</section>
 
 				<section class="card-base wp-panel p-4 md:p-5">
 					<h2 class="wp-section-title">
 						<Icon name="material-symbols:tune-rounded" class="text-[1.15rem] text-[var(--primary)]" />
-						文字样式
+						涂鸦布局
 					</h2>
 
 					<div class="mt-3 grid grid-cols-2 gap-3">
 						<div>
-							<label for="wp-weight" class="wp-label">
-								标题字重
-								<span id="wp-weight-value" class="ml-1 font-mono text-[var(--primary)]">
-									{defaultConfig.titleWeight}
-								</span>
-							</label>
-							<select id="wp-weight" class="wp-select mt-1.5">
+							<span class="wp-label">密度</span>
+							<div class="mt-1.5 flex gap-2" role="group" aria-label="图标密度">
 								{
-									WEIGHT_OPTIONS.map((weight) => (
-										<option value={String(weight)} selected={weight === defaultConfig.titleWeight}>
-											{weight} {weight >= 800 ? "超粗" : weight >= 700 ? "粗体" : "中等"}
-										</option>
+									DENSITY_OPTIONS.map((option) => (
+										<button
+											type="button"
+											class:list={["wp-chip flex-1", { "is-active": option.id === defaultConfig.density }]}
+											data-density={option.id}
+											aria-pressed={option.id === defaultConfig.density ? "true" : "false"}
+										>
+											{option.label}
+										</button>
 									))
 								}
-							</select>
+							</div>
 						</div>
 						<div>
-							<span class="wp-label">对齐</span>
-							<div class="mt-1.5 flex gap-2" role="group" aria-label="文字对齐方式">
-								<button
-									type="button"
-									class:list={["wp-chip flex-1", { "is-active": defaultConfig.align === "left" }]}
-									data-align="left"
-									aria-pressed={defaultConfig.align === "left" ? "true" : "false"}
-								>
-									左对齐
-								</button>
-								<button
-									type="button"
-									class="wp-chip flex-1"
-									data-align="center"
-									aria-pressed="false"
-								>
-									居中
-								</button>
+							<span class="wp-label">线宽</span>
+							<div class="mt-1.5 flex gap-2" role="group" aria-label="图标线宽">
+								{
+									LINE_WEIGHT_OPTIONS.map((option) => (
+										<button
+											type="button"
+											class:list={["wp-chip flex-1", { "is-active": option.id === defaultConfig.lineWeight }]}
+											data-weight-opt={option.id}
+											aria-pressed={option.id === defaultConfig.lineWeight ? "true" : "false"}
+										>
+											{option.label}
+										</button>
+									))
+								}
 							</div>
 						</div>
 					</div>
 
+					<div class="mt-3 grid grid-cols-2 gap-3">
+						<div>
+							<label for="wp-min-size" class="wp-label">
+								最小图标
+								<span id="wp-min-size-value" class="ml-1 font-mono text-[var(--primary)]">22 px</span>
+							</label>
+							<input
+								id="wp-min-size"
+								type="range"
+								class="wp-range mt-2"
+								min="12"
+								max="120"
+								step="2"
+								value={String(defaultConfig.minSize)}
+							/>
+						</div>
+						<div>
+							<label for="wp-max-size" class="wp-label">
+								最大图标
+								<span id="wp-max-size-value" class="ml-1 font-mono text-[var(--primary)]">72 px</span>
+							</label>
+							<input
+								id="wp-max-size"
+								type="range"
+								class="wp-range mt-2"
+								min="16"
+								max="160"
+								step="2"
+								value={String(defaultConfig.maxSize)}
+							/>
+						</div>
+					</div>
+
 					<div class="mt-3">
-						<label for="wp-spacing" class="wp-label">
-							字距
-							<span id="wp-spacing-value" class="ml-1 font-mono text-[var(--primary)]">0.00 em</span>
-						</label>
+						<label for="wp-seed" class="wp-label">随机种子（同一种子布局可复现）</label>
 						<input
-							id="wp-spacing"
-							type="range"
-							class="wp-range mt-2"
-							min="-0.05"
-							max="0.25"
-							step="0.01"
-							value={String(defaultConfig.letterSpacing)}
+							id="wp-seed"
+							type="number"
+							class="wp-input mt-1.5 font-mono"
+							min="0"
+							max="4294967295"
+							step="1"
+							value={String(defaultConfig.seed)}
 						/>
 					</div>
 
 					<div class="mt-3 grid grid-cols-2 gap-2">
 						<label class="wp-check">
-							<input id="wp-outline" type="checkbox" checked={defaultConfig.outline} />
-							<span>标题描边</span>
+							<input id="wp-glow" type="checkbox" checked={defaultConfig.glow} />
+							<span>线条柔光</span>
 						</label>
 						<label class="wp-check">
-							<input id="wp-shadow" type="checkbox" checked={defaultConfig.shadow} />
-							<span>标题投影</span>
-						</label>
-						<label class="wp-check">
-							<input id="wp-bottom-bar" type="checkbox" checked={defaultConfig.bottomBar} />
-							<span>底栏渐变条</span>
-						</label>
-						<label class="wp-check">
-							<input id="wp-grain" type="checkbox" checked={defaultConfig.grain} />
-							<span>颗粒噪点</span>
+							<input id="wp-particles" type="checkbox" checked={defaultConfig.particles} />
+							<span>小点 / 星星点缀</span>
 						</label>
 					</div>
-				</section>
 
-				<p class="px-1 text-xs leading-5 text-50">
-					标题会自动断行并缩放；长标题建议少写字或在合适位置用回车断行。Emoji 与中文占位字体来自系统，
-					不同设备字形略有差异属于正常现象。
-				</p>
+					<p class="mt-3 text-xs leading-5 text-50">
+						图标全部为手绘 24×24 SVG 线稿（只描边不填充），随机旋转 ±25°、随机大小，底部留白约 1/6。
+					</p>
+				</section>
 			</aside>
+		</div>
+
+		{/* 大图灯箱 */}
+		<div id="wp-lightbox" class="wp-lightbox" role="dialog" aria-modal="true" aria-label="壁纸大图预览" aria-hidden="true">
+			<button id="wp-lightbox-close" type="button" class="wp-lightbox-close" aria-label="关闭大图">
+				<Icon name="material-symbols:close-rounded" class="text-[1.6rem]" />
+			</button>
+			<div class="wp-lightbox-inner">
+				<canvas id="wp-lightbox-canvas" width="1200" height="675"></canvas>
+			</div>
 		</div>
 
 		<div id="wp-toast" class="wp-toast" role="status" aria-live="polite"></div>
@@ -478,6 +410,7 @@ const defaultJson = JSON.stringify(defaultConfig);
 			repeating-conic-gradient(rgba(0, 0, 0, 0.045) 0% 25%, transparent 0% 50%) 50% / 20px 20px,
 			rgba(0, 0, 0, 0.02);
 		padding: 0.5rem;
+		cursor: zoom-in;
 	}
 
 	:root.dark .wp-preview-frame {
@@ -554,33 +487,6 @@ const defaultJson = JSON.stringify(defaultConfig);
 		box-shadow: 0 0 0 2px color-mix(in oklch, var(--primary) 24%, transparent);
 	}
 
-	.wp-textarea {
-		resize: vertical;
-		min-height: 3.4rem;
-		font-weight: 700;
-	}
-
-	.wp-select option {
-		background: #fff;
-		color: #111;
-	}
-
-	:root.dark .wp-select option {
-		background: #232326;
-		color: #f2f2f2;
-	}
-
-	.wp-file-input {
-		position: absolute;
-		width: 1px;
-		height: 1px;
-		overflow: hidden;
-		clip: rect(0 0 0 0);
-		white-space: nowrap;
-		opacity: 0;
-		pointer-events: none;
-	}
-
 	.wp-btn {
 		display: inline-flex;
 		align-items: center;
@@ -612,19 +518,18 @@ const defaultJson = JSON.stringify(defaultConfig);
 		transform: scale(0.97);
 	}
 
+	.wp-btn:disabled {
+		opacity: 0.55;
+		cursor: wait;
+	}
+
 	.wp-btn:focus-visible,
 	.wp-primary:focus-visible,
 	.wp-chip:focus-visible,
 	.wp-preset:focus-visible,
-	.wp-palette:focus-visible,
-	.wp-icon-chip:focus-visible {
+	.wp-palette:focus-visible {
 		outline: none;
 		box-shadow: 0 0 0 2px var(--primary);
-	}
-
-	.wp-btn-sm {
-		padding: 0.32rem 0.6rem;
-		font-size: 0.74rem;
 	}
 
 	.wp-primary {
@@ -653,6 +558,11 @@ const defaultJson = JSON.stringify(defaultConfig);
 
 	.wp-primary:active {
 		transform: scale(0.97);
+	}
+
+	.wp-primary:disabled {
+		opacity: 0.7;
+		cursor: wait;
 	}
 
 	.wp-chip {
@@ -774,40 +684,18 @@ const defaultJson = JSON.stringify(defaultConfig);
 		box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);
 	}
 
+	.wp-swatch-custom {
+		border: 1px dashed rgba(0, 0, 0, 0.35);
+	}
+
+	:root.dark .wp-swatch-custom {
+		border-color: rgba(255, 255, 255, 0.5);
+	}
+
 	.wp-palette-name {
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-
-	.wp-icon-chip {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 2rem;
-		height: 2rem;
-		border-radius: 0.5rem;
-		border: 1px solid rgba(0, 0, 0, 0.1);
-		background: rgba(0, 0, 0, 0.025);
-		font-size: 1rem;
-		line-height: 1;
-		transition: border-color 0.15s, background-color 0.15s, transform 0.1s;
-	}
-
-	:root.dark .wp-icon-chip {
-		border-color: rgba(255, 255, 255, 0.12);
-		background: rgba(255, 255, 255, 0.05);
-	}
-
-	.wp-icon-chip:hover {
-		border-color: var(--primary);
-		transform: translateY(-1px);
-	}
-
-	.wp-icon-chip.is-active {
-		border-color: var(--primary);
-		background: color-mix(in oklch, var(--primary) 18%, transparent);
-		box-shadow: 0 0 0 1px var(--primary);
 	}
 
 	.wp-color-field {
@@ -879,11 +767,68 @@ const defaultJson = JSON.stringify(defaultConfig);
 		background: rgba(255, 255, 255, 0.1);
 	}
 
+	.wp-lightbox {
+		position: fixed;
+		inset: 0;
+		z-index: 70;
+		display: none;
+		align-items: center;
+		justify-content: center;
+		padding: 1rem;
+		background: rgba(4, 6, 10, 0.82);
+		backdrop-filter: blur(6px);
+	}
+
+	.wp-lightbox.is-open {
+		display: flex;
+	}
+
+	.wp-lightbox-inner {
+		display: flex;
+		max-width: calc(100vw - 2rem);
+		max-height: calc(100vh - 4rem);
+		overflow: auto;
+		border-radius: 0.6rem;
+		box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+	}
+
+	#wp-lightbox-canvas {
+		display: block;
+		max-width: 100%;
+		max-height: calc(100vh - 4rem);
+		width: auto;
+		height: auto;
+	}
+
+	.wp-lightbox-close {
+		position: absolute;
+		top: 1rem;
+		right: 1rem;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 2.4rem;
+		height: 2.4rem;
+		border-radius: 999px;
+		background: rgba(255, 255, 255, 0.12);
+		color: #fff;
+		transition: background-color 0.15s;
+	}
+
+	.wp-lightbox-close:hover {
+		background: rgba(255, 255, 255, 0.24);
+	}
+
+	.wp-lightbox-close:focus-visible {
+		outline: none;
+		box-shadow: 0 0 0 2px #fff;
+	}
+
 	.wp-toast {
 		position: fixed;
 		left: 50%;
 		bottom: 1.75rem;
-		z-index: 60;
+		z-index: 80;
 		transform: translate(-50%, 0.75rem);
 		border-radius: 999px;
 		background: rgba(20, 20, 28, 0.92);
@@ -907,7 +852,6 @@ const defaultJson = JSON.stringify(defaultConfig);
 	@media (prefers-reduced-motion: reduce) {
 		.wp-btn,
 		.wp-primary,
-		.wp-icon-chip,
 		.wp-toast {
 			transition: none;
 		}

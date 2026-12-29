@@ -170,7 +170,7 @@ export const navBarConfig: NavBarConfig = {
           external: false,
         },
         {
-          name: "封面生成器",
+          name: "涂鸦壁纸生成器",
           url: "/wallpaper/",
           external: false,
         },

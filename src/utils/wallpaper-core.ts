@@ -1,207 +1,120 @@
 /**
- * TG 风格封面 / 壁纸生成器的纯逻辑。
+ * TG 风格涂鸦壁纸生成器的纯逻辑。
  *
- * 这里只负责数据定义、配置校验、配色 / 随机辅助、文字断行、
- * 版面计算、装饰几何、命名与导出片段等与 DOM / Canvas 无关的部分，
- * 方便 `tests/wallpaper-core.test.ts` 直接单测；绘制与交互在
- * `src/scripts/wallpaper.ts`。
+ * 负责：手绘线稿图标库、渐变配色 / 底色 / 方向、密度与线宽、尺寸预设、
+ * 可复现的种子 PRNG、图标散布布局与粒子、配置容错 / 序列化、导出命名。
+ * 不碰 DOM / Canvas，方便 `tests/wallpaper-core.test.ts` 在 Node 里直接单测；
+ * 实际绘制与交互在 `src/scripts/wallpaper.ts`。
  *
  * 注意：测试会用 Node 直接导入 `.ts`（类型擦除），
  * 不要使用 enum / namespace / 参数属性等不可擦除语法。
  */
 
-export type WallpaperAlign = "left" | "center";
-export type WallpaperBackgroundKind =
-	| "glow"
-	| "grid"
-	| "dots"
-	| "stripes"
-	| "rings";
+/* --------------------------------- 类型 --------------------------------- */
+
+export type WallpaperDirection = "horizontal" | "vertical" | "radial";
+export type WallpaperDensity = "low" | "medium" | "high";
+export type WallpaperLineWeight = "thin" | "medium" | "thick";
+
+export interface WallpaperIcon {
+	id: string;
+	/** 中文名，仅用于无障碍与调试 */
+	label: string;
+	/** 24×24 视口下的 SVG path 数据；全部只描边不填充 */
+	paths: readonly string[];
+}
+
+export interface WallpaperPalette {
+	id: string;
+	name: string;
+	/** 线条渐变配色（沿渐变方向均匀分布） */
+	stops: readonly string[];
+}
+
+export interface WallpaperBackgroundPreset {
+	id: string;
+	name: string;
+	/** 底色两端颜色（深炭等为微渐变，纯黑则几乎纯色） */
+	colors: readonly [string, string];
+}
 
 export interface WallpaperSizePreset {
 	id: string;
 	label: string;
 	width: number;
 	height: number;
-	/** 一行说明，如「3:1 · 博客 Hero 横幅」 */
+	/** 一行说明，如「16:9 · 桌面壁纸」 */
 	note: string;
 }
 
-export interface WallpaperBackgroundOption {
-	id: WallpaperBackgroundKind;
-	label: string;
-	description: string;
-}
-
-export interface WallpaperPalette {
-	id: string;
-	name: string;
-	/** 底色三段渐变（深 → 中 → 浅），均为 #rrggbb */
-	background: readonly [string, string, string];
-	/** 两枚高饱和光晕主色 */
-	glow: readonly [string, string];
-	/** 强调色：标签药丸、底栏点缀等 */
-	accent: string;
-	/** 主文字色 */
-	text: string;
-	/** 副标题 / 底栏等次要文字色 */
-	muted: string;
-}
-
-export interface WallpaperCustomColors {
-	background: string;
-	glow: string;
-	accent: string;
-}
-
 export interface WallpaperConfig {
-	title: string;
-	subtitle: string;
-	badge: string;
-	footer: string;
 	width: number;
 	height: number;
 	/** 命中的尺寸预设 id；自定义尺寸为 "custom" */
 	presetId: string;
-	/** 命中的配色预设 id；自定义配色为 "custom" */
+	/** 命中的线条渐变配色 id；自定义起止色为 "custom" */
 	paletteId: string;
-	customColors: WallpaperCustomColors;
-	background: WallpaperBackgroundKind;
-	/** emoji / 字形；为空串时不显示图标。上传的 Logo 由页面脚本单独持有 */
-	icon: string;
-	titleWeight: number;
-	/** 字距，单位 em */
-	letterSpacing: number;
-	align: WallpaperAlign;
-	outline: boolean;
-	shadow: boolean;
-	bottomBar: boolean;
-	grain: boolean;
-	/** 程序化背景 / 光斑的随机种子 */
+	/** 自定义渐变起止色（#rrggbb） */
+	customStart: string;
+	customEnd: string;
+	/** 命中的底色预设 id；自定义底色为 "custom" */
+	backgroundId: string;
+	/** 自定义底色（#rrggbb） */
+	customBackground: string;
+	direction: WallpaperDirection;
+	density: WallpaperDensity;
+	lineWeight: WallpaperLineWeight;
+	/** 线条柔光 */
+	glow: boolean;
+	/** 小点 / 星星粒子点缀 */
+	particles: boolean;
+	/** 单个图标的最小 / 最大边长（px） */
+	minSize: number;
+	maxSize: number;
+	/** 布局随机种子（uint32） */
 	seed: number;
 }
 
-export interface TextStyle {
-	fontSize: number;
-	weight: number;
-	letterSpacingEm: number;
-}
-
-/** 测量一段文字在当前样式下的宽度（含字距），由 Canvas 或测试替身提供 */
-export type TextMeasurer = (text: string, style: TextStyle) => number;
-
-export interface FitTitleResult {
-	fontSize: number;
-	lines: string[];
-	lineHeight: number;
-	weight: number;
-	letterSpacingEm: number;
-}
-
-export interface WallpaperDecoration {
-	cx: number;
-	cy: number;
-	radius: number;
-	/** 0 或 1，对应 palette.glow 的两枚颜色 */
-	colorIndex: number;
-	alpha: number;
-}
-
-export interface WallpaperIconSlot {
-	mode: "side" | "top" | "corner";
+export interface WallpaperPlacement {
+	/** 对应 WALLPAPER_ICONS 的下标 */
+	iconIndex: number;
+	/** 图标中心 x（画布坐标） */
 	x: number;
+	/** 图标中心 y（画布坐标） */
 	y: number;
+	/** 图标边长（px） */
 	size: number;
-	/** 中心点，便于脚本绘制 emoji / Logo */
-	cx: number;
-	cy: number;
+	/** 旋转角度（度，-25 ~ 25） */
+	rotation: number;
 }
 
-export interface WallpaperTextBlock {
-	lines: string[];
-	x: number;
-	/** 文本块顶部 y 坐标 */
-	top: number;
-	fontSize: number;
-	lineHeight: number;
-	weight: number;
-	letterSpacingEm: number;
-	align: WallpaperAlign;
-}
-
-export interface WallpaperBadgeBlock {
-	text: string;
-	x: number;
-	top: number;
-	height: number;
-	width: number;
-	fontSize: number;
-	paddingX: number;
-	align: WallpaperAlign;
-}
-
-export interface WallpaperFooterBlock {
-	text: string;
-	lines: string[];
-	x: number;
-	top: number;
-	height: number;
-	fontSize: number;
-	lineHeight: number;
-	weight: number;
-	letterSpacingEm: number;
-	align: WallpaperAlign;
-}
-
-export interface WallpaperBarBlock {
+export interface WallpaperParticle {
 	x: number;
 	y: number;
-	width: number;
-	height: number;
+	radius: number;
+	kind: "dot" | "spark";
+	alpha: number;
 }
 
 export interface WallpaperLayout {
 	width: number;
 	height: number;
-	padding: number;
-	/** 文字可用区域（已扣除内边距、底栏、侧边图标） */
-	content: { x: number; y: number; width: number; height: number };
-	badge: WallpaperBadgeBlock | null;
-	title: WallpaperTextBlock;
-	subtitle: WallpaperTextBlock | null;
-	footer: WallpaperFooterBlock | null;
-	bottomBar: WallpaperBarBlock | null;
-	icon: WallpaperIconSlot | null;
-	decorations: WallpaperDecoration[];
-}
-
-export interface WallpaperLayoutOptions {
-	/** 是否上传了自定义 Logo（与 config.icon 二选一，同时存在时 Logo 优先） */
-	hasLogo?: boolean;
+	icons: WallpaperPlacement[];
+	particles: WallpaperParticle[];
 }
 
 /* --------------------------------- 常量 --------------------------------- */
 
-export const WALLPAPER_STORAGE_KEY = "meowrain.wallpaper.v1";
+export const WALLPAPER_STORAGE_KEY = "meowrain.wallpaper.v2";
 
-export const MIN_DIMENSION = 64;
+export const MIN_DIMENSION = 320;
 export const MAX_DIMENSION = 4096;
 
+/** 图标手绘视口边长与基准线宽（stroke-width，视口单位） */
+export const ICON_VIEWBOX = 24;
+export const ICON_STROKE_WIDTH = 1.8;
+
 export const SIZE_PRESETS: readonly WallpaperSizePreset[] = [
-	{
-		id: "hero",
-		label: "博客 Hero 横幅",
-		width: 2400,
-		height: 800,
-		note: "3:1 · Dusklight bannerCover 规范",
-	},
-	{
-		id: "og",
-		label: "OG 分享卡",
-		width: 1200,
-		height: 630,
-		note: "1.91:1 · 社交平台分享封面",
-	},
 	{
 		id: "desktop",
 		label: "桌面壁纸",
@@ -211,10 +124,17 @@ export const SIZE_PRESETS: readonly WallpaperSizePreset[] = [
 	},
 	{
 		id: "mobile",
-		label: "手机壁纸",
+		label: "手机竖屏",
 		width: 1440,
 		height: 2560,
-		note: "9:16 · 竖屏手机壁纸",
+		note: "9:16 · 手机壁纸",
+	},
+	{
+		id: "tall",
+		label: "手机长屏",
+		width: 1080,
+		height: 2400,
+		note: "20:9 · 全面屏手机",
 	},
 	{
 		id: "square",
@@ -223,112 +143,606 @@ export const SIZE_PRESETS: readonly WallpaperSizePreset[] = [
 		height: 1080,
 		note: "1:1 · 社交平台方图",
 	},
-];
-
-export const BACKGROUND_OPTIONS: readonly WallpaperBackgroundOption[] = [
 	{
-		id: "glow",
-		label: "光晕",
-		description: "深色底 + 高饱和光斑",
-	},
-	{
-		id: "grid",
-		label: "网格",
-		description: "细线网格 + 透视感",
-	},
-	{
-		id: "dots",
-		label: "点阵",
-		description: "规则点阵底纹",
-	},
-	{
-		id: "stripes",
-		label: "斜纹",
-		description: "斜向速度线",
-	},
-	{
-		id: "rings",
-		label: "同心圆",
-		description: "雷达式圆环",
+		id: "hero",
+		label: "博客 Hero 横幅",
+		width: 2400,
+		height: 800,
+		note: "3:1 · 博客首页横幅",
 	},
 ];
 
 export const PALETTES: readonly WallpaperPalette[] = [
 	{
-		id: "violet",
+		id: "aura",
+		name: "青绿→蓝→紫→粉",
+		stops: ["#2ee6c5", "#3b82f6", "#a855f7", "#f472b6"],
+	},
+	{
+		id: "neon",
 		name: "蓝紫霓虹",
-		background: ["#090a1a", "#11133a", "#1c1458"],
-		glow: ["#4f6bff", "#b34dff"],
-		accent: "#a78bfa",
-		text: "#ffffff",
-		muted: "#c9ccf5",
+		stops: ["#22d3ee", "#6366f1", "#c084fc"],
 	},
 	{
-		id: "cyan",
-		name: "青绿荧光",
-		background: ["#041414", "#062a2a", "#0a3d3a"],
-		glow: ["#00e5c3", "#18a4ff"],
-		accent: "#5ef2d6",
-		text: "#ffffff",
-		muted: "#bdeee6",
+		id: "aurora",
+		name: "青绿极光",
+		stops: ["#34d399", "#22d3ee", "#60a5fa"],
 	},
 	{
-		id: "ember",
-		name: "橙红熔岩",
-		background: ["#170806", "#33100b", "#521a0c"],
-		glow: ["#ff5a1f", "#ff2d7a"],
-		accent: "#ffb347",
-		text: "#fff7f0",
-		muted: "#ffd3ba",
+		id: "sunset",
+		name: "橙紫日落",
+		stops: ["#fb923c", "#f43f5e", "#a855f7"],
 	},
 	{
-		id: "sakura",
-		name: "粉紫晚霞",
-		background: ["#160814", "#3a1030", "#521444"],
-		glow: ["#ff4fb8", "#7b5cff"],
-		accent: "#ff9bd2",
-		text: "#ffffff",
-		muted: "#f6c7e8",
+		id: "mono",
+		name: "纯单色",
+		stops: ["#e2e8f0"],
 	},
 	{
-		id: "ocean",
-		name: "深蓝极光",
-		background: ["#04101f", "#082340", "#0c335c"],
-		glow: ["#2f8fff", "#00d4ff"],
-		accent: "#66d9ff",
-		text: "#ffffff",
-		muted: "#b8dcf5",
-	},
-	{
-		id: "lime",
-		name: "黄绿电光",
-		background: ["#0c1404", "#1b2b08", "#283d0c"],
-		glow: ["#a3f019", "#22d3a5"],
-		accent: "#d4ff5e",
-		text: "#f9ffe8",
-		muted: "#d3e8a8",
+		id: "rainbow",
+		name: "彩虹",
+		stops: ["#ef4444", "#f59e0b", "#10b981", "#3b82f6", "#a855f7", "#ec4899"],
 	},
 ];
 
-export const ICON_PRESETS: readonly string[] = [
-	"🌌",
-	"✨",
-	"⚡",
-	"🔥",
-	"🚀",
-	"💻",
-	"🧠",
-	"🎧",
-	"📷",
-	"🌸",
-	"🐱",
-	"★",
+export const BACKGROUND_PRESETS: readonly WallpaperBackgroundPreset[] = [
+	{
+		id: "charcoal",
+		name: "深炭黑",
+		colors: ["#0f141b", "#141b26"],
+	},
+	{
+		id: "black",
+		name: "纯黑",
+		colors: ["#000000", "#050505"],
+	},
+	{
+		id: "navy",
+		name: "深蓝",
+		colors: ["#0a1628", "#102440"],
+	},
+	{
+		id: "violet",
+		name: "深紫",
+		colors: ["#17102b", "#241840"],
+	},
+	{
+		id: "cream",
+		name: "米白浅色",
+		colors: ["#f6f1e7", "#ece4d4"],
+	},
 ];
 
-export const WEIGHT_OPTIONS: readonly number[] = [500, 700, 800, 900];
+export const DIRECTION_OPTIONS: ReadonlyArray<{
+	id: WallpaperDirection;
+	label: string;
+}> = [
+	{ id: "horizontal", label: "水平" },
+	{ id: "vertical", label: "垂直" },
+	{ id: "radial", label: "径向" },
+];
 
-const DEFAULT_PALETTE_ID = "violet";
+export const DENSITY_OPTIONS: ReadonlyArray<{
+	id: WallpaperDensity;
+	label: string;
+	factor: number;
+}> = [
+	{ id: "low", label: "稀疏", factor: 1.78 },
+	{ id: "medium", label: "适中", factor: 1.36 },
+	{ id: "high", label: "密集", factor: 1.08 },
+];
+
+export const LINE_WEIGHT_OPTIONS: ReadonlyArray<{
+	id: WallpaperLineWeight;
+	label: string;
+	/** 视口单位下的 stroke-width（基准 1.8 为中） */
+	width: number;
+}> = [
+	{ id: "thin", label: "细", width: 1.35 },
+	{ id: "medium", label: "中", width: 1.8 },
+	{ id: "thick", label: "粗", width: 2.4 },
+];
+
+const DEFAULT_PALETTE_ID = "aura";
+const DEFAULT_BACKGROUND_ID = "charcoal";
 const HEX_COLOR_RE = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
+
+/* ------------------------------ 线稿图标库 ------------------------------ */
+/*
+ * 50 个手绘 24×24 线稿图标。约定：
+ * - 只用 stroke，不填色；圆头圆角；
+ * - 复杂细节用几条独立 path（Path2D 逐个描边）；
+ * - 路径语法只用 M L H V C S Q T A Z 及小写相对命令，便于测试校验。
+ */
+
+export const WALLPAPER_ICONS: readonly WallpaperIcon[] = [
+	{
+		id: "octopus",
+		label: "章鱼",
+		paths: [
+			"M4 13a8 8 0 0 1 16 0v1",
+			"M4 14c-1 2.2.6 4 2.2 3 .7-.4 1.2.2.9 1-.5 1.3.9 2.2 1.9 1.2",
+			"M20 14c1 2.2-.6 4-2.2 3-.7-.4-1.2.2-.9 1 .5 1.3-.9 2.2-1.9 1.2",
+			"M8.2 10.5a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M13.8 10.5a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+		],
+	},
+	{
+		id: "crab",
+		label: "螃蟹",
+		paths: [
+			"M7 9h10c2.2 0 3.5 1.8 3.5 4s-1.3 4-3.5 4H7c-2.2 0-3.5-1.8-3.5-4S4.8 9 7 9Z",
+			"M9 9 7.5 5.5M15 9l1.5-3.5",
+			"M7.4 4.2a0.9 0.9 0 1 0 1.8 0 0.9 0.9 0 1 0-1.8 0Z",
+			"M14.8 4.2a0.9 0.9 0 1 0 1.8 0 0.9 0.9 0 1 0-1.8 0Z",
+			"M3.5 11 1.5 8.5 3 7l2 2M20.5 11l2-2.5L21 7l-2 2",
+			"M6 16l-2 2.5M9 17l-1 2.5M15 17l1 2.5M18 16l2 2.5",
+			"M11 14.5c.6.8 1.4.8 2 0",
+		],
+	},
+	{
+		id: "ghost",
+		label: "幽灵",
+		paths: [
+			"M5 19V10a7 7 0 0 1 14 0v9l-2.3-1.6L14.3 19 12 17.4 9.7 19 7.3 17.4Z",
+			"M8.5 10.5a1.2 1.2 0 1 0 2.4 0 1.2 1.2 0 1 0-2.4 0Z",
+			"M13.1 10.5a1.2 1.2 0 1 0 2.4 0 1.2 1.2 0 1 0-2.4 0Z",
+			"M9.5 13.8c1.4 1.6 3.6 1.6 5 0",
+		],
+	},
+	{
+		id: "yarn",
+		label: "毛线球",
+		paths: [
+			"M4.5 12a7.5 7.5 0 1 0 15 0 7.5 7.5 0 1 0-15 0Z",
+			"M6 8c3 2 8 4 12 3M5.5 14c3-1.5 7-3 11-3.5",
+			"M9 5.5c2 3 4.5 8 5.5 12.5M14.5 5.5c-1.5 3.5-3 8-3.5 12",
+			"M18.5 16.5c1.8.5 2.8 1.6 3 3.5",
+		],
+	},
+	{
+		id: "camera",
+		label: "相机",
+		paths: [
+			"M3 8.5A2.5 2.5 0 0 1 5.5 6h2l1.4-2h6.2L16.5 6h2A2.5 2.5 0 0 1 21 8.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5Z",
+			"M8.5 13.8a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0Z",
+			"M17.65 11a0.55 0.55 0 1 0 1.1 0 0.55 0.55 0 1 0-1.1 0Z",
+		],
+	},
+	{
+		id: "glasses",
+		label: "眼镜",
+		paths: [
+			"M3.9 11a3.3 3.3 0 1 0 6.6 0 3.3 3.3 0 1 0-6.6 0Z",
+			"M13.5 11a3.3 3.3 0 1 0 6.6 0 3.3 3.3 0 1 0-6.6 0Z",
+			"M10.5 10.5c.9-.6 2.1-.6 3 0",
+			"M3.9 10.2 1.5 8.5M20.1 10.2l2.4-1.7",
+		],
+	},
+	{
+		id: "star",
+		label: "星星",
+		paths: [
+			"M12 3.1 14.29 9.14 20.75 9.46 15.71 13.51 17.41 19.74 12 16.2 6.59 19.74 8.29 13.51 3.25 9.46 9.71 9.14Z",
+		],
+	},
+	{
+		id: "bone",
+		label: "骨头",
+		paths: [
+			"M8.6 9.8 15.4 16.2",
+			"M5.4 8a1.6 1.6 0 1 0 3.2 0 1.6 1.6 0 1 0-3.2 0Z",
+			"M7.4 6a1.6 1.6 0 1 0 3.2 0 1.6 1.6 0 1 0-3.2 0Z",
+			"M13.4 18a1.6 1.6 0 1 0 3.2 0 1.6 1.6 0 1 0-3.2 0Z",
+			"M15.4 16a1.6 1.6 0 1 0 3.2 0 1.6 1.6 0 1 0-3.2 0Z",
+		],
+	},
+	{
+		id: "guitar",
+		label: "吉他",
+		paths: [
+			"M8 19.5c-1.8-1.8-1.6-4.6.5-6 .9-.6 1.4-1.7 1.2-2.8-.3-1.5.8-2.8 2.3-2.8s2.6 1.3 2.3 2.8c-.2 1.1.3 2.2 1.2 2.8 2.1 1.4 2.3 4.2.5 6-1.7 1.7-6.3 1.7-8 0Z",
+			"M14.2 9.2 19 4.4",
+			"M18.8 4.6 20.4 3l1.6 1.6-1.6 1.6",
+			"M10.5 16a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0-3 0Z",
+			"M10.2 19.4h3.6",
+		],
+	},
+	{
+		id: "paw",
+		label: "猫爪",
+		paths: [
+			"M8.1 15.2a3.9 3.9 0 1 0 7.8 0 3.9 3.9 0 1 0-7.8 0Z",
+			"M5.2 11.2a1.4 1.4 0 1 0 2.8 0 1.4 1.4 0 1 0-2.8 0Z",
+			"M8.45 7.7a1.55 1.55 0 1 0 3.1 0 1.55 1.55 0 1 0-3.1 0Z",
+			"M12.45 7.7a1.55 1.55 0 1 0 3.1 0 1.55 1.55 0 1 0-3.1 0Z",
+			"M16 11.2a1.4 1.4 0 1 0 2.8 0 1.4 1.4 0 1 0-2.8 0Z",
+		],
+	},
+	{
+		id: "paper-plane",
+		label: "纸飞机",
+		paths: ["M21 3 3 10.3l6.4 2.5L21 3Z", "M9.4 12.8l2 6.2 4-5.5"],
+	},
+	{
+		id: "plant",
+		label: "植物",
+		paths: [
+			"M7.5 13h9l-1.2 7.5H8.7Z",
+			"M12 13V8",
+			"M12 10c-2.5 0-4-1.5-4.2-4 2.5 0 4 1.5 4.2 4Z",
+			"M12 9c2.5 0 4-1.5 4.2-4-2.5 0-4 1.5-4.2 4Z",
+			"M12 8c0-2.5 1-4 2.5-5 0 2.5-.8 4-2.5 5",
+		],
+	},
+	{
+		id: "cat",
+		label: "猫",
+		paths: [
+			"M5 9.5 3.5 4.5 8.5 6.3A8 8 0 0 1 12 5.6c1.2 0 2.4.3 3.5.7l5-1.8-1.5 5c.9 1.2 1.5 2.8 1.5 4.5 0 4-3.6 7-8.5 7s-8.5-3-8.5-7c0-1.7.5-3.3 1.5-4.5Z",
+			"M2 12h2.2M2.4 14.5l2 .3M22 12h-2.2M21.6 14.5l-2 .3",
+			"M9 12v1M15 12v1",
+			"M12 13.5v1.2",
+			"M12 14.7c-.5.8-1.6.8-2 .2M12 14.7c.5.8 1.6.8 2 .2",
+		],
+	},
+	{
+		id: "coffee",
+		label: "咖啡杯",
+		paths: [
+			"M5 8h11v5.5a4.5 4.5 0 0 1-4.5 4.5h-2A4.5 4.5 0 0 1 5 13.5Z",
+			"M16 9.5h1.5a2.5 2.5 0 0 1 0 5H16",
+			"M3.5 20h14",
+			"M8 5.5c.8-.8.8-1.8 0-2.6M11.5 5.5c.8-.8.8-1.8 0-2.6",
+		],
+	},
+	{
+		id: "gamepad",
+		label: "游戏手柄",
+		paths: [
+			"M7.5 7.5h9c2.2 0 3.6 1.7 4.2 4l.8 3.6c.4 1.8-1 3.1-2.3 2.5-.8-.4-1.5-1-2.2-1.7L15.5 15h-7l-1.5 1c-.7.7-1.4 1.3-2.2 1.7-1.3.6-2.7-.7-2.3-2.5L3.3 11.5c.6-2.3 2-4 4.2-4Z",
+			"M8 10v3M6.5 11.5h3",
+			"M14.8 10.8a0.7 0.7 0 1 0 1.4 0 0.7 0.7 0 1 0-1.4 0Z",
+			"M16.3 12.3a0.7 0.7 0 1 0 1.4 0 0.7 0.7 0 1 0-1.4 0Z",
+		],
+	},
+	{
+		id: "moon",
+		label: "月亮",
+		paths: [
+			"M19.5 14.5A8 8 0 0 1 9.5 4.5a8.2 8.2 0 1 0 10 10Z",
+			"M18 4.5v3M16.5 6h3",
+		],
+	},
+	{
+		id: "cloud",
+		label: "云",
+		paths: [
+			"M7 18a4 4 0 0 1-.6-7.95A5.5 5.5 0 0 1 17 9.5a4 4 0 0 1 .5 8Z",
+			"M8.5 21h7",
+		],
+	},
+	{
+		id: "flame",
+		label: "火焰",
+		paths: [
+			"M12 21c-3.3 0-6-2.5-6-5.7 0-2.7 1.6-4.4 3-6.3 1.1-1.5 1.6-3 1.5-5 2.7 1.7 4.5 4.2 4.5 6.8 1-.5 1.7-1.4 2-2.7 1.3 1.7 2 3.6 2 5.6C18.9 18.5 15.8 21 12 21Z",
+			"M9.8 17.3c0 1.4 1.1 2.4 2.3 2.4 1.4 0 2.4-1 2.4-2.3 0-1.2-.9-2-1.7-2.9-.6-.7-1-1.4-1.1-2.2-1.1 1-1.9 2.6-1.9 5Z",
+		],
+	},
+	{
+		id: "bolt",
+		label: "闪电",
+		paths: ["M13.5 2.5 5 13.5h5.5L9 21.5l8.7-11.3H12Z"],
+	},
+	{
+		id: "heart",
+		label: "心形",
+		paths: [
+			"M12 20.2S4 15.2 4 9.4C4 6.6 6.1 4.6 8.7 4.6c1.5 0 2.8.8 3.3 2 .5-1.2 1.8-2 3.3-2 2.6 0 4.7 2 4.7 4.8 0 5.8-8 10.8-8 10.8Z",
+		],
+	},
+	{
+		id: "note",
+		label: "音符",
+		paths: [
+			"M6.2 17.2a2.6 2.6 0 1 0 5.2 0 2.6 2.6 0 1 0-5.2 0Z",
+			"M15.6 15.5a2.6 2.6 0 1 0 5.2 0 2.6 2.6 0 1 0-5.2 0Z",
+			"M11.4 17V5l9.4-2v12",
+			"M11.4 8l9.4-2",
+		],
+	},
+	{
+		id: "headphones",
+		label: "耳机",
+		paths: [
+			"M4 14v-2a8 8 0 0 1 16 0v2",
+			"M4 13.5h1.8A1.7 1.7 0 0 1 7.5 15.2v3.6a1.7 1.7 0 0 1-1.7 1.7H4a1.5 1.5 0 0 1-1.5-1.5v-4A1.5 1.5 0 0 1 4 13.5Z",
+			"M20 13.5h-1.8a1.7 1.7 0 0 0-1.7 1.7v3.6a1.7 1.7 0 0 0 1.7 1.7H20a1.5 1.5 0 0 0 1.5-1.5v-4a1.5 1.5 0 0 0-1.5-1.5Z",
+		],
+	},
+	{
+		id: "wifi",
+		label: "Wi-Fi",
+		paths: [
+			"M2.5 8.5a14 14 0 0 1 19 0",
+			"M5.8 12a9.2 9.2 0 0 1 12.4 0",
+			"M9.1 15.4a4.5 4.5 0 0 1 5.8 0",
+			"M11 18.8a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+		],
+	},
+	{
+		id: "code",
+		label: "代码括号",
+		paths: [
+			"M8 6.5 2.5 12 8 17.5",
+			"M16 6.5 21.5 12 16 17.5",
+			"M13.5 4.5 10.5 19.5",
+		],
+	},
+	{
+		id: "terminal",
+		label: "终端",
+		paths: [
+			"M3 4.5h18a1.5 1.5 0 0 1 1.5 1.5v12a1.5 1.5 0 0 1-1.5 1.5H3A1.5 1.5 0 0 1 1.5 18V6A1.5 1.5 0 0 1 3 4.5Z",
+			"M6 9l3.5 3L6 15",
+			"M12 15h5",
+		],
+	},
+	{
+		id: "chip",
+		label: "芯片",
+		paths: [
+			"M6 6h12v12H6Z",
+			"M9.4 12a2.6 2.6 0 1 0 5.2 0 2.6 2.6 0 1 0-5.2 0Z",
+			"M9 6V2.5M12 6V2.5M15 6V2.5M9 21.5V18M12 21.5V18M15 21.5V18",
+			"M6 9H2.5M6 12H2.5M6 15H2.5M21.5 9H18M21.5 12H18M21.5 15H18",
+		],
+	},
+	{
+		id: "gear",
+		label: "齿轮",
+		paths: [
+			"M18.94 10.52 21.53 10.83 21.53 13.17 18.94 13.48 17.95 15.87 19.56 17.91 17.91 19.56 15.87 17.95 13.48 18.94 13.17 21.53 10.83 21.53 10.52 18.94 8.13 17.95 6.09 19.56 4.44 17.91 6.05 15.87 5.06 13.48 2.47 13.17 2.47 10.83 5.06 10.52 6.05 8.13 4.44 6.09 6.09 4.44 8.13 6.05 10.52 5.06 10.83 2.47 13.17 2.47 13.48 5.06 15.87 6.05 17.91 4.44 19.56 6.09 17.95 8.13Z",
+			"M9.4 12a2.6 2.6 0 1 0 5.2 0 2.6 2.6 0 1 0-5.2 0Z",
+		],
+	},
+	{
+		id: "rocket",
+		label: "火箭",
+		paths: [
+			"M12 2.5c2.8 2 4.6 5.2 4.6 8.8 0 1.6-.3 3.1-.9 4.4H8.3a11 11 0 0 1-.9-4.4c0-3.6 1.8-6.8 4.6-8.8Z",
+			"M10 10a2 2 0 1 0 4 0 2 2 0 1 0-4 0Z",
+			"M8.3 11.5 5 14.6l2.6 1.7M15.7 11.5 19 14.6l-2.6 1.7",
+			"M10.5 15.7 12 21l1.5-5.3",
+		],
+	},
+	{
+		id: "planet",
+		label: "星球",
+		paths: [
+			"M12 4.8a7.1 7.1 0 1 0 0 14.2 7.1 7.1 0 1 0 0-14.2Z",
+			"M21.21 8.65C21.89 10.52 18.32 13.53 13.23 15.38 8.15 17.23 3.47 17.22 2.79 15.35 2.11 13.48 5.68 10.47 10.77 8.62 15.85 6.77 20.53 6.78 21.21 8.65Z",
+			"M8.5 9.5c.6-.6 1.4-.9 2.2-.7",
+		],
+	},
+	{
+		id: "skull",
+		label: "骷髅",
+		paths: [
+			"M12 3c-4.4 0-8 3.1-8 7.2 0 2.5 1.2 4.5 3.2 5.7V19h9.6v-3.1c2-1.2 3.2-3.2 3.2-5.7C20 6.1 16.4 3 12 3Z",
+			"M7.3 11.5a1.7 1.7 0 1 0 3.4 0 1.7 1.7 0 1 0-3.4 0Z",
+			"M13.2 11.5a1.7 1.7 0 1 0 3.4 0 1.7 1.7 0 1 0-3.4 0Z",
+			"M12 14.2l-1 1.8h2Z",
+			"M9.5 19v2M12 19v2M14.5 19v2",
+		],
+	},
+	{
+		id: "dino",
+		label: "恐龙",
+		paths: [
+			"M3 18.5V11c0-3 2-5 5-5h3.5c2.5 0 4 1.6 4 3.5V12h2.5v4.5H18V19h-3v-2.5h-2V19H10v-2.5H7.5V19H5v-2.5Z",
+			"M12.5 8.5a0.9 0.9 0 1 0 1.8 0 0.9 0.9 0 1 0-1.8 0Z",
+			"M15.5 11h2.5l1.5 1",
+		],
+	},
+	{
+		id: "crown",
+		label: "皇冠",
+		paths: [
+			"M4 18.5 2.5 7.5l5.2 3.7L12 4.5l4.3 6.7 5.2-3.7L20 18.5Z",
+			"M4 16.5h16",
+			"M7 18.5a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M11 18.5a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M15 18.5a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+		],
+	},
+	{
+		id: "diamond",
+		label: "钻石",
+		paths: [
+			"M7 4h10l4 5-9 11L3 9Z",
+			"M3 9h18",
+			"M7 4l2 5 3-5 3 5 2-5",
+			"M9 9l3 11 3-11",
+		],
+	},
+	{
+		id: "umbrella",
+		label: "雨伞",
+		paths: [
+			"M2.5 12a9.5 9.5 0 0 1 19 0Z",
+			"M12 12v6.5a2 2 0 0 0 4 0",
+			"M12 12V2.5",
+			"M7.5 4.5c1.6 2 3.5 3 4.5 7.5M16.5 4.5c-1.6 2-3.5 3-4.5 7.5",
+		],
+	},
+	{
+		id: "flower",
+		label: "花朵",
+		paths: [
+			"M9.9 4.9a2.1 2.1 0 1 0 4.2 0 2.1 2.1 0 1 0-4.2 0Z",
+			"M13.1 6.75a2.1 2.1 0 1 0 4.2 0 2.1 2.1 0 1 0-4.2 0Z",
+			"M13.1 10.45a2.1 2.1 0 1 0 4.2 0 2.1 2.1 0 1 0-4.2 0Z",
+			"M9.9 12.3a2.1 2.1 0 1 0 4.2 0 2.1 2.1 0 1 0-4.2 0Z",
+			"M6.7 10.45a2.1 2.1 0 1 0 4.2 0 2.1 2.1 0 1 0-4.2 0Z",
+			"M6.7 6.75a2.1 2.1 0 1 0 4.2 0 2.1 2.1 0 1 0-4.2 0Z",
+			"M10.4 8.6a1.6 1.6 0 1 0 3.2 0 1.6 1.6 0 1 0-3.2 0Z",
+			"M12 14.6V21",
+			"M12 17c-2.6 0-4-1.2-4.3-3.6 2.4 0 4 1.2 4.3 3.6ZM12 18c2.2 0 3.5-1 3.8-3-2.1 0-3.5 1-3.8 3Z",
+		],
+	},
+	{
+		id: "cactus",
+		label: "仙人掌",
+		paths: [
+			"M8 21V7a4 4 0 0 1 8 0v14Z",
+			"M8 13H6.5A2.5 2.5 0 0 1 4 10.5V8.5",
+			"M16 15.5h1.5A2.5 2.5 0 0 0 20 13V10.5",
+			"M6 21h12",
+			"M10.5 8v.01M13.5 11v.01M10.5 14v.01",
+		],
+	},
+	{
+		id: "dice",
+		label: "骰子",
+		paths: [
+			"M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Z",
+			"M8.2 8.2a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M13.8 8.2a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M11 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M8.2 15.8a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M13.8 15.8a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+		],
+	},
+	{
+		id: "pencil",
+		label: "铅笔",
+		paths: [
+			"M17.5 3.5 20.5 6.5 8 19l-4 1 1-4Z",
+			"M15 6l3 3",
+			"M4 20l12.5-12.5",
+		],
+	},
+	{
+		id: "book",
+		label: "书本",
+		paths: [
+			"M12 6.5C10 5 7.5 4.5 4 4.5V18c3.5 0 6 .5 8 2 2-1.5 4.5-2 8-2V4.5c-3.5 0-6 .5-8 2Z",
+			"M12 6.5V20",
+			"M7 8.5h2.5M7 12h2.5M14.5 8.5H17M14.5 12H17",
+		],
+	},
+	{
+		id: "pizza",
+		label: "披萨",
+		paths: [
+			"M12 3c2.5 0 5 2 9 4.5-1.5 2.5-4 7.5-6 11-1 1.6-2.4 1.8-3.4.2C9 15 6.4 10 5 7.5 8 5 9.5 3 12 3Z",
+			"M8.95 11.2a1.05 1.05 0 1 0 2.1 0 1.05 1.05 0 1 0-2.1 0Z",
+			"M13.15 11.4a1.05 1.05 0 1 0 2.1 0 1.05 1.05 0 1 0-2.1 0Z",
+			"M11.05 14.8a1.05 1.05 0 1 0 2.1 0 1.05 1.05 0 1 0-2.1 0Z",
+		],
+	},
+	{
+		id: "mushroom",
+		label: "蘑菇",
+		paths: [
+			"M3.5 12.5C3.5 7.8 7.3 4 12 4s8.5 3.8 8.5 8.5c0 1-.8 1.7-1.8 1.7H5.3c-1 0-1.8-.7-1.8-1.7Z",
+			"M8 14.2v4.3a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-4.3",
+			"M8.5 9.5a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M13.3 8.2a1.2 1.2 0 1 0 2.4 0 1.2 1.2 0 1 0-2.4 0Z",
+		],
+	},
+	{
+		id: "icecream",
+		label: "雪糕",
+		paths: [
+			"M8 3.5h8l-1.2 11H9.2Z",
+			"M9.2 14.5h5.6L12 22Z",
+			"M9 7.5h6",
+			"M7 5.5 5.5 7M10 2.5V4M17 5.5 18.5 7",
+		],
+	},
+	{
+		id: "fish",
+		label: "小鱼",
+		paths: [
+			"M2.5 12c2.5-3.5 6-5.5 9.8-5.5 3.2 0 6.2 2 8.2 5.5-2 3.5-5 5.5-8.2 5.5-3.8 0-7.3-2-9.8-5.5Z",
+			"M20.5 12l1.5-3v6Z",
+			"M7.5 11a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z",
+			"M10 7.5c1 .8 2 .8 3 0",
+		],
+	},
+	{
+		id: "donut",
+		label: "甜甜圈",
+		paths: [
+			"M5 12a7 7 0 1 0 14 0 7 7 0 1 0-14 0Z",
+			"M9.5 12a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0Z",
+			"M8.45 7.3a0.55 0.55 0 1 0 1.1 0 0.55 0.55 0 1 0-1.1 0Z",
+			"M14.45 6.8a0.55 0.55 0 1 0 1.1 0 0.55 0.55 0 1 0-1.1 0Z",
+			"M16.95 11.5a0.55 0.55 0 1 0 1.1 0 0.55 0.55 0 1 0-1.1 0Z",
+			"M6.95 12a0.55 0.55 0 1 0 1.1 0 0.55 0.55 0 1 0-1.1 0Z",
+		],
+	},
+	{
+		id: "bell",
+		label: "铃铛",
+		paths: [
+			"M12 3.5c-3.5 0-5.5 2.8-5.5 6.5v4L4 17.5h16L17.5 14V10c0-3.7-2-6.5-5.5-6.5Z",
+			"M11.4 2.8a0.6 0.6 0 1 0 1.2 0 0.6 0.6 0 1 0-1.2 0Z",
+			"M9.5 17.5a2.5 2.5 0 0 0 5 0",
+		],
+	},
+	{
+		id: "football",
+		label: "足球",
+		paths: [
+			"M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0Z",
+			"M12 8.2l3.1 2.2-1.2 3.6h-3.8l-1.2-3.6Z",
+			"M12 4v4.2M12 14v4M5.5 9.5l3.4 1.5M15.1 8.2l3.4 1.3M7.5 18l2.6-4M16.5 18l-2.6-4",
+		],
+	},
+	{
+		id: "anchor",
+		label: "船锚",
+		paths: [
+			"M8.5 6.5a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0Z",
+			"M12 10v10.5",
+			"M7 14c.8 3.5 2.8 5.5 5 6.5 2.2-1 4.2-3 5-6.5",
+			"M7 14l-1.5 1.5M7 14h2.5M17 14l1.5 1.5M17 14h-2.5",
+			"M8.5 12.5h7",
+		],
+	},
+	{
+		id: "cherry",
+		label: "樱桃",
+		paths: [
+			"M8.5 18.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0Z",
+			"M22.5 16.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0Z",
+			"M5 15c.5-4.5 3.5-8.5 7-9.5M19 13c-1-4-3.5-8-7-11",
+			"M10.5 6.5c1.2-1.4 2.8-2 4.5-1.7-1 1.6-2.6 2.3-4.5 1.7Z",
+		],
+	},
+	{
+		id: "sun",
+		label: "太阳",
+		paths: [
+			"M8.5 12a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0Z",
+			"M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5",
+			"M5.3 5.3 7 7M17 17l1.7 1.7M18.7 5.3 17 7M7 17l-1.7 1.7",
+		],
+	},
+	{
+		id: "balloon",
+		label: "气球",
+		paths: [
+			"M6.5 9.5c0-3.3 2.4-6 5.5-6s5.5 2.7 5.5 6-2.4 6.5-5.5 6.5-5.5-3.2-5.5-6.5Z",
+			"M10.2 16.2 12 15l1.8 1.2-1 1.4 1 1.2-1.8 1.1-1.8-1.1 1-1.2Z",
+			"M12 19.9c1.5 1.2-.8 2.2.5 3.6",
+		],
+	},
+];
 
 /* ------------------------------ 颜色与配置 ------------------------------ */
 
@@ -375,12 +789,9 @@ export function mixHex(a: string, b: string, t: number): string {
 	);
 }
 
-/** 把 #rrggbb 转成带透明度的 rgba() 字符串，便于 Canvas 渐变使用 */
+/** 把 #rrggbb 转成带透明度的 rgba() 字符串，便于 Canvas 使用 */
 export function hexToRgba(hex: string, alpha: number): string {
-	const normalized = normalizeHex(hex) ?? "#000000";
-	const r = Number.parseInt(normalized.slice(1, 3), 16);
-	const g = Number.parseInt(normalized.slice(3, 5), 16);
-	const b = Number.parseInt(normalized.slice(5, 7), 16);
+	const [r, g, b] = hexToRgb(hex);
 	const safeAlpha = Math.max(
 		0,
 		Math.min(1, Number.isFinite(alpha) ? alpha : 0),
@@ -417,15 +828,8 @@ function clampInt(
 	return Math.round(Math.max(min, Math.min(max, value)));
 }
 
-function cleanString(
-	value: unknown,
-	fallback: string,
-	maxLength: number,
-): string {
-	if (typeof value !== "string") return fallback;
-	const trimmed = value.replace(/\r\n?/g, "\n").trim();
-	if (trimmed.length <= maxLength) return trimmed;
-	return trimmed.slice(0, maxLength);
+function boolOr(value: unknown, fallback: boolean): boolean {
+	return typeof value === "boolean" ? value : fallback;
 }
 
 function pickString<T extends string>(
@@ -439,14 +843,17 @@ function pickString<T extends string>(
 		: fallback;
 }
 
-function boolOr(value: unknown, fallback: boolean): boolean {
-	return typeof value === "boolean" ? value : fallback;
-}
-
 export function getPalette(id: string): WallpaperPalette {
 	return (
 		PALETTES.find((palette) => palette.id === id) ??
 		(PALETTES[0] as WallpaperPalette)
+	);
+}
+
+export function getBackground(id: string): WallpaperBackgroundPreset {
+	return (
+		BACKGROUND_PRESETS.find((preset) => preset.id === id) ??
+		(BACKGROUND_PRESETS[0] as WallpaperBackgroundPreset)
 	);
 }
 
@@ -466,36 +873,28 @@ export function resolvePresetId(width: number, height: number): string {
 }
 
 export function createDefaultConfig(): WallpaperConfig {
-	const palette = getPalette(DEFAULT_PALETTE_ID);
 	const size = SIZE_PRESETS[0] as WallpaperSizePreset;
 	return {
-		title: "MeowRain 的技术博客",
-		subtitle: "记录学习、代码与折腾的日常",
-		badge: "★ 全站推荐",
-		footer: "meowrain.cn · 2026",
 		width: size.width,
 		height: size.height,
 		presetId: size.id,
-		paletteId: palette.id,
-		customColors: {
-			background: palette.background[1],
-			glow: palette.glow[0],
-			accent: palette.accent,
-		},
-		background: "glow",
-		icon: "🌌",
-		titleWeight: 900,
-		letterSpacing: 0,
-		align: "left",
-		outline: false,
-		shadow: true,
-		bottomBar: true,
-		grain: true,
-		seed: 20260101,
+		paletteId: DEFAULT_PALETTE_ID,
+		customStart: "#2ee6c5",
+		customEnd: "#f472b6",
+		backgroundId: DEFAULT_BACKGROUND_ID,
+		customBackground: "#0f141b",
+		direction: "horizontal",
+		density: "medium",
+		lineWeight: "medium",
+		glow: true,
+		particles: true,
+		minSize: 22,
+		maxSize: 72,
+		seed: 20261229,
 	};
 }
 
-/** 容错校验：任何字段坏了都回退到默认值，绝不抛错 */
+/** 容错校验：任何字段坏了都回退默认值，绝不抛错 */
 export function sanitizeConfig(input: unknown): WallpaperConfig {
 	const defaults = createDefaultConfig();
 	if (typeof input !== "object" || input === null || Array.isArray(input)) {
@@ -517,78 +916,52 @@ export function sanitizeConfig(input: unknown): WallpaperConfig {
 	);
 
 	const paletteIds = PALETTES.map((palette) => palette.id);
-	const rawPaletteId =
-		typeof record.paletteId === "string" && record.paletteId === "custom"
+	const paletteId =
+		record.paletteId === "custom"
 			? "custom"
 			: pickString(record.paletteId, paletteIds, defaults.paletteId);
-	const fallbackPalette = getPalette(
-		rawPaletteId === "custom" ? DEFAULT_PALETTE_ID : rawPaletteId,
-	);
 
-	const rawColors =
-		typeof record.customColors === "object" && record.customColors !== null
-			? (record.customColors as Record<string, unknown>)
-			: {};
-	const customColors: WallpaperCustomColors = {
-		background:
-			normalizeHex(rawColors.background) ??
-			normalizeHex(defaults.customColors.background) ??
-			fallbackPalette.background[1],
-		glow:
-			normalizeHex(rawColors.glow) ??
-			normalizeHex(defaults.customColors.glow) ??
-			fallbackPalette.glow[0],
-		accent:
-			normalizeHex(rawColors.accent) ??
-			normalizeHex(defaults.customColors.accent) ??
-			fallbackPalette.accent,
-	};
+	const backgroundIds = BACKGROUND_PRESETS.map((preset) => preset.id);
+	const backgroundId =
+		record.backgroundId === "custom"
+			? "custom"
+			: pickString(record.backgroundId, backgroundIds, defaults.backgroundId);
 
-	const backgroundIds = BACKGROUND_OPTIONS.map((option) => option.id);
-	const iconRaw =
-		typeof record.icon === "string" ? record.icon.trim() : defaults.icon;
-	const icon = Array.from(iconRaw).slice(0, 8).join("");
+	const directionIds = DIRECTION_OPTIONS.map((option) => option.id);
+	const densityIds = DENSITY_OPTIONS.map((option) => option.id);
+	const weightIds = LINE_WEIGHT_OPTIONS.map((option) => option.id);
+
+	let minSize = clampInt(record.minSize, 12, 140, defaults.minSize);
+	let maxSize = clampInt(record.maxSize, 12, 160, defaults.maxSize);
+	if (maxSize < minSize) {
+		const swapped = minSize;
+		minSize = Math.min(maxSize, defaults.minSize);
+		maxSize = Math.max(swapped, defaults.maxSize);
+	}
 
 	const rawSeed = record.seed;
 	const seed =
 		typeof rawSeed === "number" && Number.isFinite(rawSeed)
-			? Math.floor(rawSeed) >>> 0
+			? Math.floor(Math.abs(rawSeed)) >>> 0
 			: defaults.seed;
 
 	return {
-		title: cleanString(record.title, defaults.title, 80),
-		subtitle: cleanString(record.subtitle, defaults.subtitle, 120),
-		badge: cleanString(record.badge, defaults.badge, 24),
-		footer: cleanString(record.footer, defaults.footer, 60),
 		width,
 		height,
 		presetId: resolvePresetId(width, height),
-		paletteId: rawPaletteId,
-		customColors,
-		background: pickString(
-			record.background,
-			backgroundIds,
-			defaults.background,
-		),
-		icon,
-		titleWeight: Math.round(
-			clampNumber(record.titleWeight, 100, 900, defaults.titleWeight),
-		),
-		letterSpacing: clampNumber(
-			record.letterSpacing,
-			-0.05,
-			0.25,
-			defaults.letterSpacing,
-		),
-		align: pickString(
-			record.align,
-			["left", "center"] as const,
-			defaults.align,
-		),
-		outline: boolOr(record.outline, defaults.outline),
-		shadow: boolOr(record.shadow, defaults.shadow),
-		bottomBar: boolOr(record.bottomBar, defaults.bottomBar),
-		grain: boolOr(record.grain, defaults.grain),
+		paletteId,
+		customStart: normalizeHex(record.customStart) ?? defaults.customStart,
+		customEnd: normalizeHex(record.customEnd) ?? defaults.customEnd,
+		backgroundId,
+		customBackground:
+			normalizeHex(record.customBackground) ?? defaults.customBackground,
+		direction: pickString(record.direction, directionIds, defaults.direction),
+		density: pickString(record.density, densityIds, defaults.density),
+		lineWeight: pickString(record.lineWeight, weightIds, defaults.lineWeight),
+		glow: boolOr(record.glow, defaults.glow),
+		particles: boolOr(record.particles, defaults.particles),
+		minSize,
+		maxSize,
 		seed,
 	};
 }
@@ -608,34 +981,103 @@ export function serializeConfig(config: WallpaperConfig): string {
 	return JSON.stringify(sanitizeConfig(config));
 }
 
-/** 解析自定义配色，生成完整调色板（含自动推导的渐变 / 文字色） */
-export function resolvePalette(
-	config: Pick<WallpaperConfig, "paletteId" | "customColors">,
-): WallpaperPalette {
-	if (config.paletteId !== "custom") return getPalette(config.paletteId);
-
-	const fallback = getPalette(DEFAULT_PALETTE_ID);
-	const background =
-		normalizeHex(config.customColors?.background) ?? fallback.background[1];
-	const glow = normalizeHex(config.customColors?.glow) ?? fallback.glow[0];
-	const accent = normalizeHex(config.customColors?.accent) ?? fallback.accent;
-	const text = hexLuminance(background) > 0.55 ? "#0b0b12" : "#ffffff";
-	return {
-		id: "custom",
-		name: "自定义",
-		background: [
-			background,
-			mixHex(background, glow, 0.14),
-			mixHex(background, glow, 0.28),
-		],
-		glow: [glow, mixHex(glow, accent, 0.5)],
-		accent,
-		text,
-		muted: mixHex(text, background, 0.25),
-	};
+/** 解析种子输入：0 ~ 4294967295 的整数；非法返回 null */
+export function parseSeedInput(value: unknown): number | null {
+	if (typeof value === "number") {
+		if (!Number.isFinite(value)) return null;
+		const rounded = Math.floor(value);
+		if (rounded < 0 || rounded > 0xffffffff) return null;
+		return rounded >>> 0;
+	}
+	if (typeof value !== "string") return null;
+	const trimmed = value.trim();
+	if (!/^\d{1,10}$/.test(trimmed)) return null;
+	const parsed = Number(trimmed);
+	if (!Number.isFinite(parsed) || parsed > 0xffffffff) return null;
+	return parsed >>> 0;
 }
 
-/* ------------------------------ 随机与分组 ------------------------------ */
+/* ---------------------------- 配色 / 底色 / 方向 ---------------------------- */
+
+/** 线条渐变的颜色停靠点（纯单色返回单元素数组，绘制时自动首尾复制） */
+export function resolveGradientStops(
+	config: Pick<WallpaperConfig, "paletteId" | "customStart" | "customEnd">,
+): string[] {
+	if (config.paletteId !== "custom") {
+		return [...getPalette(config.paletteId).stops];
+	}
+	const start = normalizeHex(config.customStart) ?? "#2ee6c5";
+	const end = normalizeHex(config.customEnd) ?? "#f472b6";
+	return [start, mixHex(start, end, 0.5), end];
+}
+
+/** 底色两端的颜色 */
+export function resolveBackgroundColors(
+	config: Pick<WallpaperConfig, "backgroundId" | "customBackground">,
+): [string, string] {
+	if (config.backgroundId !== "custom") {
+		const colors = getBackground(config.backgroundId).colors;
+		return [colors[0], colors[1]];
+	}
+	const base = normalizeHex(config.customBackground) ?? "#0f141b";
+	const light = hexLuminance(base) > 0.5;
+	return light
+		? [base, mixHex(base, "#000000", 0.08)]
+		: [base, mixHex(base, "#ffffff", 0.06)];
+}
+
+/** 沿渐变位置 t（0~1）取色，用于柔光阴影色与粒子取色 */
+export function sampleGradientColor(
+	stops: readonly string[],
+	t: number,
+): string {
+	if (stops.length === 0) return "#ffffff";
+	if (stops.length === 1) return normalizeHex(stops[0]) ?? "#ffffff";
+	const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
+	const scaled = clamped * (stops.length - 1);
+	const index = Math.min(stops.length - 2, Math.floor(scaled));
+	const local = scaled - index;
+	return mixHex(stops[index] as string, stops[index + 1] as string, local);
+}
+
+/** 画布上任意一点在渐变方向上的归一化位置 t（0~1） */
+export function gradientPosition(
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	direction: WallpaperDirection,
+): number {
+	const safeW = Math.max(1, width);
+	const safeH = Math.max(1, height);
+	if (direction === "vertical") {
+		return Math.max(0, Math.min(1, y / safeH));
+	}
+	if (direction === "radial") {
+		const dx = x - safeW / 2;
+		const dy = y - safeH / 2;
+		const maxRadius = Math.hypot(safeW / 2, safeH / 2);
+		return Math.max(0, Math.min(1, Math.hypot(dx, dy) / maxRadius));
+	}
+	return Math.max(0, Math.min(1, x / safeW));
+}
+
+/** 取画布上某位置的线条渐变颜色 */
+export function colorAtPosition(
+	stops: readonly string[],
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	direction: WallpaperDirection,
+): string {
+	return sampleGradientColor(
+		stops,
+		gradientPosition(x, y, width, height, direction),
+	);
+}
+
+/* ------------------------------ 随机与随机化 ------------------------------ */
 
 /** mulberry32：可复现的伪随机数生成器，返回 [0, 1) */
 export function createSeededRandom(seed: number): () => number {
@@ -649,6 +1091,16 @@ export function createSeededRandom(seed: number): () => number {
 	};
 }
 
+function randomSeed(random: () => number): number {
+	const value = random();
+	return (
+		Math.floor(
+			(Number.isFinite(value) ? Math.max(0, Math.min(0.999999999, value)) : 0) *
+				0x100000000,
+		) >>> 0
+	);
+}
+
 function pickExcept<T extends string>(
 	options: readonly T[],
 	current: T,
@@ -660,793 +1112,220 @@ function pickExcept<T extends string>(
 	return pool[Math.max(0, index)] as T;
 }
 
-/** 随机换一套配色（当前配色的不同预设优先，避免点了没变化） */
-export function randomizeColors(
+/** 「随机」按钮：换一组种子 / 配色 / 底色 / 方向 */
+export function randomizeConfig(
 	config: WallpaperConfig,
 	random: () => number = Math.random,
 ): WallpaperConfig {
 	const paletteIds = PALETTES.map((palette) => palette.id);
-	const current = config.paletteId === "custom" ? "" : config.paletteId;
-	const next = pickExcept(
-		paletteIds,
-		current as (typeof paletteIds)[number],
-		random,
-	);
+	const backgroundIds = BACKGROUND_PRESETS.map((preset) => preset.id);
+	const directions = DIRECTION_OPTIONS.map((option) => option.id);
+	const currentPalette = config.paletteId === "custom" ? "" : config.paletteId;
+	const currentBackground =
+		config.backgroundId === "custom" ? "" : config.backgroundId;
 	return sanitizeConfig({
 		...config,
-		paletteId: next,
+		paletteId: pickExcept(paletteIds, currentPalette as string, random),
+		backgroundId: pickExcept(
+			backgroundIds,
+			currentBackground as string,
+			random,
+		),
+		direction: pickExcept(directions, config.direction, random),
 		seed: randomSeed(random),
 	});
 }
 
-/** 随机换一套版面（背景纹理、对齐、字重、字距、描边 / 阴影 / 底栏 / 颗粒、光斑种子） */
-export function randomizeLayout(
-	config: WallpaperConfig,
-	random: () => number = Math.random,
-): WallpaperConfig {
-	const backgroundIds = BACKGROUND_OPTIONS.map((option) => option.id);
-	const weights = [700, 800, 900] as const;
-	const spacings = [0, 0.02, 0.04] as const;
-	const nextBackground = pickExcept(backgroundIds, config.background, random);
-	const nextAlign = pickExcept(
-		["left", "center"] as const,
-		config.align,
-		random,
-	);
-	const nextWeight =
-		weights[
-			Math.min(weights.length - 1, Math.floor(random() * weights.length))
-		] ?? 900;
-	const nextSpacing =
-		spacings[
-			Math.min(spacings.length - 1, Math.floor(random() * spacings.length))
-		] ?? 0;
-	return sanitizeConfig({
-		...config,
-		background: nextBackground,
-		align: nextAlign,
-		titleWeight: nextWeight,
-		letterSpacing: nextSpacing,
-		outline: random() < 0.4,
-		shadow: random() < 0.8,
-		bottomBar: random() < 0.75,
-		grain: random() < 0.6,
-		seed: randomSeed(random),
-	});
-}
+/* --------------------------------- 布局 --------------------------------- */
 
-function randomSeed(random: () => number): number {
-	const value = random();
-	return Math.floor((Number.isFinite(value) ? value : 0) * 0xffffffff) >>> 0;
-}
-
-/* --------------------------------- 文字 --------------------------------- */
-
-const NO_LINE_START = /[，。、；：！？）》】」』”’!?,.;:)\]}%…—]/;
-const NO_LINE_END = /[（《【「『“‘(\[{]/;
-const LATIN_WORD_RE = /[A-Za-z0-9_@#&+.'/-]/;
-
-function charWeight(char: string): number {
-	const code = char.codePointAt(0) ?? 0x3000;
-	if (/\s/.test(char)) return 0.35;
-	if (code <= 0xff) return 0.58;
-	return 1;
-}
-
-/**
- * 不依赖 Canvas 的粗略文字宽度估算（单位：em）。
- * 仅用于测试替身与极端兜底；正常渲染用 canvas measureText。
- */
-export function estimateTextWidth(text: string, style: TextStyle): number {
-	let em = 0;
-	for (const char of text) em += charWeight(char);
+function densityFactor(density: WallpaperDensity): number {
 	return (
-		em * style.fontSize +
-		Math.max(0, [...text].length - 1) * style.letterSpacingEm * style.fontSize
+		DENSITY_OPTIONS.find((option) => option.id === density)?.factor ?? 1.36
 	);
 }
 
-function hasCjk(text: string): boolean {
-	return /[\u2e80-\u9fff\u3000-\u303f\uf900-\ufaff\uff00-\uffef]/.test(text);
+/** 线宽在 24 视口单位下的 stroke-width */
+export function resolveLineWidth(weight: WallpaperLineWeight): number {
+	return (
+		LINE_WEIGHT_OPTIONS.find((option) => option.id === weight)?.width ??
+		ICON_STROKE_WIDTH
+	);
 }
 
-/** 把一段按分隔符断开的片段拆成可断行单元：中文逐字、英文按单词、空格独立 */
-function splitUnits(segment: string): string[] {
-	const units: string[] = [];
-	let word = "";
-	for (const char of segment) {
-		if (/\s/.test(char)) {
-			if (word) {
-				units.push(word);
-				word = "";
-			}
-			units.push(char);
-		} else if (hasCjk(char)) {
-			if (word) {
-				units.push(word);
-				word = "";
-			}
-			units.push(char);
-		} else if (LATIN_WORD_RE.test(char)) {
-			word += char;
-		} else {
-			if (word) {
-				units.push(word);
-				word = "";
-			}
-			units.push(char);
+/** 用「牌堆」轮换图标下标：洗牌后依次取出，用完再重洗，避免连续重复 */
+function createIconDeck(seed: number): () => number {
+	const random = createSeededRandom(seed ^ 0x9e3779b9);
+	let deck: number[] = [];
+	let cursor = 0;
+	const refill = (): void => {
+		deck = WALLPAPER_ICONS.map((_, index) => index);
+		for (let i = deck.length - 1; i > 0; i -= 1) {
+			const j = Math.floor(random() * (i + 1));
+			const tmp = deck[i] as number;
+			deck[i] = deck[j] as number;
+			deck[j] = tmp;
 		}
-	}
-	if (word) units.push(word);
-	return units;
-}
-
-/**
- * 把标题断成不超过 maxWidth 的多行。
- *
- * - 先按用户输入的换行符（\\n 或字面量 /）切开；
- * - 每段再按中文逐字 / 英文单词拆成单元贪心排布；
- * - 避免行首出现收尾标点（把上一行最后一个字一起带下来）；
- * - 单个超长英文单词放不下时按字符硬拆；
- * - 没有任何空格 / 标点的超长中文串在部分浏览器里不会主动断行，这里逐字硬拆兜底。
- */
-export function wrapText(
-	text: string,
-	style: TextStyle,
-	maxWidth: number,
-	measure: TextMeasurer,
-): string[] {
-	const normalized = text.replace(/\r\n?/g, "\n").trim();
-	if (!normalized) return [];
-	const limit = Math.max(1, maxWidth);
-	const paragraphs = normalized
-		.split(/\n|\s*\/\s*/)
-		.map((part) => part.trim())
-		.filter((part) => part !== "");
-
-	const lines: string[] = [];
-
-	for (const paragraph of paragraphs) {
-		if (!paragraph) {
-			lines.push("");
-			continue;
-		}
-		const units: string[] = [];
-		for (const segment of paragraph.split(/(\s+)/)) {
-			if (!segment) continue;
-			for (const unit of splitUnits(segment)) units.push(unit);
-		}
-
-		let current = "";
-		const pushLine = () => {
-			const trimmed = current.replace(/\s+$/g, "");
-			if (trimmed) lines.push(trimmed);
-			current = "";
-		};
-
-		for (const rawUnit of units) {
-			const unit = rawUnit;
-			if (!current && /^\s+$/.test(unit)) continue;
-			const candidate = current + unit;
-			if (measure(candidate, style) <= limit) {
-				current = candidate;
-				continue;
-			}
-			if (!current) {
-				// 单个单元本身就超宽：中文逐字、英文按字符硬拆
-				const chars = [...unit];
-				let chunk = "";
-				for (const char of chars) {
-					if (chunk && measure(chunk + char, style) > limit) {
-						lines.push(chunk);
-						chunk = char;
-					} else {
-						chunk += char;
-					}
-				}
-				current = chunk;
-				continue;
-			}
-			// 换行前处理避头标点：把上一行最后一个单元一起挪到下一行
-			if (NO_LINE_START.test(unit)) {
-				const chars = [...current];
-				const tail = chars.pop() ?? "";
-				if (tail && !NO_LINE_END.test(tail) && chars.length > 0) {
-					const head = chars.join("").replace(/\s+$/g, "");
-					if (head) lines.push(head);
-					const moved = tail + unit;
-					if (measure(moved, style) <= limit) {
-						current = moved;
-					} else {
-						lines.push(...hardSplit(moved, style, limit, measure));
-						current = "";
-					}
-					continue;
-				}
-			}
-			if (/^\s+$/.test(unit)) {
-				pushLine();
-				continue;
-			}
-			pushLine();
-			current = unit;
-		}
-		if (current.trim()) pushLine();
-	}
-
-	return lines;
-}
-
-function hardSplit(
-	text: string,
-	style: TextStyle,
-	limit: number,
-	measure: TextMeasurer,
-): string[] {
-	const result: string[] = [];
-	let chunk = "";
-	for (const char of text) {
-		if (chunk && measure(chunk + char, style) > limit) {
-			result.push(chunk);
-			chunk = char;
-		} else {
-			chunk += char;
-		}
-	}
-	if (chunk) result.push(chunk);
-	return result;
-}
-
-const TITLE_LINE_HEIGHT = 1.12;
-
-/**
- * 为标题选择字号并断行：在不超过 maxWidth × maxHeight、且行数不超过
- * maxLines 的前提下尽量取大字号；放不下时一路缩小到可读下限。
- */
-export function fitTitle(
-	text: string,
-	options: {
-		maxWidth: number;
-		maxHeight: number;
-		maxLines: number;
-		weight: number;
-		letterSpacingEm: number;
-		measure: TextMeasurer;
-		minFontSize?: number;
-	},
-): FitTitleResult {
-	const trimmed = (text || "").trim();
-	const minFontSize = options.minFontSize ?? 24;
-	const maxLines = Math.max(1, options.maxLines);
-	const baseStyle: TextStyle = {
-		fontSize: 100,
-		weight: options.weight,
-		letterSpacingEm: options.letterSpacingEm,
+		cursor = 0;
 	};
-	const glyphRatio = (() => {
-		const width = options.measure("国", baseStyle);
-		const height = options.measure("Ag", baseStyle);
-		const ratio = Math.max(width, height) / 100;
-		return Number.isFinite(ratio) && ratio > 0.2 ? ratio : 1;
-	})();
-
-	if (!trimmed) {
-		const fontSize = Math.min(
-			96,
-			Math.floor(options.maxHeight / (TITLE_LINE_HEIGHT * 2)) || 48,
-		);
-		return {
-			fontSize,
-			lines: [],
-			lineHeight: Math.round(fontSize * TITLE_LINE_HEIGHT),
-			weight: options.weight,
-			letterSpacingEm: options.letterSpacingEm,
-		};
-	}
-
-	// 字号上限：按可用高度的 1 / 2 且不超过宽度能放下一行的高度估算
-	const heightCap = Math.floor(options.maxHeight / (TITLE_LINE_HEIGHT * 1.6));
-	const widthCap = Math.floor(options.maxWidth / Math.max(glyphRatio, 1.2));
-	const startSize = Math.max(minFontSize, Math.min(400, heightCap, widthCap));
-
-	let chosen: FitTitleResult | null = null;
-	for (let size = startSize; size >= minFontSize; size -= 2) {
-		const style: TextStyle = {
-			fontSize: size,
-			weight: options.weight,
-			letterSpacingEm: options.letterSpacingEm,
-		};
-		const lines = wrapText(trimmed, style, options.maxWidth, options.measure);
-		const lineHeight = size * TITLE_LINE_HEIGHT;
-		const totalHeight = lines.length * lineHeight;
-		if (lines.length <= maxLines && totalHeight <= options.maxHeight + 0.5) {
-			chosen = {
-				fontSize: size,
-				lines,
-				lineHeight,
-				weight: options.weight,
-				letterSpacingEm: options.letterSpacingEm,
-			};
-			break;
-		}
-	}
-
-	if (!chosen) {
-		const style: TextStyle = {
-			fontSize: minFontSize,
-			weight: options.weight,
-			letterSpacingEm: options.letterSpacingEm,
-		};
-		let lines = wrapText(trimmed, style, options.maxWidth, options.measure);
-		if (lines.length > maxLines) {
-			const kept = lines.slice(0, maxLines);
-			const last = kept[maxLines - 1] ?? "";
-			kept[maxLines - 1] = `${last}…`;
-			lines = kept;
-		}
-		chosen = {
-			fontSize: minFontSize,
-			lines,
-			lineHeight: minFontSize * TITLE_LINE_HEIGHT,
-			weight: options.weight,
-			letterSpacingEm: options.letterSpacingEm,
-		};
-	}
-
-	void TITLE_LINE_HEIGHT;
-	return chosen;
+	return () => {
+		if (cursor >= deck.length) refill();
+		const value = deck[cursor] as number;
+		cursor += 1;
+		return value;
+	};
 }
 
-/* ------------------------------ 装饰与光斑 ------------------------------ */
+/**
+ * 按网格抖动散布图标：
+ * - 网格步长 = maxSize × 密度系数，中心抖动 ±30%；
+ * - 随机跳过 ~12%（底部略多跳过，营造留白）；
+ * - 大小在 [minSize, maxSize] 内随机，少量偏大 / 偏小形成节奏；
+ * - 旋转 -25°~25°；
+ * - 图标外接框（按 0.75 边长半径估算）严格落在画布内。
+ */
+export function generateLayout(
+	config: Pick<
+		WallpaperConfig,
+		| "width"
+		| "height"
+		| "seed"
+		| "density"
+		| "minSize"
+		| "maxSize"
+		| "particles"
+	>,
+): WallpaperLayout {
+	const width = Math.max(1, Math.round(config.width));
+	const height = Math.max(1, Math.round(config.height));
+	const minSize = Math.max(8, Math.min(config.minSize, config.maxSize));
+	const maxSize = Math.max(minSize, config.maxSize);
+	const random = createSeededRandom(config.seed);
+	const nextIcon = createIconDeck(config.seed);
 
-/** 按固定种子生成 3 枚光斑，位置/大小/透明度都在画布内且带一定随机性 */
-export function generateDecorations(
-	seed: number,
-	width: number,
-	height: number,
-	count = 3,
-): WallpaperDecoration[] {
-	const random = createSeededRandom(seed);
-	const minSide = Math.min(width, height);
-	const decorations: WallpaperDecoration[] = [];
-	for (let index = 0; index < count; index += 1) {
-		const anchor = index === 0 ? 0.78 : index === 1 ? 0.18 : 0.55;
-		const cx = width * (anchor + (random() - 0.5) * 0.22);
-		const cy =
-			height *
-			(index === 0
-				? 0.22 + random() * 0.18
-				: index === 1
-					? 0.72 + random() * 0.16
-					: 0.35 + random() * 0.3);
-		const radius =
-			minSide * (index === 0 ? 0.36 : 0.22) * (0.82 + random() * 0.36);
-		decorations.push({
-			cx,
-			cy,
-			radius,
-			colorIndex: index % 2,
-			alpha: index === 0 ? 0.55 : 0.36 + random() * 0.12,
+	const cell = Math.max(18, maxSize * densityFactor(config.density));
+	const cols = Math.max(1, Math.round(width / cell));
+	const rows = Math.max(1, Math.round(height / cell));
+	const stepX = width / cols;
+	const stepY = height / rows;
+
+	const icons: WallpaperPlacement[] = [];
+	const range = maxSize - minSize;
+
+	for (let row = 0; row < rows; row += 1) {
+		for (let col = 0; col < cols; col += 1) {
+			const jitterX = (random() - 0.5) * stepX * 0.6;
+			const jitterY = (random() - 0.5) * stepY * 0.6;
+			const isBottom = row >= rows - Math.max(1, Math.round(rows * 0.16));
+			const skipChance = isBottom ? 0.26 : 0.11;
+			const skipRoll = random();
+			// 尺寸与旋转的随机数无论是否跳过都消费，保证跳过逻辑与随机源节奏一致
+			const sizeRoll = random();
+			const mixRoll = random();
+			const rotationRoll = random();
+			if (skipRoll < skipChance) continue;
+
+			let size: number;
+			if (sizeRoll < 0.14 && range > 0) {
+				// 少量小图标做点缀
+				size = minSize + mixRoll * range * 0.28;
+			} else if (sizeRoll < 0.27 && range > 0) {
+				// 少量大图标做视觉锚点
+				size = minSize + range * (0.72 + mixRoll * 0.28);
+			} else {
+				size = minSize + mixRoll * range;
+			}
+			size = Math.max(minSize, Math.min(maxSize, size));
+
+			const rotation = -25 + rotationRoll * 50;
+			const half = size * 0.75;
+			const rawX = (col + 0.5) * stepX + jitterX;
+			const rawY = (row + 0.5) * stepY + jitterY;
+			const x =
+				width >= half * 2
+					? Math.max(half, Math.min(width - half, rawX))
+					: width / 2;
+			const y =
+				height >= half * 2
+					? Math.max(half, Math.min(height - half, rawY))
+					: height / 2;
+
+			icons.push({
+				iconIndex: nextIcon(),
+				x,
+				y,
+				size,
+				rotation,
+			});
+		}
+	}
+
+	// 极端情况：画布极小 / 跳过太多时至少放 1 个图标
+	if (icons.length === 0) {
+		const size = Math.min(maxSize, Math.max(8, Math.min(width, height) * 0.5));
+		icons.push({
+			iconIndex: nextIcon(),
+			x: width / 2,
+			y: height / 2,
+			size,
+			rotation: 0,
 		});
 	}
-	return decorations;
-}
 
-/* --------------------------------- 版面 --------------------------------- */
-
-interface ResolvedMetrics {
-	padding: number;
-	footerHeight: number;
-	contentTop: number;
-	contentBottom: number;
-	contentLeft: number;
-	contentWidth: number;
-	badgeHeight: number;
-	gapBadge: number;
-	gapTitleSubtitle: number;
-	gapSubtitleFooter: number;
-	icon: WallpaperIconSlot | null;
-}
-
-function slotForIcon(
-	config: Pick<WallpaperConfig, "align" | "width" | "height" | "icon">,
-	options: WallpaperLayoutOptions,
-): WallpaperIconSlot | null {
-	const hasIcon = Boolean(config.icon) || Boolean(options.hasLogo);
-	if (!hasIcon) return null;
-	const { width, height } = config;
-	const minSide = Math.min(width, height);
-	const ratio = width / height;
-
-	// 竖屏 / 近方图：图标放在标题上方居中
-	if (ratio <= 1.2) {
-		const size = Math.round(minSide * 0.28);
-		return {
-			mode: "top",
-			x: Math.round((width - size) / 2),
-			y: Math.round(height * 0.14),
-			size,
-			cx: Math.round(width / 2),
-			cy: Math.round(height * 0.14 + size / 2),
-		};
-	}
-
-	const size = Math.round(minSide * 0.56);
-	if (config.align === "left") {
-		const margin = Math.round(width * 0.06);
-		const x = width - size - margin;
-		const y = Math.round((height - size) / 2);
-		return {
-			mode: "corner",
-			x,
-			y,
-			size,
-			cx: x + Math.round(size / 2),
-			cy: y + Math.round(size / 2),
-		};
-	}
-	// 居中排版时图标放在右上角，避免压住居中大字
-	const margin = Math.round(minSide * 0.06);
-	const cornerSize = Math.round(minSide * 0.32);
-	const x = width - cornerSize - margin;
-	const y = margin;
-	return {
-		mode: "corner",
-		x,
-		y,
-		size: cornerSize,
-		cx: x + Math.round(cornerSize / 2),
-		cy: y + Math.round(cornerSize / 2),
-	};
-}
-
-function resolveMetrics(
-	config: WallpaperConfig,
-	options: WallpaperLayoutOptions,
-): ResolvedMetrics {
-	const { width, height } = config;
-	const minSide = Math.min(width, height);
-	const padding = Math.round(Math.max(24, minSide * 0.075));
-	const footerHeight = Math.round(minSide * 0.036);
-	const bottomBarHeight = config.bottomBar
-		? Math.round(Math.max(10, minSide * 0.022))
-		: 0;
-	let contentTop = padding + Math.round(minSide * 0.01);
-	const contentBottom =
-		height -
-		padding -
-		bottomBarHeight -
-		(config.footer.trim() ? footerHeight + Math.round(minSide * 0.02) : 0);
-
-	const icon = slotForIcon(config, options);
-	const contentLeft = padding;
-	let contentRight = width - padding;
-	if (icon && icon.mode === "corner" && config.align === "left") {
-		contentRight = Math.max(
-			contentLeft + 80,
-			icon.x - Math.round(minSide * 0.045),
+	const particles: WallpaperParticle[] = [];
+	if (config.particles) {
+		const density =
+			config.density === "low" ? 0.7 : config.density === "high" ? 1.4 : 1;
+		const area = width * height;
+		const count = Math.max(
+			0,
+			Math.min(240, Math.round((area / 34000) * density)),
 		);
-	}
-	if (icon && icon.mode === "top") {
-		contentTop = Math.max(
-			contentTop,
-			icon.y + icon.size + Math.round(minSide * 0.03),
-		);
-	}
-	const contentWidth = Math.max(60, contentRight - contentLeft);
-	return {
-		padding,
-		footerHeight,
-		contentTop,
-		contentBottom,
-		contentLeft,
-		contentWidth,
-		badgeHeight: Math.round(Math.max(28, minSide * 0.052)),
-		gapBadge: Math.round(minSide * 0.032),
-		gapTitleSubtitle: Math.round(minSide * 0.036),
-		gapSubtitleFooter: Math.round(minSide * 0.04),
-		icon,
-	};
-}
-
-function subtitleStyle(fontSize: number): TextStyle {
-	return {
-		fontSize,
-		weight: 500,
-		letterSpacingEm: 0.02,
-	};
-}
-
-export function computeLayout(
-	config: WallpaperConfig,
-	measure: TextMeasurer,
-	options: WallpaperLayoutOptions = {},
-): WallpaperLayout {
-	const { width, height } = config;
-	const metrics = resolveMetrics(config, options);
-	const align = config.align;
-	const textX = metrics.contentLeft;
-	const minSide = Math.min(width, height);
-	const maxTextWidth = metrics.contentWidth;
-	const blockWidth = maxTextWidth;
-
-	const badgeText = config.badge.trim();
-	const badge: WallpaperBadgeBlock | null = badgeText
-		? {
-				text: badgeText,
-				x: textX,
-				top: metrics.contentTop,
-				height: metrics.badgeHeight,
-				width: Math.min(
-					blockWidth,
-					measure(badgeText, {
-						fontSize: Math.round(metrics.badgeHeight * 0.42),
-						weight: 700,
-						letterSpacingEm: 0.04,
-					}) +
-						metrics.badgeHeight * 1.3,
-				),
-				fontSize: Math.round(metrics.badgeHeight * 0.42),
-				paddingX: Math.round(metrics.badgeHeight * 0.65),
-				align,
-			}
-		: null;
-
-	const cursorY =
-		metrics.contentTop + (badge ? metrics.badgeHeight + metrics.gapBadge : 0);
-	const subtitleText = config.subtitle.trim();
-	let subtitleFontSize = Math.round(minSide * 0.045);
-	let subtitleLines: string[] = [];
-	let subtitleLineHeight = 0;
-
-	// 先给标题留出估算空间，副标题按剩余高度与宽度自适应
-	const footerFontSize = Math.round(metrics.footerHeight * 0.72);
-	const footerLines = wrapText(
-		config.footer,
-		{ fontSize: footerFontSize, weight: 500, letterSpacingEm: 0.02 },
-		blockWidth,
-		measure,
-	);
-	const footerBlock: WallpaperFooterBlock | null =
-		footerLines.length > 0
-			? {
-					text: config.footer.trim(),
-					lines: footerLines,
-					x: textX,
-					top:
-						height -
-						metrics.padding -
-						(config.bottomBar ? Math.round(Math.max(10, minSide * 0.022)) : 0) -
-						metrics.footerHeight,
-					height: metrics.footerHeight,
-					fontSize: footerFontSize,
-					lineHeight: Math.round(footerFontSize * 1.25),
-					weight: 500,
-					letterSpacingEm: 0.02,
-					align,
-				}
-			: null;
-
-	const footerTop = footerBlock
-		? footerBlock.top - metrics.gapSubtitleFooter
-		: height -
-			metrics.padding -
-			(config.bottomBar ? Math.round(Math.max(10, minSide * 0.022)) : 0);
-
-	if (subtitleText) {
-		const maxSubtitleLines = width >= height ? 2 : 3;
-		for (let attempt = 0; attempt < 3; attempt += 1) {
-			subtitleLines = wrapText(
-				subtitleText,
-				subtitleStyle(subtitleFontSize),
-				blockWidth,
-				measure,
-			);
-			subtitleLineHeight = Math.round(subtitleFontSize * 1.35);
-			const subtitleHeight = subtitleLines.length * subtitleLineHeight;
-			const remaining =
-				footerTop - metrics.gapTitleSubtitle - cursorY - subtitleHeight;
-			if (remaining >= minSide * 0.16 || subtitleFontSize <= 18) break;
-			subtitleFontSize = Math.max(18, Math.round(subtitleFontSize * 0.8));
+		const particleRandom = createSeededRandom(config.seed ^ 0x5bd1e995);
+		for (let index = 0; index < count; index += 1) {
+			const kind: "dot" | "spark" = particleRandom() < 0.36 ? "spark" : "dot";
+			const radius =
+				kind === "spark"
+					? 2.4 + particleRandom() * 3.4
+					: 0.9 + particleRandom() * 1.8;
+			const alpha = 0.32 + particleRandom() * 0.55;
+			const x = radius + particleRandom() * Math.max(1, width - radius * 2);
+			const y = radius + particleRandom() * Math.max(1, height - radius * 2);
+			particles.push({
+				x: Math.min(width, x),
+				y: Math.min(height, y),
+				radius,
+				kind,
+				alpha,
+			});
 		}
 	}
 
-	const subtitleHeight = subtitleLines.length * subtitleLineHeight;
-	const titleBottomLimit =
-		footerTop -
-		(subtitleLines.length > 0 ? metrics.gapTitleSubtitle + subtitleHeight : 0);
-	const titleMaxHeight = Math.max(60, titleBottomLimit - cursorY);
-	const titleMaxLines = width >= height ? 2 : 4;
-	const fit = fitTitle(config.title, {
-		maxWidth: blockWidth,
-		maxHeight: titleMaxHeight,
-		maxLines: titleMaxLines,
-		weight: config.titleWeight,
-		letterSpacingEm: config.letterSpacing,
-		measure,
-		minFontSize: Math.max(20, Math.round(minSide * 0.028)),
-	});
-
-	const titleBlockHeight = fit.lines.length * fit.lineHeight;
-	// 内容整体在竖直方向稍偏上 / 居中：剩余空间在标题块前分一半
-	const blockTotal =
-		titleBlockHeight +
-		(subtitleLines.length > 0 ? metrics.gapTitleSubtitle + subtitleHeight : 0);
-	const available = footerTop - cursorY;
-	const slack = Math.max(0, available - blockTotal);
-	const titleTop =
-		cursorY +
-		(align === "center" ? slack * 0.38 : Math.min(slack * 0.32, minSide * 0.1));
-
-	const title: WallpaperTextBlock = {
-		lines: fit.lines,
-		x: textX,
-		top: Math.round(titleTop),
-		fontSize: fit.fontSize,
-		lineHeight: fit.lineHeight,
-		weight: fit.weight,
-		letterSpacingEm: fit.letterSpacingEm,
-		align,
-	};
-
-	let subtitle: WallpaperTextBlock | null = null;
-	if (subtitleLines.length > 0) {
-		subtitle = {
-			lines: subtitleLines,
-			x: textX,
-			top: Math.round(titleTop + titleBlockHeight + metrics.gapTitleSubtitle),
-			fontSize: subtitleFontSize,
-			lineHeight: subtitleLineHeight,
-			weight: 500,
-			letterSpacingEm: 0.02,
-			align,
-		};
-	}
-
-	const bottomBar: WallpaperBarBlock | null = config.bottomBar
-		? {
-				x: 0,
-				y: height - Math.round(Math.max(10, minSide * 0.022)),
-				width,
-				height: Math.round(Math.max(10, minSide * 0.022)),
-			}
-		: null;
-
-	return {
-		width,
-		height,
-		padding: metrics.padding,
-		content: {
-			x: textX,
-			y: metrics.contentTop,
-			width: maxTextWidth,
-			height: Math.max(0, metrics.contentBottom - metrics.contentTop),
-		},
-		badge,
-		title,
-		subtitle,
-		footer: footerBlock,
-		bottomBar,
-		icon: metrics.icon,
-		decorations: generateDecorations(config.seed, width, height),
-	};
-}
-
-/** 计算某行文本的左起点（居中排版时在可用宽度内水平居中） */
-export function alignedTextX(
-	align: WallpaperAlign,
-	x: number,
-	width: number,
-	textWidth: number,
-): number {
-	return align === "center" ? x + (width - textWidth) / 2 : x;
-}
-
-/* ---------------------------- 装饰几何（背景） ---------------------------- */
-
-export interface GridLineGeometry {
-	x1: number;
-	y1: number;
-	x2: number;
-	y2: number;
-}
-
-export function buildGridLines(
-	width: number,
-	height: number,
-	step = 64,
-): { vertical: GridLineGeometry[]; horizontal: GridLineGeometry[] } {
-	const safeStep = Math.max(16, Math.round(step));
-	const vertical: GridLineGeometry[] = [];
-	for (let x = 0; x <= width; x += safeStep) {
-		vertical.push({ x1: x, y1: 0, x2: x, y2: height });
-	}
-	const horizontal: GridLineGeometry[] = [];
-	for (let y = 0; y <= height; y += safeStep) {
-		horizontal.push({ x1: 0, y1: y, x2: width, y2: y });
-	}
-	return { vertical, horizontal };
-}
-
-export function buildDotGrid(
-	width: number,
-	height: number,
-	step = 56,
-): Array<{ x: number; y: number }> {
-	const safeStep = Math.max(16, Math.round(step));
-	const dots: Array<{ x: number; y: number }> = [];
-	const offsetX = (width % safeStep) / 2;
-	const offsetY = (height % safeStep) / 2;
-	for (let y = offsetY; y <= height; y += safeStep) {
-		for (let x = offsetX; x <= width; x += safeStep) {
-			dots.push({ x: Math.round(x), y: Math.round(y) });
-		}
-	}
-	return dots;
+	return { width, height, icons, particles };
 }
 
 /* ------------------------------ 命名与导出 ------------------------------ */
 
-/** 把标题转成适合文件名的 slug：中文保留，空白转连字符，去掉非法字符 */
-export function slugifyTitle(title: string, maxLength = 32): string {
-	const cleaned = title
-		.normalize("NFKC")
-		.toLowerCase()
-		.replace(/[\\/:*?"<>|#%&{}$!'@+`=~^;,.[\]()]/g, "")
-		.trim()
-		.replace(/\s+/g, "-")
-		.replace(/-+/g, "-")
-		.replace(/^-|-$/g, "");
-	const truncated = Array.from(cleaned).slice(0, maxLength).join("");
-	return truncated || "cover";
-}
-
-export function timestampForFilename(date: Date): string {
-	const pad = (value: number) => String(value).padStart(2, "0");
-	return [
-		date.getFullYear(),
-		pad(date.getMonth() + 1),
-		pad(date.getDate()),
-		"-",
-		pad(date.getHours()),
-		pad(date.getMinutes()),
-		pad(date.getSeconds()),
-	].join("");
-}
-
-/** 生成下载文件名：cover-<slug 或时间戳>.<ext> */
+/** 下载文件名：tg-wallpaper-<seed>.<ext> */
 export function buildFileName(
-	config: Pick<WallpaperConfig, "title">,
-	options: { date?: Date; extension?: "png" | "webp"; maxLength?: number } = {},
+	config: Pick<WallpaperConfig, "seed">,
+	extension: "png" | "webp" = "png",
 ): string {
-	const extension = options.extension ?? "png";
-	const date = options.date ?? new Date();
-	const title = (config.title || "").trim();
-	const safePart = title
-		? `cover-${slugifyTitle(title, options.maxLength ?? 32)}`
-		: `cover-${timestampForFilename(date)}`;
-	const suffix = extension === "png" ? "" : `-${Date.now() % 100000}`;
-	return `${safePart}${suffix}.${extension}`;
+	const seed = Number.isFinite(config.seed)
+		? Math.max(0, Math.floor(config.seed)) >>> 0
+		: 0;
+	const ext = extension === "webp" ? "webp" : "png";
+	return `tg-wallpaper-${seed}.${ext}`;
 }
 
-/** 一组可复制到文章里的导出文本：Markdown 图片 / frontmatter image / HTML img */
-export interface ExportSnippets {
-	markdown: string;
-	frontmatter: string;
-	html: string;
-}
-
-export function buildExportSnippets(
-	config: Pick<WallpaperConfig, "title">,
-	fileUrl: string,
-): ExportSnippets {
-	const alt = (config.title || "封面").replace(/[[\]]/g, "");
-	const url = fileUrl.trim() || "https://你的图床/cover.png";
-	return {
-		markdown: `![${alt}](${url})`,
-		frontmatter: `image: ${url}`,
-		html: `<img src="${url.replace(/"/g, "&quot;")}" alt="${alt.replace(/"/g, "&quot;")}" />`,
-	};
+/** 校验自定义宽高输入（320~4096 的整数），越界或非数字返回 null */
+export function parseDimension(value: unknown): number | null {
+	const text = typeof value === "number" ? String(value) : value;
+	if (typeof text !== "string" || text.trim() === "") return null;
+	const parsed = Number(text.trim());
+	if (!Number.isFinite(parsed)) return null;
+	const rounded = Math.round(parsed);
+	if (rounded < MIN_DIMENSION || rounded > MAX_DIMENSION) return null;
+	return rounded;
 }
 
 /** 给预览区算出贴合容器的缩放比例：宽度不超过容器宽，高度不超过 maxHeight */
@@ -1460,15 +1339,4 @@ export function fitPreviewScale(
 	const availableWidth = Math.max(120, containerWidth);
 	const availableHeight = Math.max(160, maxHeight);
 	return Math.min(1, availableWidth / width, availableHeight / height);
-}
-
-/** 校验自定义宽高输入，越界或非数字返回 null */
-export function parseDimension(value: unknown): number | null {
-	const text = typeof value === "number" ? String(value) : value;
-	if (typeof text !== "string" || text.trim() === "") return null;
-	const parsed = Number(text);
-	if (!Number.isFinite(parsed)) return null;
-	const rounded = Math.round(parsed);
-	if (rounded < MIN_DIMENSION || rounded > MAX_DIMENSION) return null;
-	return rounded;
 }
